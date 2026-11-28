@@ -51,7 +51,7 @@ pub type OnGatheringCompleteHdlrFn =
 /// exchanged in signaling.
 #[derive(Default)]
 pub struct RTCIceGatherer {
-    pub(crate) validated_servers: Vec<Url>,
+    pub(crate) validated_servers: std::sync::Mutex<Vec<Url>>,
     pub(crate) gather_policy: RTCIceTransportPolicy,
     pub(crate) setting_engine: Arc<SettingEngine>,
 
@@ -73,7 +73,7 @@ impl RTCIceGatherer {
     ) -> Self {
         RTCIceGatherer {
             gather_policy,
-            validated_servers,
+            validated_servers: std::sync::Mutex::new(validated_servers),
             setting_engine,
             state: Arc::new(AtomicU8::new(RTCIceGathererState::New as u8)),
             ..Default::default()
@@ -109,7 +109,11 @@ impl RTCIceGatherer {
         let mut config = ice::agent::agent_config::AgentConfig {
             udp_network: self.setting_engine.udp_network.clone(),
             lite: self.setting_engine.candidates.ice_lite,
-            urls: self.validated_servers.clone(),
+            urls: self
+                .validated_servers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             disconnected_timeout: self.setting_engine.timeout.ice_disconnected_timeout,
             failed_timeout: self.setting_engine.timeout.ice_failed_timeout,
             keepalive_interval: self.setting_engine.timeout.ice_keepalive_interval,
@@ -282,6 +286,20 @@ impl RTCIceGatherer {
             let mut f = handler.lock().await;
             f(s).await;
         }
+    }
+
+    /// Replaces the servers the next gathering uses: the agent's, once it exists, and the ones it will be
+    /// created with. The agent's lock is held throughout, so an agent created meanwhile can't miss them.
+    pub(crate) async fn set_servers(&self, validated_servers: Vec<Url>) -> Result<()> {
+        let agent = self.agent.lock().await;
+        if let Some(agent) = &*agent {
+            agent.set_urls(validated_servers.clone())?;
+        }
+        *self
+            .validated_servers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = validated_servers;
+        Ok(())
     }
 
     pub(crate) async fn get_agent(&self) -> Option<Arc<Agent>> {
