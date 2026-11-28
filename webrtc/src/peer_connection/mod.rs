@@ -717,6 +717,15 @@ impl RTCPeerConnection {
             for server in &configuration.ice_servers {
                 server.validate()?;
             }
+            // The new servers take effect at the next gathering: after an ICE restart, or the first one.
+            let mut validated_servers = vec![];
+            for server in &configuration.ice_servers {
+                validated_servers.extend(server.urls()?);
+            }
+            self.internal
+                .ice_gatherer
+                .set_servers(validated_servers)
+                .await?;
             config_lock.ice_servers = configuration.ice_servers
         }
         Ok(())
