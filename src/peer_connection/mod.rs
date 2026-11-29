@@ -62,7 +62,7 @@ use std::time::{Duration, Instant};
 use crate::data_channel::{DataChannel, DataChannelEvent, DataChannelImpl};
 use crate::media_stream::{track_local::TrackLocal, track_remote::TrackRemote};
 use crate::rtp_transceiver::{RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverImpl};
-use crate::runtime::{JoinHandle, Runtime, default_runtime};
+use crate::runtime::{AsyncUdpSocket, JoinHandle, Runtime, default_runtime};
 use crate::runtime::{Mutex, Sender, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -186,6 +186,7 @@ pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
     runtime: Option<Arc<dyn Runtime>>,
     handler: Option<Arc<dyn PeerConnectionEventHandler>>,
     udp_addrs: Vec<A>,
+    udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>,
     tcp_addrs: Vec<A>,
     dedicated_reactor_pool_size: usize,
     data_channel_send_buffer_limit: usize,
@@ -201,6 +202,7 @@ impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
             runtime: None,
             handler: None,
             udp_addrs: vec![],
+            udp_sockets: vec![],
             tcp_addrs: vec![],
             dedicated_reactor_pool_size: 0,
             setting_engine: SettingEngine::default(),
@@ -277,6 +279,22 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Port `0` picks an ephemeral port per socket, freshly on every rebind.
     pub fn with_udp_addrs(mut self, udp_addrs: Vec<A>) -> Self {
         self.udp_addrs = udp_addrs;
+        self
+    }
+
+    /// Adds UDP sockets the application has already made, used alongside the ones bound from
+    /// [`with_udp_addrs`](Self::with_udp_addrs).
+    ///
+    /// For transports the operating system does not provide: a userspace network stack, a
+    /// tunnel, an overlay network. Each socket yields host candidates for its
+    /// [`local_addr`](AsyncUdpSocket::local_addr), exactly as a bound socket does, and is kept
+    /// across ICE-restart rebinds (it is not re-created; the application owns its lifetime).
+    ///
+    /// A socket may be unable to reach some destinations (an overlay only routes its own
+    /// addresses). It should then fail those sends with a transient error or drop them, so STUN
+    /// and TURN traffic the gatherer sends through every socket does not tear it down.
+    pub fn with_udp_sockets(mut self, udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>) -> Self {
+        self.udp_sockets = udp_sockets;
         self
     }
 
@@ -401,6 +419,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             mdns_mode,
             discard_local_candidates_during_ice_restart,
             self.udp_addrs,
+            self.udp_sockets,
             self.tcp_addrs,
             self.dedicated_reactor_pool_size,
             data_channel_send_buffer_limit,
@@ -1021,6 +1040,7 @@ impl PeerConnectionImpl {
         mdns_mode: MulticastDnsMode,
         discard_local_candidates_during_ice_restart: bool,
         udp_addrs: Vec<A>,
+        udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>,
         tcp_addrs: Vec<A>,
         dedicated_reactor_pool_size: usize,
         data_channel_send_buffer_limit: usize,
@@ -1079,6 +1099,7 @@ impl PeerConnectionImpl {
             let mut driver = PeerConnectionDriver::new(
                 inner,
                 udp_addrs,
+                udp_sockets,
                 tcp_addrs,
                 mdns_mode,
                 ice_servers,

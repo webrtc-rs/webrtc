@@ -550,6 +550,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// re-resolves, and a wildcard re-enumerates the interfaces that exist at that moment rather
     /// than the ones that existed when the connection was built.
     udp_addrs: Vec<A>,
+    /// Sockets the application made itself (`with_udp_sockets`): added on every bind, never
+    /// re-created.
+    app_udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>,
     tcp_addrs: Vec<A>,
     mdns_mode: MulticastDnsMode,
     ice_servers: Vec<RTCIceServer>,
@@ -575,6 +578,7 @@ where
     pub(crate) fn new(
         inner: Arc<PeerConnectionRef>,
         udp_addrs: Vec<A>,
+        app_udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>,
         tcp_addrs: Vec<A>,
         mdns_mode: MulticastDnsMode,
         ice_servers: Vec<RTCIceServer>,
@@ -612,6 +616,7 @@ where
             pending_ice_configuration: None,
             pending_data_channel_events: HashMap::new(),
             udp_addrs,
+            app_udp_sockets,
             tcp_addrs,
             mdns_mode,
             ice_servers,
@@ -685,6 +690,14 @@ where
             let local_addr = socket.local_addr()?;
             self.udp_sockets
                 .insert(local_addr, runtime.wrap_udp_socket(socket)?);
+        }
+        for socket in &self.app_udp_sockets {
+            match socket.local_addr() {
+                Ok(local_addr) => {
+                    self.udp_sockets.insert(local_addr, Arc::clone(socket));
+                }
+                Err(err) => warn!("Skipping application UDP socket: {err}"),
+            }
         }
 
         let mut tcp_listeners = HashMap::new();
