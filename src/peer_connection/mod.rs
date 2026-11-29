@@ -290,9 +290,8 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// [`local_addr`](AsyncUdpSocket::local_addr), exactly as a bound socket does, and is kept
     /// across ICE-restart rebinds (it is not re-created; the application owns its lifetime).
     ///
-    /// A socket may be unable to reach some destinations (an overlay only routes its own
-    /// addresses). It should then fail those sends with a transient error or drop them, so STUN
-    /// and TURN traffic the gatherer sends through every socket does not tear it down.
+    /// These sockets give host candidates only: no STUN or TURN request is sent through them,
+    /// since they stand for a direct path whose address is already the one to dial.
     pub fn with_udp_sockets(mut self, udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>) -> Self {
         self.udp_sockets = udp_sockets;
         self

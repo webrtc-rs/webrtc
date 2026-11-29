@@ -4,7 +4,8 @@
 //! network stack, a tunnel, an overlay network — whose addresses no OS socket can bind. Here the
 //! overlay is a few lines of in-memory routing between two addresses in `fd00::/8`, and neither
 //! peer binds an OS socket at all. The connection comes up, and the overlay addresses are what
-//! the peers offer as host candidates.
+//! the peers offer as host candidates. They give host candidates only: a STUN server
+//! configured on the connection is never asked through them, and gathering does not wait on it.
 
 use anyhow::Result;
 use std::collections::{HashMap, VecDeque};
@@ -15,7 +16,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceGatheringState, RTCIceServer,
 };
 use webrtc::runtime::{AsyncUdpSocket, RecvMeta, Sender, Transmit, channel};
 
@@ -27,6 +29,8 @@ use common::{block_on, runtime, timeout};
 #[derive(Default)]
 struct Overlay {
     sockets: Mutex<HashMap<SocketAddr, Weak<OverlaySocket>>>,
+    /// Datagrams sent to an address the overlay does not route.
+    stray: Mutex<Vec<SocketAddr>>,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +75,7 @@ impl Overlay {
             .get(&to)
             .and_then(Weak::upgrade)
         else {
+            self.stray.lock().unwrap().push(to);
             return;
         };
         let waker = {
@@ -187,8 +192,20 @@ async fn connects_over_application_sockets_alone() -> Result<()> {
     let (b_gathered, mut b_gathered_rx) = channel::<()>(1);
     let (b_channels, mut b_channels_rx) = channel::<Arc<dyn DataChannel>>(1);
 
+    // A STUN server that never answers: the overlay sockets must not wait on it, nor send it
+    // anything. They give host candidates only.
+    let config = || {
+        RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec!["stun:192.0.2.1:3478".to_string()],
+                ..Default::default()
+            }])
+            .build()
+    };
+
     // No `with_udp_addrs`: these peers have no OS socket at all.
     let a = PeerConnectionBuilder::<String>::new()
+        .with_configuration(config())
         .with_handler(Arc::new(Handler {
             gathered: a_gathered,
             channels: a_channels,
@@ -198,6 +215,7 @@ async fn connects_over_application_sockets_alone() -> Result<()> {
         .build()
         .await?;
     let b = PeerConnectionBuilder::<String>::new()
+        .with_configuration(config())
         .with_handler(Arc::new(Handler {
             gathered: b_gathered,
             channels: b_channels,
@@ -212,9 +230,9 @@ async fn connects_over_application_sockets_alone() -> Result<()> {
         .await?;
     let offer = a.create_offer(None).await?;
     a.set_local_description(offer).await?;
-    timeout(Duration::from_secs(10), a_gathered_rx.recv())
+    timeout(Duration::from_secs(1), a_gathered_rx.recv())
         .await
-        .map_err(|_| anyhow::anyhow!("offerer did not finish gathering"))?;
+        .map_err(|_| anyhow::anyhow!("gathering waited on STUN through an overlay socket"))?;
     let offer = a.local_description().await.expect("offer");
     assert_eq!(
         host_addresses(&offer.sdp),
@@ -260,6 +278,11 @@ async fn connects_over_application_sockets_alone() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("no message arrived"))?
         .expect("message");
     assert_eq!(got, b"over the overlay");
+    assert!(
+        overlay.stray.lock().unwrap().is_empty(),
+        "nothing went to the STUN server through the overlay: {:?}",
+        overlay.stray.lock().unwrap()
+    );
 
     a_task.abort();
     b_task.abort();

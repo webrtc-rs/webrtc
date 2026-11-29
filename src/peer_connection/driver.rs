@@ -734,14 +734,27 @@ where
         // Rebuilt, not updated: a gatherer's STUN clients and TURN allocations are keyed by
         // 5-tuples that no longer exist, so there is nothing in the old ones worth carrying over.
         let local_addrs: Vec<SocketAddr> = self.udp_sockets.keys().copied().collect();
+        // Application sockets give host candidates only: they stand for a direct path the
+        // OS does not know (an overlay, a tunnel), so no STUN or TURN goes through them.
+        let app_addrs: Vec<SocketAddr> = self
+            .app_udp_sockets
+            .iter()
+            .filter_map(|s| s.local_addr().ok())
+            .collect();
+        let relayable: Vec<SocketAddr> = local_addrs
+            .iter()
+            .copied()
+            .filter(|a| !app_addrs.contains(a))
+            .collect();
         self.stun_gatherer = RTCStunGatherer::new(
             local_addrs.clone(),
             self.ice_servers.clone(),
             self.ice_gather_policy,
             Arc::clone(&runtime),
-        );
+        )
+        .with_host_only(app_addrs);
         self.turn_relayer = RTCTurnRelayer::new(
-            local_addrs,
+            relayable,
             self.ice_servers.clone(),
             self.ice_gather_policy,
             self.turn_allocation_refresh_interval_cap,
