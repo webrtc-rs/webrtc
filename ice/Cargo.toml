@@ -37,10 +37,16 @@ tokio = { version = "1.32.0", features = [
 ] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+# TURN over TLS: the caller's ClientConfig, so no crypto provider is chosen here.
+rustls = { version = "0.23.27", default-features = false, features = ["std"] }
+tokio-rustls = { version = "0.26", default-features = false }
 waitgroup = "0.1"
 portable-atomic = "1.6"
 
 [dev-dependencies]
+# TURN over TLS in the gathering tests: a test CA, and a crypto provider.
+rcgen = "0.13"
+rustls = { version = "0.23.27", default-features = false, features = ["std", "ring"] }
 regex = "1.9.5"
 env_logger = "0.11.3"
 chrono = "0.4.28"

@@ -51,6 +51,8 @@ regex = "1.9.5"
 smol_str = { version = "0.2", features = ["serde"] }
 url = "2"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
+# `SettingEngine::set_turn_tls_config` takes the caller's TLS configuration for `turns:`.
+rustls = { version = "0.23.27", default-features = false, features = ["std"] }
 ring = "0.17.14"
 sha2 = "0.10"
 lazy_static = "1.4"
