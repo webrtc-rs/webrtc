@@ -79,6 +79,18 @@ struct GatherCandidatesSrflxParams {
     agent_internal: Arc<AgentInternal>,
 }
 
+/// A TURN server as [`Agent::reach_turn_server`] reached it: the connection the TURN client uses, its local address, the
+/// server's address and how it was reached (`udp`, `tcp`, `tls`).
+pub(crate) struct ReachedTurnServer {
+    conn: Arc<dyn Conn + Send + Sync>,
+    local: SocketAddr,
+    server: String,
+    protocol: &'static str,
+}
+
+/// How long connecting to a TURN server over TCP, and its TLS handshake, may each take.
+const TURN_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 impl Agent {
     pub(crate) async fn gather_candidates_internal(params: GatherCandidatesInternalParams) {
         Self::set_gathering_state(
@@ -735,6 +747,129 @@ impl Agent {
         wg.wait().await;
     }
 
+    /// A connection to the TURN server `url` names, as its scheme and transport say: UDP from a socket of the server's
+    /// address family (IPv6 included), TCP, or TLS over TCP with the agent's `turn_tls` (RFC 8656 §12.5's framing,
+    /// [`turn::stream::StreamConn`]). `None`, logged, when it can't be reached, or the URL is one these don't handle
+    /// (`turns:` over UDP, DTLS; TCP on a virtual network).
+    async fn reach_turn_server(
+        url: &Url,
+        net: &Arc<Net>,
+        agent_internal: &Arc<AgentInternal>,
+    ) -> Option<ReachedTurnServer> {
+        let name = agent_internal.get_name();
+        // The URL keeps an IPv6 literal without its brackets.
+        let host_port = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
+        match (url.scheme, url.proto) {
+            (SchemeType::Turn, ProtoType::Udp) => {
+                // A virtual network is IPv4; otherwise the socket follows the server's first address.
+                let any = if net.is_virtual() {
+                    "0.0.0.0:0"
+                } else {
+                    match tokio::net::lookup_host(&host_port)
+                        .await
+                        .ok()
+                        .and_then(|mut addrs| addrs.next())
+                    {
+                        Some(addr) if addr.is_ipv6() => "[::]:0",
+                        _ => "0.0.0.0:0",
+                    }
+                };
+                let conn = match net.bind(SocketAddr::from_str(any).ok()?).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        log::warn!("[{name}]: Failed to listen due to error: {err}");
+                        return None;
+                    }
+                };
+                let local = conn.local_addr().ok()?;
+                Some(ReachedTurnServer {
+                    conn,
+                    local,
+                    server: host_port,
+                    protocol: "udp",
+                })
+            }
+            (scheme @ (SchemeType::Turn | SchemeType::Turns), ProtoType::Tcp) => {
+                if net.is_virtual() {
+                    log::warn!(
+                        "[{name}]: TURN over TCP isn't available on a virtual network: {url}"
+                    );
+                    return None;
+                }
+                let tcp = match tokio::time::timeout(
+                    TURN_CONNECT_TIMEOUT,
+                    tokio::net::TcpStream::connect(&host_port),
+                )
+                .await
+                {
+                    Ok(Ok(tcp)) => tcp,
+                    Ok(Err(err)) => {
+                        log::warn!("[{name}]: Failed to connect to TURN server {host_port}: {err}");
+                        return None;
+                    }
+                    Err(_) => {
+                        log::warn!("[{name}]: Timed out connecting to TURN server {host_port}");
+                        return None;
+                    }
+                };
+                let _ = tcp.set_nodelay(true);
+                let (local, remote) = (tcp.local_addr().ok()?, tcp.peer_addr().ok()?);
+                if scheme == SchemeType::Turn {
+                    return Some(ReachedTurnServer {
+                        conn: turn::stream::stream_conn(tcp, local, remote),
+                        local,
+                        server: remote.to_string(),
+                        protocol: "tcp",
+                    });
+                }
+                let Some(config) = agent_internal.turn_tls.clone() else {
+                    log::warn!("[{name}]: No TLS configuration for TURN over TLS: {url}");
+                    return None;
+                };
+                let server_name = match rustls::pki_types::ServerName::try_from(url.host.clone()) {
+                    Ok(name) => name,
+                    Err(err) => {
+                        log::warn!(
+                            "[{name}]: A TURN server's name TLS can't check: {}: {err}",
+                            url.host
+                        );
+                        return None;
+                    }
+                };
+                let tls = match tokio::time::timeout(
+                    TURN_CONNECT_TIMEOUT,
+                    tokio_rustls::TlsConnector::from(config).connect(server_name, tcp),
+                )
+                .await
+                {
+                    Ok(Ok(tls)) => tls,
+                    Ok(Err(err)) => {
+                        log::warn!("[{name}]: TLS to TURN server {host_port} failed: {err}");
+                        return None;
+                    }
+                    Err(_) => {
+                        log::warn!("[{name}]: Timed out in TLS to TURN server {host_port}");
+                        return None;
+                    }
+                };
+                Some(ReachedTurnServer {
+                    conn: turn::stream::stream_conn(tls, local, remote),
+                    local,
+                    server: remote.to_string(),
+                    protocol: "tls",
+                })
+            }
+            _ => {
+                log::warn!("[{name}]: Unable to handle URL in gather_candidates_relay {url}");
+                None
+            }
+        }
+    }
+
     pub(crate) async fn gather_candidates_relay(
         urls: Vec<Url>,
         net: Arc<Net>,
@@ -763,7 +898,6 @@ impl Agent {
                 return;
             }
 
-            let network = NetworkType::Udp4.to_string();
             let net2 = Arc::clone(&net);
             let agent_internal2 = Arc::clone(&agent_internal);
 
@@ -771,38 +905,21 @@ impl Agent {
             tokio::spawn(async move {
                 let _d = w;
 
-                let turn_server_addr = format!("{}:{}", url.host, url.port);
-
-                let (loc_conn, rel_addr, rel_port) =
-                    if url.proto == ProtoType::Udp && url.scheme == SchemeType::Turn {
-                        let loc_conn = match net2.bind(SocketAddr::from_str("0.0.0.0:0")?).await {
-                            Ok(c) => c,
-                            Err(err) => {
-                                log::warn!(
-                                    "[{}]: Failed to listen due to error: {}",
-                                    agent_internal2.get_name(),
-                                    err
-                                );
-                                return Ok(());
-                            }
-                        };
-
-                        let local_addr = loc_conn.local_addr()?;
-                        let rel_addr = local_addr.ip().to_string();
-                        let rel_port = local_addr.port();
-                        (loc_conn, rel_addr, rel_port)
-                    /*TODO: case url.proto == ProtoType::UDP && url.scheme == SchemeType::TURNS{
-                    case a.proxyDialer != nil && url.Proto == ProtoTypeTCP && (url.Scheme == SchemeTypeTURN || url.Scheme == SchemeTypeTURNS):
-                    case url.Proto == ProtoTypeTCP && url.Scheme == SchemeTypeTURN:
-                    case url.Proto == ProtoTypeTCP && url.Scheme == SchemeTypeTURNS:*/
-                    } else {
-                        log::warn!(
-                            "[{}]: Unable to handle URL in gather_candidates_relay {}",
-                            agent_internal2.get_name(),
-                            url
-                        );
-                        return Ok(());
-                    };
+                let name = agent_internal2.get_name().to_owned();
+                let Some(reached) = Self::reach_turn_server(&url, &net2, &agent_internal2).await
+                else {
+                    return Ok(());
+                };
+                let (loc_conn, rel_addr, rel_port, turn_server_addr, relay_protocol) = (
+                    reached.conn,
+                    reached.local.ip().to_string(),
+                    reached.local.port(),
+                    reached.server,
+                    reached.protocol,
+                );
+                log::debug!(
+                    "[{name}]: reached TURN server {turn_server_addr} over {relay_protocol}"
+                );
 
                 let cfg = turn::client::ClientConfig {
                     stun_serv_addr: String::new(),
@@ -853,6 +970,11 @@ impl Agent {
                 };
 
                 let raddr = relay_conn.local_addr()?;
+                let network = if raddr.is_ipv6() {
+                    NetworkType::Udp6.to_string()
+                } else {
+                    NetworkType::Udp4.to_string()
+                };
                 let relay_config = CandidateRelayConfig {
                     base_config: CandidateBaseConfig {
                         network: network.clone(),
@@ -865,6 +987,7 @@ impl Agent {
                     rel_addr,
                     rel_port,
                     relay_client: Some(Arc::clone(&client)),
+                    relay_protocol: relay_protocol.to_owned(),
                 };
 
                 let candidate: Arc<dyn Candidate + Send + Sync> =

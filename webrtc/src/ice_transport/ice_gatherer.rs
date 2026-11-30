@@ -134,6 +134,7 @@ impl RTCIceGatherer {
             local_pwd: self.setting_engine.candidates.password.clone(),
             //TODO: TCPMux:                 self.setting_engine.iceTCPMux,
             //TODO: ProxyDialer:            self.setting_engine.iceProxyDialer,
+            turn_tls: self.setting_engine.turn_tls.clone(),
             ..Default::default()
         };
 

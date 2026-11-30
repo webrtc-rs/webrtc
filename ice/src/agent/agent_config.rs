@@ -162,6 +162,10 @@ pub struct AgentConfig {
     /// DTLS.
     pub insecure_skip_verify: bool,
 
+    /// The TLS client configuration for `turns:` servers (TURN over TLS over TCP). Without one, `turns:` URLs are
+    /// left out of gathering.
+    pub turn_tls: Option<Arc<rustls::ClientConfig>>,
+
     /// Include loopback addresses in the candidate list.
     pub include_loopback: bool,
 }

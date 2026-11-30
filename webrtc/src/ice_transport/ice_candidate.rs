@@ -35,6 +35,9 @@ pub struct RTCIceCandidate {
     pub related_address: String,
     pub related_port: u16,
     pub tcp_type: String,
+    /// How a relay candidate reaches its TURN server: `udp`, `tcp` or `tls` (W3C's `relayProtocol`); empty for other
+    /// candidates.
+    pub relay_protocol: String,
 }
 
 /// Conversion for ice_candidates
@@ -66,6 +69,7 @@ impl From<&Arc<dyn Candidate + Send + Sync>> for RTCIceCandidate {
             tcp_type: c.tcp_type().to_string(),
             related_address,
             related_port,
+            relay_protocol: c.relay_protocol(),
         }
     }
 }
@@ -115,6 +119,7 @@ impl RTCIceCandidate {
                     rel_addr: self.related_address.clone(),
                     rel_port: self.related_port,
                     relay_client: None, //TODO?
+                    relay_protocol: self.relay_protocol.clone(),
                 };
                 config.new_candidate_relay()?
             }
