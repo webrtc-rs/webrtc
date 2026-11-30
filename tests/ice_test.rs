@@ -4,9 +4,10 @@ use rtc::ice::mdns::MulticastDnsMode;
 use rtc::peer_connection::transport::RTCIceCandidate;
 use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM, ATTR_USERNAME};
 use rtc::stun::error_code::CODE_UNAUTHORIZED;
+use rtc::stun::integrity::MessageIntegrity;
 use rtc::stun::message::{
     CLASS_ERROR_RESPONSE, CLASS_SUCCESS_RESPONSE, Getter, METHOD_ALLOCATE,
-    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, MessageType,
+    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, MessageType, Setter,
 };
 use rtc::stun::textattrs::{Nonce, Realm, Username};
 use rtc::turn::proto::lifetime::Lifetime;
@@ -83,10 +84,11 @@ impl PeerConnectionEventHandler for CandidateTypeTracker {
 ///
 /// `username_tx` reports `(method, username)` for every authenticated request that carries
 /// a credential, so a test can tell *how* a credential reached the server — an `Allocate`
-/// for a fresh allocation, or a `Refresh` re-signing an existing one (issue #835).
+/// for a fresh allocation, or a `Refresh` using an existing allocation's identity.
 async fn run_mock_turn_server(
     turn_socket: Arc<dyn AsyncUdpSocket>,
     relay_addr: SocketAddr,
+    password: &'static str,
     username_tx: Option<Sender<(&'static str, String)>>,
 ) {
     let mut buf = vec![0u8; 2048];
@@ -101,7 +103,7 @@ async fn run_mock_turn_server(
             continue;
         }
 
-        let response = match msg.typ.method {
+        let mut response = match msg.typ.method {
             METHOD_ALLOCATE => {
                 if msg.get(ATTR_NONCE).is_ok() {
                     report_username(&username_tx, "allocate", &msg);
@@ -117,6 +119,9 @@ async fn run_mock_turn_server(
             METHOD_CREATE_PERMISSION => build_turn_create_permission_success(msg.transaction_id),
             _ => continue,
         };
+        if response.typ.class == CLASS_SUCCESS_RESPONSE {
+            sign_turn_response(&mut response, &msg, password);
+        }
 
         if turn_socket.send_to(&response.raw, peer_addr).await.is_err() {
             break;
@@ -135,6 +140,24 @@ fn report_username(
             let _ = tx.try_send((method, username.text.clone()));
         }
     }
+}
+
+/// Signs a response with the long-term credentials of the request, as TURN servers have to.
+fn sign_turn_response(response: &mut StunMessage, request: &StunMessage, password: &str) {
+    let mut username = Username::new(ATTR_USERNAME, String::new());
+    username
+        .get_from(request)
+        .expect("the request is authenticated");
+    let provider = rtc::crypto::default_provider().expect("a built-in crypto provider for tests");
+    MessageIntegrity::new_long_term_integrity_with_provider(
+        username.text,
+        "webrtc.rs".to_owned(),
+        password.to_owned(),
+        provider.crypto(),
+    )
+    .expect("failed to derive the TURN integrity key")
+    .add_to(response)
+    .expect("failed to sign TURN response");
 }
 
 fn build_turn_refresh_success(transaction_id: rtc::stun::message::TransactionId) -> StunMessage {
@@ -557,6 +580,7 @@ fn test_turn_relay_gathering_with_mock_turn_server() {
         let turn_task = runtime.spawn(Box::pin(run_mock_turn_server(
             turn_socket,
             relay_addr,
+            "pass",
             None,
         )));
 
@@ -636,6 +660,7 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
         let turn_task = runtime.spawn(Box::pin(run_mock_turn_server(
             turn_socket,
             relay_addr,
+            "password-a",
             Some(username_tx),
         )));
 
@@ -702,27 +727,19 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
             .expect("Failed to update ICE server configuration");
         pc.restart_ice().await.expect("Failed to restart ICE");
 
-        // The rotated credential must reach the server — but as a **Refresh** re-signing the
-        // existing allocation, not a second Allocate. An allocation is a 5-tuple resource
-        // independent of the credential that created it, and `local_addrs` is fixed at
-        // relayer construction, so re-Allocating here would reuse the same 5-tuple and a
-        // conforming server would reject it with 437 (RFC 5766 §6.2) — issue #835. This mock
-        // answers every Allocate with success, so the method assertion is what guards it;
-        // `turn_credential_rotation.rs` covers the same property against a real server.
-        let (restarted_method, restarted_username) =
-            timeout(Duration::from_secs(5), username_rx.recv())
-                .await
-                .expect("Timed out waiting for the rotated credential to reach the server")
-                .expect("TURN username channel closed");
-        assert_eq!(
-            (restarted_method, restarted_username.as_str()),
-            ("refresh", "username-b"),
-            "a pure credential rotation must re-sign the existing allocation with a Refresh, \
-             not re-Allocate on the same 5-tuple (issue #835)"
-        );
         timeout(Duration::from_secs(5), gathering_rx.recv())
             .await
             .expect("Timed out waiting for restarted relay gathering");
+        // Reusing the allocation must retain its authenticated identity. The
+        // previous assertion expected username-b in Refresh, which would be
+        // rejected with 441 by an RFC 8656 section 5 server.
+        assert!(
+            timeout(Duration::from_millis(100), username_rx.recv())
+                .await
+                .is_err(),
+            "configuration updates must not re-sign an existing allocation"
+        );
+        pc.close().await.unwrap();
 
         turn_task.abort();
     });
