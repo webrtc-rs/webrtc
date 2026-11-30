@@ -94,6 +94,7 @@ pub struct SettingEngine {
     pub(crate) disable_srtp_replay_protection: bool,
     pub(crate) disable_srtcp_replay_protection: bool,
     pub(crate) vnet: Option<Arc<Net>>,
+    pub(crate) turn_tls: Option<Arc<rustls::ClientConfig>>,
     //BufferFactory                             :func(packetType packetio.BufferPacketType, ssrc uint32) io.ReadWriteCloser,
     //iceTCPMux                                 :ice.TCPMux,?
     //iceProxyDialer                            :proxy.Dialer,?
@@ -263,6 +264,12 @@ impl SettingEngine {
     /// learning WebRTC concepts or testing your application in a lab environment
     pub fn set_vnet(&mut self, vnet: Option<Arc<Net>>) {
         self.vnet = vnet;
+    }
+
+    /// set_turn_tls_config sets the TLS client configuration `turns:` ICE servers (TURN over TLS over TCP) are reached
+    /// with: its roots, its verifier, its crypto provider. Without one, `turns:` servers are left out of gathering.
+    pub fn set_turn_tls_config(&mut self, config: Option<Arc<rustls::ClientConfig>>) {
+        self.turn_tls = config;
     }
 
     /// set_ice_multicast_dns_mode controls if ice queries and generates mDNS ICE Candidates

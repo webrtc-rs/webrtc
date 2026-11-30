@@ -57,6 +57,8 @@ pub struct CandidateBase {
     pub(crate) network: String,
     //CandidateRelay
     pub(crate) relay_client: Option<Arc<turn::client::Client>>,
+    /// How a relay candidate reaches its TURN server: `udp`, `tcp` or `tls` (empty for other candidates).
+    pub(crate) relay_protocol: String,
 }
 
 impl Default for CandidateBase {
@@ -84,6 +86,7 @@ impl Default for CandidateBase {
             priority_override: 0,
             network: String::new(),
             relay_client: None,
+            relay_protocol: String::new(),
         }
     }
 }
@@ -201,6 +204,10 @@ impl Candidate for CandidateBase {
 
     fn tcp_type(&self) -> TcpType {
         self.tcp_type
+    }
+
+    fn relay_protocol(&self) -> String {
+        self.relay_protocol.clone()
     }
 
     /// Returns the string representation of the ICECandidate.
