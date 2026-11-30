@@ -35,7 +35,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! webrtc = { version = "0.21", default-features = false, features = ["runtime-smol"] }
+//! webrtc = { version = "0.22", default-features = false, features = ["runtime-smol"] }
 //! ```
 //!
 //! Additional runtimes (async-std, embassy) are on the roadmap behind the same

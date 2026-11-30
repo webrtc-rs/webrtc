@@ -31,6 +31,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A received RTP packet with the padding bit set and a padding count of 0 is dropped, as RFC 3550
+  section 5.1 does not allow it ([rtc#327](https://github.com/webrtc-rs/rtc/issues/327)).
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
   connection (`RTCPeerConnection::crypto_provider()`) rather than constructing one, so a
   connection uses exactly one provider throughout. A CI check asserts `webrtc` depends on no
