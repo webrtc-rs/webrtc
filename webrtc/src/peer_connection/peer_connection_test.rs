@@ -1017,3 +1017,42 @@ async fn test_receiver_reuse_during_renegotiation_issue_749() -> Result<()> {
 
     Ok(())
 }
+
+/// setConfiguration's new ICE servers reach the gatherer, and its agent once there is one, so the next
+/// gathering (an ICE restart's) uses them: for example TURN credentials renewed before the first expire.
+#[tokio::test]
+async fn test_set_configuration_ice_servers_reach_the_gatherer() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let server = |username: &str| RTCIceServer {
+        urls: vec!["turn:127.0.0.1:3478".to_owned()],
+        username: username.to_owned(),
+        credential: "secret".to_owned(),
+    };
+    let pc = api
+        .new_peer_connection(RTCConfiguration {
+            ice_servers: vec![server("1000:first")],
+            ..Default::default()
+        })
+        .await?;
+    // The first local description starts gathering, which creates the agent.
+    pc.create_data_channel("data", None).await?;
+    let offer = pc.create_offer(None).await?;
+    pc.set_local_description(offer).await?;
+    assert!(pc.internal.ice_gatherer.get_agent().await.is_some());
+
+    let mut config = pc.get_configuration().await;
+    config.ice_servers = vec![server("2000:renewed")];
+    pc.set_configuration(config).await?;
+    {
+        let servers = pc.internal.ice_gatherer.validated_servers.lock().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].username, "2000:renewed");
+    }
+    assert_eq!(
+        pc.get_configuration().await.ice_servers[0].username,
+        "2000:renewed"
+    );
+
+    pc.close().await?;
+    Ok(())
+}
