@@ -1053,6 +1053,7 @@ mod tests {
     fn credential_rotation_preserves_existing_allocation_authentication() {
         futures::executor::block_on(async {
             use rtc::stun::attributes::ATTR_USERNAME;
+            use rtc::stun::integrity::MessageIntegrity;
             use rtc::stun::message::{Getter, METHOD_ALLOCATE, METHOD_REFRESH};
             use rtc::stun::textattrs::Username;
             use rtc::turn::proto::lifetime::Lifetime;
@@ -1101,6 +1102,15 @@ mod tests {
                         port: local_addr.port(),
                     }),
                     Box::new(Lifetime(Duration::from_secs(600))),
+                    Box::new(
+                        MessageIntegrity::new_long_term_integrity_with_provider(
+                            "original".to_owned(),
+                            "webrtc.rs".to_owned(),
+                            "original-password".to_owned(),
+                            rtc::crypto::default_provider().unwrap().crypto(),
+                        )
+                        .unwrap(),
+                    ),
                 ])
                 .unwrap();
             relayer
