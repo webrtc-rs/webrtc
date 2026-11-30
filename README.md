@@ -60,7 +60,7 @@ alt="Recall.ai">
 - [Getting Started](#getting-started)
 - [The architecture](#the-architecture)
 - [Release lines](#release-lines)
-- [What's in 0.21](#whats-in-021)
+- [What's in 0.22](#whats-in-022)
 - [How to Provide Feedback](#how-to-provide-feedback)
 - [Building and Testing](#building-and-testing)
 - [Semantic Versioning](#semantic-versioning)
@@ -96,7 +96,7 @@ Add the crate:
 
 ```toml
 [dependencies]
-webrtc = "0.21.0"
+webrtc = "0.22"
 ```
 
 **Feature flags:**
@@ -240,67 +240,38 @@ simulcast, ICE restart, insertable streams, and more.
 
 ### Release lines
 
-- **`v0.21.x`** — currently `v0.21.0`, and the recommended choice today. The pre-1.0 line, working towards a
-  stable public API; see [what's in 0.21](#whats-in-021) below.
-- **`v0.20.x`** — the previous line.
+- **`v0.22.x`** — currently `v0.22.0`, and the recommended choice today. The pre-1.0 line, working towards a
+  stable public API; see [what's in 0.22](#whats-in-022) below.
+- **`v0.21.x`** — the previous line.
 
 While the version is `0.x`, a minor bump may carry breaking changes
 (see [Semantic Versioning](#semantic-versioning)). Once `1.0` ships, that stops being true — which is the whole
-point of the `0.21` work.
+point of the pre-`1.0` work.
 
-### What's in 0.21
+### What's in 0.22
 
-`v0.21` is the run-up to `1.0`, whose goal is a **stable public API** — not every feature, but an API that will
-not break under you. Work so far:
+`v0.22` continues the run-up to `1.0`, whose goal is a **stable public API** — not every feature, but an API that
+will not break under you. New in this release:
 
-✅ **Extensibility, before the freeze** — public enums are `#[non_exhaustive]` and the traits this crate alone
-implements are sealed, so variants and methods can be added later without a major bump. This cannot be done
-*after* `1.0`, which is why it came first.
+✅ **RTP padding is kept** — `rtp::Header` has a `padding_size`, the number of padding octets after the payload.
+Packets read from a remote track say how much padding they carried, and packets written to a local track are sent
+with the padding the application chooses, up to 255 octets, as a bandwidth prober needs.
 
-✅ **A provider-neutral cryptographic API** — every cryptographic operation in the stack now goes through the
-new `rtc-crypto` crate rather than a hard-wired backend. `RTCCryptoProvider` bundles an operations trait and a
-CSPRNG; `crypto-ring` (default) and `crypto-aws-lc-rs` ship built in and are **additive** (enabling both builds,
-and `ring` stays the default selection). The provider is chosen **per peer connection** — there is no
-process-global provider to install — so two connections in one process can use different ones. Build with
-neither feature and supply your own for OpenSSL, a FIPS-validated module, an HSM or a platform backend;
-`rtc-crypto`'s conformance suite validates it against the same RFC vectors the built-ins pass. No cryptography
-happens in this crate; a CI check enforces that.
-
-✅ **Faster per-packet crypto** — key schedules moved off the per-packet path. SRTP keys its MACs once per
-context (~40% faster per RTCP packet), DTLS CBC keys its record MACs at epoch setup (~4-7% faster), AES-CTR is
-batched (~9-10% faster on a 1200-byte payload), and the built-in CSPRNG no longer reads the OS per record —
-DTLS GCM record encryption went from 1.015 µs to 262 ns. Every per-packet benchmark is at parity with or
-faster than the pre-migration baseline.
-
-✅ **Deterministic time** — the Sans-I/O core no longer reads a clock. Time is an input, threaded from
-`Runtime::now()`, so `runtime-mock`'s virtual clock genuinely drives ICE timeouts, DTLS retransmits and SCTP
-RTO. Advancing a mock clock by 30 s now produces real protocol transitions instead of nothing.
-
-✅ **No silent drops on data channels** — a slow consumer used to lose messages on a *reliable* channel once
-the internal hand-off queue filled. The driver now keeps them and stops pulling from the core, so back-pressure
-reaches SCTP's receive window and the peer is throttled instead. Media is unaffected by a stalled data channel.
-
-✅ **Faster and more correct SCTP setup** — the initial T1-init/T1-cookie RTO is now the 1 s that RFC 9260 §16
-recommends, rather than the 3 s inherited from RFC 4960, so a lost first handshake packet is retried a second
-in rather than three. And an inbound `DATA_CHANNEL_OPEN` that arrives before the local association reaches
-`Established` is now held until it does, instead of announcing a channel as open over a transport that would
-reject the first thing written to it.
-
-⚠️ **One behaviour change to note** — `MediaEngine::register_default_codecs` no longer registers
-`video/ulpfec`, because the receive path does not recover media from ULPFEC packets. This changes the default
-offer's SDP: payload type 116 is gone. Register it explicitly with `MIME_TYPE_ULP_FEC` if you need it.
+⚠️ **Breaking changes** — a `Header` struct literal that names every field needs `padding_size: 0`, or
+`..Default::default()`. A received packet with the padding bit set and a padding count of 0, which RFC 3550 does
+not allow, is dropped.
 
 Track the remaining work in [The path to webrtc 1.0](https://github.com/webrtc-rs/webrtc/issues/836).
 
 ### How to Provide Feedback
 
-We welcome your input as `v0.20.x` and `v0.21.x` grow:
+We welcome your input as `v0.21.x` and `v0.22.x` grow:
 
 - Review the [architecture blog post](https://webrtc.rs/blog/2026/01/31/async-friendly-webrtc-architecture.html)
 - Join discussions on [GitHub Issues](https://github.com/webrtc-rs/webrtc/issues)
 - Chat with us on [Discord](https://discord.gg/4Ju8UHdXMs)
 
-**New projects:** start on `v0.21.0`.  
+**New projects:** start on `v0.22`.  
 **Hit a gap?** Open an issue — reports of what is missing directly shape what we prioritise before `1.0`.
 
 ## Building and Testing
