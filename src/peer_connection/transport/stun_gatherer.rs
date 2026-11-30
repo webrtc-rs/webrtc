@@ -93,7 +93,7 @@ impl RTCStunGatherer {
         ice_gather_policy: RTCIceTransportPolicy,
     ) {
         for (_, mut stun_client) in self.stun_clients.drain() {
-            let _ = stun_client.close();
+            let _ = stun_client.close(self.runtime.now());
         }
         self.wouts.clear();
         self.events.clear();
@@ -362,7 +362,7 @@ impl Protocol<TaggedBytesMut, (), RTCStunGatherEventIn> for RTCStunGatherer {
         match evt {
             RTCStunGatherEventIn::SocketWriteFailure(four_tuple) => {
                 if let Some(mut stun_client) = self.stun_clients.remove(&four_tuple) {
-                    let _ = stun_client.close();
+                    let _ = stun_client.close(self.runtime.now());
 
                     if self.stun_clients.is_empty() && self.state != RTCIceGatheringState::Complete
                     {
@@ -424,7 +424,7 @@ impl Protocol<TaggedBytesMut, (), RTCStunGatherEventIn> for RTCStunGatherer {
 
         for four_tuple in finished {
             if let Some(mut stun_client) = self.stun_clients.remove(&four_tuple) {
-                let _ = stun_client.close();
+                let _ = stun_client.close(self.runtime.now());
 
                 if self.stun_clients.is_empty() && self.state != RTCIceGatheringState::Complete {
                     self.state = RTCIceGatheringState::Complete;
@@ -454,9 +454,9 @@ impl Protocol<TaggedBytesMut, (), RTCStunGatherEventIn> for RTCStunGatherer {
         eto
     }
 
-    fn close(&mut self) -> Result<(), Self::Error> {
+    fn close(&mut self, now: Self::Time) -> Result<(), Self::Error> {
         for (_, mut stun_client) in self.stun_clients.drain() {
-            let _ = stun_client.close();
+            let _ = stun_client.close(now);
         }
         Ok(())
     }

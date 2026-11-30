@@ -631,7 +631,7 @@ where
         // 5-tuple, leaving it on the server until it expires. The initial bind has no previous
         // generation to release.
         if !self.udp_sockets.is_empty() {
-            self.turn_relayer.close()?;
+            self.turn_relayer.close(runtime.now())?;
             self.poll_writes().await?;
         }
 
@@ -1920,7 +1920,7 @@ where
     /// the driver stops, so the server frees them now rather than when their lifetime expires
     /// (webrtc#903). The sockets are about to go, so this is the last chance to send them.
     async fn release_turn_allocations(&mut self) {
-        if let Err(err) = self.turn_relayer.close() {
+        if let Err(err) = self.turn_relayer.close(self.inner.runtime.now()) {
             error!("Failed to close turn_relayer: {}", err);
         }
         if let Err(err) = self.poll_writes().await {

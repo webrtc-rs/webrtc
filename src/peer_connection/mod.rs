@@ -1128,7 +1128,7 @@ impl PeerConnection for PeerConnectionImpl {
     async fn close(&self) -> Result<()> {
         {
             let mut core = self.inner.core.lock().await;
-            core.close()?;
+            core.close(self.inner.runtime.now())?;
         }
         // Mark closing before waking the driver, so it stops even if the wake is
         // ever dropped (mirrors `Drop`; see `PeerConnectionRef::closing`).

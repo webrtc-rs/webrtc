@@ -303,7 +303,7 @@ async fn run_test() -> Result<()> {
                 "WebRTC should have received at least 3 messages before close"
             );
             webrtc_pc.close().await?;
-            rtc_pc.close()?;
+            rtc_pc.close(Instant::now())?;
             return Ok(());
         }
 
@@ -352,7 +352,7 @@ async fn run_test() -> Result<()> {
     }
 
     webrtc_pc.close().await?;
-    rtc_pc.close()?;
+    rtc_pc.close(Instant::now())?;
     Err(anyhow::anyhow!(
         "Test timeout - data channel close not detected by WebRTC in time"
     ))
