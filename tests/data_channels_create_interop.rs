@@ -316,7 +316,7 @@ async fn run_test() -> Result<()> {
                 "RTC should have received the echoed message"
             );
             webrtc_pc.close().await?;
-            rtc_pc.close()?;
+            rtc_pc.close(Instant::now())?;
             return Ok(());
         }
 

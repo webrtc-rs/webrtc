@@ -682,7 +682,7 @@ async fn run_test() -> Result<()> {
     );
 
     webrtc_pc.close().await?;
-    rtc_pc.close()?;
+    rtc_pc.close(Instant::now())?;
 
     log::info!("=== ICE Restart Test (initiated by WebRTC) Completed Successfully ===");
     Ok(())

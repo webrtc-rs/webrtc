@@ -33,6 +33,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A received RTP packet with the padding bit set and a padding count of 0 is dropped, as RFC 3550
   section 5.1 does not allow it ([rtc#327](https://github.com/webrtc-rs/rtc/issues/327)).
+- `rtc` is on `sansio` 2.0, whose `Protocol::close` takes the time
+  ([rtc#341](https://github.com/webrtc-rs/rtc/issues/341)). `PeerConnection::close` is unchanged: it
+  passes the runtime's time on, so what it sends is stamped with the time of the close. An
+  `Interceptor` implementation that overrides `close` takes the parameter.
+- Closing a peer connection raises the ICE connection state change to `Closed` in the core again;
+  it had been dropped since 0.21. The driver usually stops before it polls that event, so a handler
+  should not rely on seeing it.
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
   connection (`RTCPeerConnection::crypto_provider()`) rather than constructing one, so a
   connection uses exactly one provider throughout. A CI check asserts `webrtc` depends on no
