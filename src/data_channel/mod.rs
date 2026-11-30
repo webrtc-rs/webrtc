@@ -614,7 +614,7 @@ impl DataChannel for DataChannelImpl {
             peer_connection
                 .data_channel(self.id)
                 .ok_or(Error::ErrDataChannelClosed)?
-                .close(self.inner.runtime.now())?;
+                .close()?;
         }
 
         self.inner.wake_writes().await;
