@@ -1279,7 +1279,7 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn set_remote_description(&self, desc: RTCSessionDescription) -> Result<()> {
-        let tcp_passive;
+        let (tcp_passive, remote_restarted);
         {
             let mut core = self.inner.core.lock().await;
             // An answerer is never told a restart is coming: it just receives a description
@@ -1295,19 +1295,28 @@ impl PeerConnection for PeerConnectionImpl {
             // Read before `desc` moves into the core; acted on only once the core accepts it, so
             // a rejected description never triggers a dial.
             tcp_passive = remote_tcp_passive_candidates(&desc);
+            remote_restarted = core
+                .remote_description()
+                .and_then(ice_credentials)
+                .zip(ice_credentials(&desc))
+                .is_some_and(|(current, new)| current != new);
             core.set_remote_description(self.inner.runtime.now(), desc)?;
         }
-        for c in tcp_passive {
-            // overflow: awaited — producer is the application in `set_remote_description`.
+        if remote_restarted || !tcp_passive.is_empty() {
+            // overflow: awaited — producer is the application in `set_remote_description`. One
+            // event per description; see `RemoteIceTcpPassiveCandidates`.
             if let Err(err) = self
                 .inner
                 .driver_event_tx
-                .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidate(c))
+                .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
+                    candidates: tcp_passive,
+                    remote_restarted,
+                })
                 .await
             {
                 // The driver is gone, so the connection is closed; the description itself is
                 // already applied, which is what the caller asked for.
-                warn!("Failed to hand remote TCP passive candidate to the driver: {err:?}");
+                warn!("Failed to hand remote TCP passive candidates to the driver: {err:?}");
             }
         }
         // Wake the driver so it re-polls its timeout. When both local and remote
@@ -1352,7 +1361,10 @@ impl PeerConnection for PeerConnectionImpl {
             // overflow: awaited — producer is the application in `add_ice_candidate`.
             self.inner
                 .driver_event_tx
-                .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidate(c))
+                .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
+                    candidates: vec![c],
+                    remote_restarted: false,
+                })
                 .await
                 .map_err(|e| Error::Other(format!("{:?}", e)))
         } else {

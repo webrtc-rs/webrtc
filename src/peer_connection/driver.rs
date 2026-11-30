@@ -11,7 +11,7 @@ use crate::media_stream::track_local::TrackLocalEvent;
 use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::PeerConnectionRef;
-use crate::peer_connection::transport::tcp_transport::RTCTcpTransport;
+use crate::peer_connection::transport::tcp_transport::{RTCTcpTransport, TcpPassiveDialer};
 use crate::peer_connection::transport::{
     MAX_GSO_BATCH_BYTES, MAX_GSO_SEGMENTS, MIN_GSO_RUN, SocketRecvResult, UDP_RECV_BUF_LEN,
     gro_recv_buf_len, is_retryable_socket_recv_error,
@@ -43,7 +43,7 @@ use rtc::shared::ifaces::ifaces;
 use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use rtc::{rtcp, rtp};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::IoSliceMut;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -475,29 +475,28 @@ fn is_link_local(ip: &IpAddr) -> bool {
     }
 }
 
-/// Decides whether a remote passive ICE-TCP candidate should be dialed, recording it if so.
-///
-/// Returns the address to dial, or `None` when the candidate's address is not an IP literal
-/// (the same parse [`RTCTcpTransport::connect`] does) or was already dialed in this transport
-/// generation. One candidate can reach the driver from the remote description and again from
-/// `add_ice_candidate` or a renegotiation, and only the first delivery may open a stream.
-fn should_dial_tcp_passive(
-    dialed: &mut HashSet<SocketAddr>,
-    candidate: &Candidate,
-) -> Option<SocketAddr> {
-    let ip = candidate.address().parse::<IpAddr>().ok()?;
-    let addr = SocketAddr::new(ip, candidate.port());
-    dialed.insert(addr).then_some(addr)
-}
-
 /// Unified inner message type for the peer connection driver
 #[derive(Debug)]
 pub(crate) enum PeerConnectionDriverEvent {
     SenderRtp(RTCRtpSenderId, rtp::Packet),
     SenderRtcp(RTCRtpSenderId, Vec<Box<dyn rtcp::Packet>>),
     ReceiverRtcp(RTCRtpReceiverId, Vec<Box<dyn rtcp::Packet>>),
-    RemoteIceTcpPassiveCandidate(Candidate),
-    IncomingTcpStream(FourTuple, Arc<dyn AsyncTcpStream>),
+    /// Passive ICE-TCP candidates the remote has offered, to be dialed.
+    ///
+    /// One event for a whole description, however many candidates it carries: the remote chooses
+    /// that number, and an application may apply a description from a handler, which the driver
+    /// runs itself. One event each would then block on a channel only the driver can drain.
+    RemoteIceTcpPassiveCandidates {
+        candidates: Vec<Candidate>,
+        /// The remote's ICE credentials changed, so what it offered before no longer counts.
+        remote_restarted: bool,
+    },
+    /// The outcome of dialing `remote_addr`, with the stream if it connected.
+    TcpDialFinished {
+        remote_addr: SocketAddr,
+        generation: u64,
+        stream: Option<(FourTuple, Arc<dyn AsyncTcpStream>)>,
+    },
     WriteNotify,
     UpdateIceConfiguration {
         ice_servers: Vec<RTCIceServer>,
@@ -515,10 +514,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     stun_gatherer: RTCStunGatherer,
     turn_relayer: RTCTurnRelayer,
     tcp_transport: RTCTcpTransport,
-    /// Remote passive ICE-TCP addresses already dialed in this transport generation; a candidate
-    /// arriving both in the SDP and by trickle, or again in a renegotiation SDP, must not open a
-    /// second stream.
-    dialed_tcp_passive: HashSet<SocketAddr>,
+    /// The remote's passive ICE-TCP addresses. Outlives `tcp_transport`, which every rebind
+    /// replaces.
+    tcp_passive: TcpPassiveDialer,
     mdns_socket: Option<Arc<dyn AsyncUdpSocket>>,
     udp_sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
     /// Reused scratch buffer for concatenating a run of same-destination datagrams
@@ -604,7 +602,7 @@ where
             udp_sockets: HashMap::new(),
             gso_scratch: Vec::new(),
             tcp_transport: RTCTcpTransport::new(HashMap::new()),
-            dialed_tcp_passive: HashSet::new(),
+            tcp_passive: TcpPassiveDialer::default(),
             ice_gathering_active: false,
             stun_gathering_complete: false,
             turn_gathering_complete: false,
@@ -660,7 +658,7 @@ where
         self.udp_sockets.clear();
         self.mdns_socket = None;
         self.tcp_transport = RTCTcpTransport::new(HashMap::new());
-        self.dialed_tcp_passive.clear();
+        self.tcp_passive.forget_dials();
 
         if self.mdns_mode != MulticastDnsMode::Disabled {
             self.mdns_socket = Some(runtime.wrap_udp_socket(MulticastSocket::new().into_std()?)?);
@@ -710,6 +708,12 @@ where
         }
 
         self.tcp_transport = RTCTcpTransport::new(tcp_listeners);
+        // The streams dialed for the previous generation went with it. An answerer has usually
+        // heard the restarted remote's candidates by now — they came with the offer, and this
+        // runs for the answer — so nothing else is going to ask for them again.
+        for addr in self.tcp_passive.known() {
+            self.dial_tcp_passive(addr);
+        }
 
         // Rebuilt, not updated: a gatherer's STUN clients and TURN allocations are keyed by
         // 5-tuples that no longer exist, so there is nothing in the old ones worth carrying over.
@@ -1768,24 +1772,30 @@ where
                     error!("Failed to gather relay candidates: {}", err);
                 }
             }
-            PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidate(candidate) => {
-                if should_dial_tcp_passive(&mut self.dialed_tcp_passive, &candidate).is_some() {
-                    RTCTcpTransport::connect(
-                        &candidate,
-                        self.inner.runtime.clone(),
-                        self.inner.driver_event_tx.clone(),
-                    );
-                } else {
-                    trace!(
-                        "Skipping TCP connect to {}:{}: not an IP literal or already dialed",
-                        candidate.address(),
-                        candidate.port()
-                    );
+            PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
+                candidates,
+                remote_restarted,
+            } => {
+                if remote_restarted {
+                    self.tcp_passive.forget_known();
+                }
+                for candidate in &candidates {
+                    if let Some(addr) = self.tcp_passive.learn(candidate) {
+                        self.dial_tcp_passive(addr);
+                    }
                 }
             }
-            PeerConnectionDriverEvent::IncomingTcpStream(four_tuple, stream) => {
-                trace!("TCP stream connection established: {:?}", four_tuple);
-                self.tcp_transport.register_stream(four_tuple, stream);
+            PeerConnectionDriverEvent::TcpDialFinished {
+                remote_addr,
+                generation,
+                stream,
+            } => {
+                if self.tcp_passive.finished(remote_addr, generation)
+                    && let Some((four_tuple, stream)) = stream
+                {
+                    trace!("TCP stream connection established: {:?}", four_tuple);
+                    self.tcp_transport.register_stream(four_tuple, stream);
+                }
             }
             PeerConnectionDriverEvent::Close => {
                 self.release_turn_allocations().await;
@@ -1794,6 +1804,24 @@ where
         }
 
         false
+    }
+
+    /// Dials a passive address the remote offered, unless that would achieve nothing: without a
+    /// TCP listener there is no local TCP candidate to pair it with, and a second stream to an
+    /// address that has one only makes it ambiguous which of them the packets go out on.
+    fn dial_tcp_passive(&mut self, addr: SocketAddr) {
+        if self.tcp_transport.is_empty() || self.tcp_transport.has_stream_to(addr) {
+            trace!("Not dialing {addr}: no TCP listener, or already connected");
+            return;
+        }
+        if let Some(generation) = self.tcp_passive.start(addr) {
+            RTCTcpTransport::connect(
+                addr,
+                generation,
+                self.inner.runtime.clone(),
+                self.inner.driver_event_tx.clone(),
+            );
+        }
     }
 
     async fn populate_track_remote_codings(
@@ -2578,42 +2606,5 @@ mod tests {
             MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS,
             pending.get(&0).map(|q| q.len()).unwrap_or(0)
         );
-    }
-
-    fn tcp_passive(addr: &str, port: u16) -> Candidate {
-        rtc::ice::candidate::unmarshal_candidate(&format!(
-            "1 1 tcp 2128609279 {addr} {port} typ host tcptype passive"
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn should_dial_tcp_passive_dials_each_address_once() {
-        let mut dialed = HashSet::new();
-        let c = tcp_passive("127.0.0.1", 5000);
-
-        assert_eq!(
-            should_dial_tcp_passive(&mut dialed, &c),
-            Some("127.0.0.1:5000".parse().unwrap())
-        );
-        // The same candidate again, e.g. trickled after it was already in the SDP.
-        assert_eq!(should_dial_tcp_passive(&mut dialed, &c), None);
-        // A different port on the same host is a different candidate.
-        assert_eq!(
-            should_dial_tcp_passive(&mut dialed, &tcp_passive("127.0.0.1", 5001)),
-            Some("127.0.0.1:5001".parse().unwrap())
-        );
-
-        // A new transport generation forgets what was dialed.
-        dialed.clear();
-        assert!(should_dial_tcp_passive(&mut dialed, &c).is_some());
-    }
-
-    #[test]
-    fn should_dial_tcp_passive_skips_non_ip_address() {
-        let mut dialed = HashSet::new();
-        let c = tcp_passive("4f1c9e2a-0d5b-4a7e-9c3f-1b2d3e4f5a6b.local", 5000);
-        assert_eq!(should_dial_tcp_passive(&mut dialed, &c), None);
-        assert!(dialed.is_empty());
     }
 }

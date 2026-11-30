@@ -65,9 +65,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Active ICE-TCP now dials passive TCP candidates carried in the remote description, not only
   trickled ones, so peers that do not trickle (full-SDP or WHIP-style signaling) and are limited
   to TCP connect instead of staying in `Checking`
-  ([webrtc#920](https://github.com/webrtc-rs/webrtc/issues/920)). A remote address is dialed at
-  most once per transport generation, so a candidate seen both in the SDP and via
-  `add_ice_candidate`, or repeated in a renegotiation, opens no extra stream.
+  ([webrtc#920](https://github.com/webrtc-rs/webrtc/issues/920)). A remote address
+  that has a stream, or is being dialed, is not dialed again, so a candidate seen both in the SDP
+  and via `add_ice_candidate`, or repeated in a renegotiation, opens no extra stream; one whose
+  dial failed or whose stream closed is dialed again when the remote next offers it. The addresses
+  are dialed again when an ICE restart replaces the transports. A connection without a TCP listener,
+  which has no TCP candidate of its own to pair them with, dials none of them, trickled ones
+  included, and at most 64 are kept.
 
 ### Security
 
