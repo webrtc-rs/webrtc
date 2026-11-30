@@ -18,13 +18,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
-use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM};
+use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM, ATTR_USERNAME};
 use rtc::stun::error_code::CODE_UNAUTHORIZED;
+use rtc::stun::integrity::MessageIntegrity;
 use rtc::stun::message::{
     CLASS_ERROR_RESPONSE, CLASS_SUCCESS_RESPONSE, Getter, METHOD_ALLOCATE,
-    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, MessageType,
+    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, MessageType, Setter,
 };
-use rtc::stun::textattrs::{Nonce, Realm};
+use rtc::stun::textattrs::{Nonce, Realm, Username};
 use rtc::turn::proto::lifetime::Lifetime;
 use rtc::turn::proto::relayaddr::RelayedAddress;
 use webrtc::peer_connection::{
@@ -47,6 +48,24 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 struct Counts {
     allocations: AtomicUsize,
     releases: AtomicUsize,
+}
+
+/// Signs a response with the long-term credentials of the request, as TURN servers have to.
+fn sign_turn_response(response: &mut StunMessage, request: &StunMessage, password: &str) {
+    let mut username = Username::new(ATTR_USERNAME, String::new());
+    username
+        .get_from(request)
+        .expect("the request is authenticated");
+    let provider = rtc::crypto::default_provider().expect("a built-in crypto provider for tests");
+    MessageIntegrity::new_long_term_integrity_with_provider(
+        username.text,
+        "webrtc.rs".to_owned(),
+        password.to_owned(),
+        provider.crypto(),
+    )
+    .expect("failed to derive the TURN integrity key")
+    .add_to(response)
+    .expect("failed to sign TURN response");
 }
 
 /// A TURN server that grants every authenticated Allocate and counts Refresh(LIFETIME=0).
@@ -114,6 +133,9 @@ async fn run_mock_turn_server(
         };
         if built.is_err() {
             continue;
+        }
+        if response.typ.class == CLASS_SUCCESS_RESPONSE {
+            sign_turn_response(&mut response, &msg, "pass");
         }
         if socket.send_to(&response.raw, peer_addr).await.is_err() {
             break;
