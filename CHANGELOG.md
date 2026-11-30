@@ -23,6 +23,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   application-supplied pairings end to end — ICE/STUN integrity, the DTLS handshake, and SRTP
   media over a live connection.
 - Document pre-1.0 API stability / extensibility policy (see `docs/semver.md`).
+- `rtp::Header::padding_size`, from `rtc` ([rtc#327](https://github.com/webrtc-rs/rtc/issues/327)).
+  Packets read from a `TrackRemote` say how much padding they carried, and packets written to a
+  `TrackLocal` are sent with the padding size the application chooses, for example 255 octets in a
+  bandwidth probe. **This breaks struct literals** of `Header` that name every field instead of
+  using `..Default::default()`.
+
 ### Changed
 
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
