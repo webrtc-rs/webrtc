@@ -49,6 +49,10 @@ pub(crate) enum RTCStunGatherEventOut {
 /// This is a Sans-I/O configuration object that holds ICE servers and gathering state.
 pub(crate) struct RTCStunGatherer {
     local_addrs: Vec<SocketAddr>,
+    /// Of `local_addrs`, those that give host candidates only: application sockets on a
+    /// direct path (an overlay, a tunnel), where a server-reflexive candidate means nothing
+    /// and a STUN server is usually unreachable anyway.
+    host_only: Vec<SocketAddr>,
     ice_servers: Vec<RTCIceServer>,
     ice_gather_policy: RTCIceTransportPolicy,
     state: RTCIceGatheringState,
@@ -62,6 +66,12 @@ pub(crate) struct RTCStunGatherer {
 }
 
 impl RTCStunGatherer {
+    /// Mark `addrs` as host-only: no STUN through them.
+    pub(crate) fn with_host_only(mut self, addrs: Vec<SocketAddr>) -> Self {
+        self.host_only = addrs;
+        self
+    }
+
     /// Create a new ICE gatherer with ICE servers and gather policy
     pub(crate) fn new(
         local_addrs: Vec<SocketAddr>,
@@ -71,6 +81,7 @@ impl RTCStunGatherer {
     ) -> Self {
         Self {
             local_addrs,
+            host_only: Vec::new(),
             ice_servers,
             ice_gather_policy,
             state: RTCIceGatheringState::New,
@@ -213,6 +224,9 @@ impl RTCStunGatherer {
                 };
 
                 for local_addr in &self.local_addrs {
+                    if self.host_only.contains(local_addr) {
+                        continue;
+                    }
                     match RTCStunGatherer::gather_from_stun_server(
                         &*runtime,
                         *local_addr,

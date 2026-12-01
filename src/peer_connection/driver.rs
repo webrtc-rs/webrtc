@@ -550,6 +550,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// re-resolves, and a wildcard re-enumerates the interfaces that exist at that moment rather
     /// than the ones that existed when the connection was built.
     udp_addrs: Vec<A>,
+    /// Sockets the application made itself (`with_udp_sockets`): added on every bind, never
+    /// re-created.
+    app_udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>,
     tcp_addrs: Vec<A>,
     mdns_mode: MulticastDnsMode,
     ice_servers: Vec<RTCIceServer>,
@@ -575,6 +578,7 @@ where
     pub(crate) fn new(
         inner: Arc<PeerConnectionRef>,
         udp_addrs: Vec<A>,
+        app_udp_sockets: Vec<Arc<dyn AsyncUdpSocket>>,
         tcp_addrs: Vec<A>,
         mdns_mode: MulticastDnsMode,
         ice_servers: Vec<RTCIceServer>,
@@ -612,6 +616,7 @@ where
             pending_ice_configuration: None,
             pending_data_channel_events: HashMap::new(),
             udp_addrs,
+            app_udp_sockets,
             tcp_addrs,
             mdns_mode,
             ice_servers,
@@ -686,6 +691,14 @@ where
             self.udp_sockets
                 .insert(local_addr, runtime.wrap_udp_socket(socket)?);
         }
+        for socket in &self.app_udp_sockets {
+            match socket.local_addr() {
+                Ok(local_addr) => {
+                    self.udp_sockets.insert(local_addr, Arc::clone(socket));
+                }
+                Err(err) => warn!("Skipping application UDP socket: {err}"),
+            }
+        }
 
         let mut tcp_listeners = HashMap::new();
         for bind in resolve_bind_addrs(&self.tcp_addrs)? {
@@ -721,14 +734,27 @@ where
         // Rebuilt, not updated: a gatherer's STUN clients and TURN allocations are keyed by
         // 5-tuples that no longer exist, so there is nothing in the old ones worth carrying over.
         let local_addrs: Vec<SocketAddr> = self.udp_sockets.keys().copied().collect();
+        // Application sockets give host candidates only: they stand for a direct path the
+        // OS does not know (an overlay, a tunnel), so no STUN or TURN goes through them.
+        let app_addrs: Vec<SocketAddr> = self
+            .app_udp_sockets
+            .iter()
+            .filter_map(|s| s.local_addr().ok())
+            .collect();
+        let relayable: Vec<SocketAddr> = local_addrs
+            .iter()
+            .copied()
+            .filter(|a| !app_addrs.contains(a))
+            .collect();
         self.stun_gatherer = RTCStunGatherer::new(
             local_addrs.clone(),
             self.ice_servers.clone(),
             self.ice_gather_policy,
             Arc::clone(&runtime),
-        );
+        )
+        .with_host_only(app_addrs);
         self.turn_relayer = RTCTurnRelayer::new(
-            local_addrs,
+            relayable,
             self.ice_servers.clone(),
             self.ice_gather_policy,
             self.turn_allocation_refresh_interval_cap,
@@ -2298,6 +2324,7 @@ mod tests {
             };
             let mut driver = PeerConnectionDriver::<SocketAddr>::new(
                 inner.clone(),
+                vec![],
                 vec![],
                 vec![],
                 MulticastDnsMode::Disabled,
