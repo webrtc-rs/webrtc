@@ -697,22 +697,32 @@ impl AgentInternal {
         }
     }
 
+    /// The remote candidate at `addr`. A signaled candidate wins over a peer-reflexive one at the same address: with
+    /// trickle ICE the peer's checks often arrive before its candidates do, so the address is first learned as
+    /// peer-reflexive, and the candidate signaled for it later is added beside it (their types differ). Were the
+    /// peer-reflexive one returned, every answer to a check on the signaled candidate's pairs would be credited to the
+    /// peer-reflexive pair, the signaled pairs would never succeed, and nomination would wait for
+    /// `prflx_acceptance_min_wait` (a second by default) instead of taking the host pair at once.
     pub(crate) async fn find_remote_candidate(
         &self,
         network_type: NetworkType,
         addr: SocketAddr,
     ) -> Option<Arc<dyn Candidate + Send + Sync>> {
-        let (ip, port) = (addr.ip(), addr.port());
+        let (ip, port) = (addr.ip().to_string(), addr.port());
 
         let remote_candidates = self.remote_candidates.lock().await;
+        let mut peer_reflexive = None;
         if let Some(cands) = remote_candidates.get(&network_type) {
             for c in cands {
-                if c.address() == ip.to_string() && c.port() == port {
-                    return Some(c.clone());
+                if c.address() == ip && c.port() == port {
+                    if c.candidate_type() != CandidateType::PeerReflexive {
+                        return Some(c.clone());
+                    }
+                    peer_reflexive.get_or_insert_with(|| c.clone());
                 }
             }
         }
-        None
+        peer_reflexive
     }
 
     pub(crate) async fn send_binding_request(
