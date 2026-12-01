@@ -2326,6 +2326,7 @@ mod tests {
                 inner.clone(),
                 vec![],
                 vec![],
+                vec![],
                 MulticastDnsMode::Disabled,
                 vec![],
                 RTCIceTransportPolicy::All,
