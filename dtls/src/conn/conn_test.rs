@@ -1637,6 +1637,60 @@ async fn test_cipher_suite_configuration() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn test_ecdsa_server_certificate_selects_ecdsa_cipher_suite() -> Result<()> {
+    let ecdsa_suite = CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256;
+    let cipher_suites = vec![
+        CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256,
+        ecdsa_suite,
+    ];
+    let server_name = "localhost".to_owned();
+    let certificate = Certificate::generate_self_signed_with_alg(
+        vec![server_name.clone()],
+        &rcgen::PKCS_ECDSA_P256_SHA256,
+    )?;
+    let mut roots_cas = rustls::RootCertStore::empty();
+    roots_cas
+        .add(certificate.certificate[0].clone())
+        .map_err(|err| Error::Other(err.to_string()))?;
+
+    let (client_transport, server_transport) = pipe();
+    let client = DTLSConn::new(
+        Arc::new(client_transport),
+        Config {
+            cipher_suites: cipher_suites.clone(),
+            roots_cas,
+            server_name,
+            ..Default::default()
+        },
+        true,
+        None,
+    );
+    let server = create_test_server(
+        Arc::new(server_transport),
+        Config {
+            certificates: vec![certificate],
+            cipher_suites,
+            ..Default::default()
+        },
+        false,
+    );
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(client, server)
+    })
+    .await
+    .expect("DTLS handshake did not finish")?;
+
+    for connection in [&client, &server] {
+        let suite = connection.state.cipher_suite.lock().await;
+        assert_eq!(suite.as_ref().map(|suite| suite.id()), Some(ecdsa_suite));
+    }
+
+    client.close().await?;
+    server.close().await?;
+    Ok(())
+}
+
 fn psk_callback(_b: &[u8]) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>> {
     Box::pin(async move { Ok(vec![0x00, 0x01, 0x02]) })
 }
