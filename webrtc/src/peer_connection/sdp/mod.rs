@@ -782,10 +782,48 @@ impl TryFrom<&String> for SimulcastRid {
     }
 }
 
-fn bundle_match(bundle: Option<&String>, id: &str) -> bool {
-    match bundle {
-        None => true,
-        Some(b) => b.split_whitespace().any(|s| s == id),
+pub(crate) enum BundleGroup {
+    All,
+    Offered(String),
+    Unbundled,
+}
+
+impl BundleGroup {
+    pub(crate) fn for_answer(offer: Option<&SessionDescription>) -> Self {
+        if let Some(offer) = offer {
+            let offered_mids = offer.attributes.iter().find_map(|attribute| {
+                if attribute.key != ATTR_KEY_GROUP {
+                    return None;
+                }
+                let mut group = attribute
+                    .value
+                    .as_deref()?
+                    .trim_start()
+                    .splitn(2, char::is_whitespace);
+                if group.next() == Some("BUNDLE") {
+                    Some(group.next().unwrap_or_default())
+                } else {
+                    None
+                }
+            });
+            if let Some(mids) = offered_mids {
+                return Self::Offered(mids.to_owned());
+            }
+
+            // The peer connection has one ICE/DTLS transport. A single RTP
+            // section can use it without negotiating a BUNDLE group.
+            if let [media] = offer.media_descriptions.as_slice() {
+                if matches!(media.media_name.media.as_str(), "audio" | "video")
+                    && media.media_name.port.value != 0
+                    && media.media_name.protos == ["UDP", "TLS", "RTP", "SAVPF"]
+                    && media.has_attribute(ATTR_KEY_RTCPMUX)
+                    && !media.has_attribute("bundle-only")
+                {
+                    return Self::Unbundled;
+                }
+            }
+        }
+        Self::Offered(String::new())
     }
 }
 
@@ -805,7 +843,7 @@ pub(crate) struct PopulateSdpParams {
     pub(crate) extmap_allow_mixed: bool,
     pub(crate) connection_role: ConnectionRole,
     pub(crate) ice_gathering_state: RTCIceGatheringState,
-    pub(crate) match_bundle_group: Option<String>,
+    pub(crate) bundle_group: BundleGroup,
     /// Advertised as `a=max-message-size` in the application media section.
     pub(crate) sctp_max_message_size: u32,
 }
@@ -876,13 +914,17 @@ pub(crate) async fn populate_sdp(
         };
 
         if should_add_id {
-            if bundle_match(params.match_bundle_group.as_ref(), &m.id) {
-                append_bundle(&m.id, &mut bundle_value, &mut bundle_count);
-            } else if let Some(desc) = d.media_descriptions.last_mut() {
-                desc.media_name.port = RangedPort {
-                    value: 0,
-                    range: None,
+            match &params.bundle_group {
+                BundleGroup::Unbundled => {}
+                BundleGroup::Offered(mids) if !mids.split_whitespace().any(|mid| mid == m.id) => {
+                    if let Some(desc) = d.media_descriptions.last_mut() {
+                        desc.media_name.port = RangedPort {
+                            value: 0,
+                            range: None,
+                        };
+                    }
                 }
+                _ => append_bundle(&m.id, &mut bundle_value, &mut bundle_count),
             }
         }
     }
