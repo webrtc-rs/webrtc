@@ -13,6 +13,43 @@ use crate::track::track_local::track_local_static_sample::TrackLocalStaticSample
 use crate::track::track_local::TrackLocal;
 
 #[test]
+fn test_answer_bundle_group() {
+    let media = MediaDescription::new_jsep_media_description("audio".to_owned(), vec![])
+        .with_value_attribute(ATTR_KEY_MID.to_owned(), "audio".to_owned())
+        .with_property_attribute(ATTR_KEY_RTCPMUX.to_owned());
+    let offer = SessionDescription::new_jsep_session_description(false)
+        .with_value_attribute(ATTR_KEY_GROUP.to_owned(), "LS audio".to_owned())
+        .with_media(media);
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&offer)),
+        BundleGroup::Unbundled
+    ));
+
+    let bundled = offer
+        .clone()
+        .with_value_attribute(ATTR_KEY_GROUP.to_owned(), "BUNDLE audio".to_owned());
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&bundled)),
+        BundleGroup::Offered(mids) if mids == "audio"
+    ));
+
+    let empty_bundle = offer
+        .clone()
+        .with_value_attribute(ATTR_KEY_GROUP.to_owned(), "BUNDLE".to_owned());
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&empty_bundle)),
+        BundleGroup::Offered(mids) if mids.is_empty()
+    ));
+
+    let mut rejected = offer;
+    rejected.media_descriptions[0].media_name.port.value = 0;
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&rejected)),
+        BundleGroup::Offered(mids) if mids.is_empty()
+    ));
+}
+
+#[test]
 fn test_extract_fingerprint() -> Result<()> {
     //"Good Session Fingerprint"
     {
@@ -589,7 +626,7 @@ async fn fingerprint_test(
         extmap_allow_mixed: false,
         connection_role: ConnectionRole::Active,
         ice_gathering_state: RTCIceGatheringState::New,
-        match_bundle_group: None,
+        bundle_group: BundleGroup::All,
         sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
     };
 
@@ -787,7 +824,7 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
             sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
@@ -894,7 +931,7 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
             sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
@@ -976,7 +1013,7 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
             sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
@@ -1075,7 +1112,7 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: Some("audio".to_owned()),
+            bundle_group: BundleGroup::Offered("audio".to_owned()),
             sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
@@ -1142,7 +1179,7 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: Some("".to_owned()),
+            bundle_group: BundleGroup::Offered(String::new()),
             sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
@@ -1253,7 +1290,7 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
             sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
@@ -1409,7 +1446,7 @@ async fn test_populate_sdp_reject() -> Result<()> {
         extmap_allow_mixed: true,
         connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
         ice_gathering_state: RTCIceGatheringState::Complete,
-        match_bundle_group: None,
+        bundle_group: BundleGroup::All,
         sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
     };
     let offer_sdp = populate_sdp(
