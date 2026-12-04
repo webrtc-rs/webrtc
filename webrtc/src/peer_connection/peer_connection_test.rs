@@ -637,6 +637,46 @@ async fn test_peer_connection_simulcast_no_data_channel() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_answer_accepts_single_unbundled_audio() -> Result<()> {
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs()?;
+    let api = APIBuilder::new().with_media_engine(media_engine).build();
+    let (offerer, answerer) = new_pair(&api).await?;
+
+    offerer
+        .add_transceiver_from_kind(RTPCodecType::Audio, None)
+        .await?;
+    let offer = offerer.create_offer(None).await?;
+    assert!(offer
+        .sdp
+        .lines()
+        .any(|line| line.starts_with("a=group:BUNDLE ")));
+
+    let unbundled_offer = offer
+        .sdp
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("a=group:BUNDLE "))
+        .collect();
+    let offer = RTCSessionDescription::offer(unbundled_offer)?;
+    let offered_sdp = offer.unmarshal()?;
+    assert_eq!(offered_sdp.media_descriptions.len(), 1);
+    let offered_mid = get_mid_value(&offered_sdp.media_descriptions[0]).expect("offered audio MID");
+
+    answerer.set_remote_description(offer).await?;
+    let answer = answerer.create_answer(None).await?.unmarshal()?;
+    close_pair_now(&offerer, &answerer).await;
+
+    assert_eq!(answer.media_descriptions.len(), 1);
+    let audio = &answer.media_descriptions[0];
+    assert_eq!(audio.media_name.media, "audio");
+    assert_ne!(audio.media_name.port.value, 0, "audio must remain active");
+    assert_eq!(get_mid_value(audio), Some(offered_mid));
+    assert!(audio.attribute("ice-ufrag").flatten().is_some());
+    assert!(answer.attribute("group").is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_peer_connection_state() -> Result<()> {
     let mut m = MediaEngine::default();
     m.register_default_codecs()?;
