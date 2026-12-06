@@ -117,7 +117,7 @@ pub struct Agent {
     pub(crate) ext_ip_mapper: Arc<Option<ExternalIpMapper>>,
     pub(crate) gathering_state: Arc<AtomicU8>, //GatheringState,
     pub(crate) candidate_types: Vec<CandidateType>,
-    pub(crate) urls: Vec<Url>,
+    pub(crate) urls: std::sync::Mutex<Vec<Url>>,
     pub(crate) network_types: Vec<NetworkType>,
 
     pub(crate) gather_candidate_cancel: Option<GatherCandidateCancelFn>,
@@ -212,7 +212,7 @@ impl Agent {
             ext_ip_mapper: Arc::new(ext_ip_mapper),
             gathering_state: Arc::new(AtomicU8::new(0)), //GatheringState::New,
             candidate_types,
-            urls: config.urls.clone(),
+            urls: std::sync::Mutex::new(config.urls.clone()),
             network_types: config.network_types.clone(),
 
             gather_candidate_cancel: None, //TODO: add cancel
@@ -442,6 +442,24 @@ impl Agent {
     }
 
     /// Initiates the trickle based gathering process.
+    /// Replaces the STUN and TURN servers that the next gathering uses, such as the one after
+    /// [`Agent::restart`]: how `setConfiguration`'s new `iceServers` take effect at the next ICE restart
+    /// (<https://www.w3.org/TR/webrtc/#set-the-configuration>), for example TURN credentials renewed before
+    /// the ones in use expire. Candidates already gathered keep the servers they were gathered with.
+    pub fn set_urls(&self, urls: Vec<Url>) -> Result<()> {
+        if !urls.is_empty()
+            && !contains_candidate_type(CandidateType::ServerReflexive, &self.candidate_types)
+            && !contains_candidate_type(CandidateType::Relay, &self.candidate_types)
+        {
+            return Err(Error::ErrUselessUrlsProvided);
+        }
+        *self
+            .urls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = urls;
+        Ok(())
+    }
+
     pub fn gather_candidates(&self) -> Result<()> {
         if self.gathering_state.load(Ordering::SeqCst) != GatheringState::New as u8 {
             return Err(Error::ErrMultipleGatherAttempted);
@@ -460,7 +478,11 @@ impl Agent {
         let params = GatherCandidatesInternalParams {
             udp_network: self.udp_network.clone(),
             candidate_types: self.candidate_types.clone(),
-            urls: self.urls.clone(),
+            urls: self
+                .urls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             network_types: self.network_types.clone(),
             mdns_mode: self.mdns_mode,
             mdns_name: self.mdns_name.clone(),

@@ -2254,3 +2254,41 @@ async fn test_add_candidate_after_close_is_rejected() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_set_urls() -> Result<()> {
+    let first = Url::parse_url("stun:127.0.0.1:3478")?;
+    let renewed = Url::parse_url("turn:127.0.0.1:3478")?;
+
+    let a = Agent::new(AgentConfig {
+        urls: vec![first.clone()],
+        ..Default::default()
+    })
+    .await?;
+    a.set_urls(vec![renewed])?;
+    {
+        let urls = a.urls.lock().unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(
+            urls[0].scheme,
+            SchemeType::Turn,
+            "the next gathering uses the new list"
+        );
+    }
+    a.close().await?;
+
+    // An agent that gathers only host candidates refuses servers, as it does at construction.
+    let host_only = Agent::new(AgentConfig {
+        candidate_types: vec![CandidateType::Host],
+        ..Default::default()
+    })
+    .await?;
+    assert_eq!(
+        host_only.set_urls(vec![first]),
+        Err(Error::ErrUselessUrlsProvided)
+    );
+    host_only.set_urls(vec![])?;
+    host_only.close().await?;
+
+    Ok(())
+}
