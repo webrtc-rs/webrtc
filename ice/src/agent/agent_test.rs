@@ -325,6 +325,82 @@ async fn test_handle_peer_reflexive_udp_pflx_candidate() -> Result<()> {
     Ok(())
 }
 
+/// With trickle ICE a peer's check can arrive before its candidates: the address is learned as peer-reflexive, and
+/// the host candidate signaled for it later is added beside it. An address then names the signaled candidate, so the
+/// answers to checks on its pairs reach those pairs rather than the peer-reflexive one's, which would otherwise
+/// succeed alone and be nominated only after `prflx_acceptance_min_wait`.
+#[tokio::test]
+async fn test_signaled_candidate_wins_over_peer_reflexive_at_same_address() -> Result<()> {
+    let a = Agent::new(AgentConfig::default()).await?;
+    let addr = SocketAddr::from_str("172.17.0.3:999")?;
+
+    let prflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidatePeerReflexiveConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: "172.17.0.3".to_owned(),
+                port: 999,
+                component: 1,
+                ..Default::default()
+            },
+            rel_addr: "".to_owned(),
+            rel_port: 0,
+        }
+        .new_candidate_peer_reflexive()?,
+    );
+    a.internal.add_remote_candidate(&prflx).await;
+    let found = a
+        .internal
+        .find_remote_candidate(NetworkType::Udp4, addr)
+        .await
+        .expect("the peer-reflexive candidate");
+    assert_eq!(found.candidate_type(), CandidateType::PeerReflexive);
+
+    let host: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: "172.17.0.3".to_owned(),
+                port: 999,
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    a.internal.add_remote_candidate(&host).await;
+    {
+        let remote_candidates = a.internal.remote_candidates.lock().await;
+        assert_eq!(
+            remote_candidates.get(&NetworkType::Udp4).map(Vec::len),
+            Some(2),
+            "both are kept"
+        );
+    }
+    let found = a
+        .internal
+        .find_remote_candidate(NetworkType::Udp4, addr)
+        .await
+        .expect("a remote candidate");
+    assert_eq!(
+        found.candidate_type(),
+        CandidateType::Host,
+        "the signaled candidate wins"
+    );
+    assert!(found.equal(&*host));
+
+    // Another address still finds nothing.
+    assert!(a
+        .internal
+        .find_remote_candidate(NetworkType::Udp4, SocketAddr::from_str("172.17.0.3:1000")?)
+        .await
+        .is_none());
+
+    a.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_handle_peer_reflexive_unknown_remote() -> Result<()> {
     let a = Agent::new(AgentConfig::default()).await?;
