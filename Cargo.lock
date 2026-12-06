@@ -2852,6 +2852,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-rustls"
+version = "0.26.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
+dependencies = [
+ "rustls",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-stream"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3188,6 +3198,7 @@ dependencies = [
  "ring",
  "rtcp",
  "rtp",
+ "rustls",
  "sdp",
  "serde",
  "serde_json",
@@ -3240,13 +3251,16 @@ dependencies = [
  "log",
  "portable-atomic",
  "rand",
+ "rcgen",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha1",
  "stun",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "turn",
  "url",
  "uuid",
