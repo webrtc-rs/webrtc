@@ -174,6 +174,46 @@ async fn test_routine_leak_on_close() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_concurrent_application_data_writers() -> Result<()> {
+    const WRITERS: u32 = 2;
+    const RECORDS: u32 = 1000;
+    let (ca, cb) = build_pipe().await?;
+    let ca = Arc::new(ca);
+
+    // Each writer encrypts and sends its own records, so they can reach the wire out of
+    // sequence-number order; the receiver must still accept every one exactly once.
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let ca = Arc::clone(&ca);
+            tokio::spawn(async move {
+                for record in 0..RECORDS {
+                    let payload = (writer * RECORDS + record).to_be_bytes();
+                    ca.write(&payload, Some(Duration::from_secs(5))).await?;
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+
+    let mut received = vec![false; (WRITERS * RECORDS) as usize];
+    let mut buf = vec![0; 1024];
+    for _ in 0..WRITERS * RECORDS {
+        let n = cb.read(&mut buf, Some(Duration::from_secs(5))).await?;
+        assert_eq!(n, 4);
+        let id = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+        assert!(!received[id], "record {id} arrived twice");
+        received[id] = true;
+    }
+    for writer in writers {
+        writer.await.unwrap()?;
+    }
+
+    cb.close().await?;
+    ca.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sequence_number_overflow_on_application_data() -> Result<()> {
     /*env_logger::Builder::new()
     .format(|buf, record| {
