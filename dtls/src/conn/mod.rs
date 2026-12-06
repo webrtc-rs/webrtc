@@ -498,7 +498,7 @@ impl DTLSConn {
             return Err(Error::ErrHandshakeInProgress);
         }
 
-        let pkts = vec![Packet {
+        let mut pkt = Packet {
             record: RecordLayer::new(
                 PROTOCOL_VERSION1_2,
                 self.get_local_epoch(),
@@ -506,23 +506,40 @@ impl DTLSConn {
             ),
             should_encrypt: true,
             reset_local_sequence_number: false,
-        }];
+        };
 
         if let Some(d) = duration {
             let timer = tokio::time::sleep(d);
             tokio::pin!(timer);
 
             tokio::select! {
-                result = self.write_packets(pkts) => {
+                result = self.write_application_data(&mut pkt) => {
                     result?;
                 }
                 _ = timer.as_mut() => return Err(Error::ErrDeadlineExceeded),
             }
         } else {
-            self.write_packets(pkts).await?;
+            self.write_application_data(&mut pkt).await?;
         }
 
         Ok(p.len())
+    }
+
+    /// Encrypts one application data record and hands it to the next
+    /// connection in the caller's task. Handshake flights and alerts go
+    /// through the writer task, which a per-record round trip to would cost
+    /// two task wake-ups for every packet. Records may then leave in a
+    /// different order from their sequence numbers, which the receiver's
+    /// replay window accepts (RFC 6347 section 4.1.2.6).
+    async fn write_application_data(&self, pkt: &mut Packet) -> Result<()> {
+        let raw = DTLSConn::process_packet(
+            &self.state.local_sequence_number,
+            &self.state.cipher_suite,
+            pkt,
+        )
+        .await?;
+        self.conn.send(&raw).await?;
+        Ok(())
     }
 
     // Close closes the connection.
