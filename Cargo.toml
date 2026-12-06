@@ -30,8 +30,6 @@ license = "MIT/Apache-2.0"
 homepage = "https://webrtc.rs"
 documentation = "https://docs.rs/webrtc"
 repository = "https://github.com/webrtc-rs/webrtc"
-keywords = ["sansio", "networking", "protocols"]
-categories = ["network-programming"]
 
 [workspace.dependencies]
 webrtc = { version = "0.17.1", path = "webrtc" }

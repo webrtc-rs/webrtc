@@ -183,8 +183,8 @@ impl Bridge {
     }
 
     pub async fn clear(&self) {
-        for id in 0..2 {
-            let mut queue = self.queue[id].lock().await;
+        for entry in &self.queue {
+            let mut queue = entry.lock().await;
             queue.clear();
         }
     }

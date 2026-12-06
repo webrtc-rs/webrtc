@@ -47,7 +47,6 @@ rand = "0.9.1"
 bytes = "1"
 thiserror = "1"
 waitgroup = "0.1"
-regex = "1.9.5"
 smol_str = { version = "0.2", features = ["serde"] }
 url = "2"
 rcgen = { version = "0.13", features = ["pem", "x509-parser"] }
@@ -61,6 +60,7 @@ unicase = "2.8"
 
 [dev-dependencies]
 env_logger = "0.11.3"
+regex = "1.9.5"
 
 [features]
 pem = ["dep:pem", "dtls/pem"]
