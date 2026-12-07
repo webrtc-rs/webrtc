@@ -11,7 +11,7 @@ use crate::media_stream::track_local::TrackLocalEvent;
 use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::PeerConnectionRef;
-use crate::peer_connection::transport::tcp_transport::RTCTcpTransport;
+use crate::peer_connection::transport::tcp_transport::{RTCTcpTransport, TcpPassiveDialer};
 use crate::peer_connection::transport::{
     MAX_GSO_BATCH_BYTES, MAX_GSO_SEGMENTS, MIN_GSO_RUN, SocketRecvResult, UDP_RECV_BUF_LEN,
     gro_recv_buf_len, is_retryable_socket_recv_error,
@@ -22,7 +22,7 @@ use crate::runtime::{
     AsyncTcpStream, AsyncUdpSocket, EcnCodepoint, Receiver, RecvMeta, Sender, Transmit,
     TrySendError, channel,
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures::FutureExt; // For .fuse() in futures::select!
 use futures::future::OptionFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -42,6 +42,7 @@ use rtc::shared::error::{Error, Result};
 use rtc::shared::ifaces::ifaces;
 use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use rtc::{rtcp, rtp};
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
@@ -478,11 +479,27 @@ fn is_link_local(ip: &IpAddr) -> bool {
 /// Unified inner message type for the peer connection driver
 #[derive(Debug)]
 pub(crate) enum PeerConnectionDriverEvent {
-    SenderRtp(RTCRtpSenderId, rtp::Packet),
+    /// An RTP packet to send, with header extensions to add by URI and marshalled value. Those
+    /// not negotiated for the sender are left out.
+    SenderRtp(RTCRtpSenderId, rtp::Packet, Vec<(Cow<'static, str>, Bytes)>),
     SenderRtcp(RTCRtpSenderId, Vec<Box<dyn rtcp::Packet>>),
     ReceiverRtcp(RTCRtpReceiverId, Vec<Box<dyn rtcp::Packet>>),
-    RemoteIceTcpPassiveCandidate(Candidate),
-    IncomingTcpStream(FourTuple, Arc<dyn AsyncTcpStream>),
+    /// Passive ICE-TCP candidates the remote has offered, to be dialed.
+    ///
+    /// One event for a whole description, however many candidates it carries: the remote chooses
+    /// that number, and an application may apply a description from a handler, which the driver
+    /// runs itself. One event each would then block on a channel only the driver can drain.
+    RemoteIceTcpPassiveCandidates {
+        candidates: Vec<Candidate>,
+        /// The remote's ICE credentials changed, so what it offered before no longer counts.
+        remote_restarted: bool,
+    },
+    /// The outcome of dialing `remote_addr`, with the stream if it connected.
+    TcpDialFinished {
+        remote_addr: SocketAddr,
+        generation: u64,
+        stream: Option<(FourTuple, Arc<dyn AsyncTcpStream>)>,
+    },
     WriteNotify,
     UpdateIceConfiguration {
         ice_servers: Vec<RTCIceServer>,
@@ -500,6 +517,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     stun_gatherer: RTCStunGatherer,
     turn_relayer: RTCTurnRelayer,
     tcp_transport: RTCTcpTransport,
+    /// The remote's passive ICE-TCP addresses. Outlives `tcp_transport`, which every rebind
+    /// replaces.
+    tcp_passive: TcpPassiveDialer,
     mdns_socket: Option<Arc<dyn AsyncUdpSocket>>,
     udp_sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
     /// Reused scratch buffer for concatenating a run of same-destination datagrams
@@ -585,6 +605,7 @@ where
             udp_sockets: HashMap::new(),
             gso_scratch: Vec::new(),
             tcp_transport: RTCTcpTransport::new(HashMap::new()),
+            tcp_passive: TcpPassiveDialer::default(),
             ice_gathering_active: false,
             stun_gathering_complete: false,
             turn_gathering_complete: false,
@@ -640,6 +661,7 @@ where
         self.udp_sockets.clear();
         self.mdns_socket = None;
         self.tcp_transport = RTCTcpTransport::new(HashMap::new());
+        self.tcp_passive.forget_dials();
 
         if self.mdns_mode != MulticastDnsMode::Disabled {
             self.mdns_socket = Some(runtime.wrap_udp_socket(MulticastSocket::new().into_std()?)?);
@@ -689,6 +711,12 @@ where
         }
 
         self.tcp_transport = RTCTcpTransport::new(tcp_listeners);
+        // The streams dialed for the previous generation went with it. An answerer has usually
+        // heard the restarted remote's candidates by now — they came with the offer, and this
+        // runs for the answer — so nothing else is going to ask for them again.
+        for addr in self.tcp_passive.known() {
+            self.dial_tcp_passive(addr);
+        }
 
         // Rebuilt, not updated: a gatherer's STUN clients and TURN allocations are keyed by
         // 5-tuples that no longer exist, so there is nothing in the old ones worth carrying over.
@@ -1647,9 +1675,23 @@ where
         // One instant for the whole event: everything this dispatches is caused by it.
         let now = self.inner.runtime.now();
         match evt {
-            PeerConnectionDriverEvent::SenderRtp(sender_id, packet) => {
+            PeerConnectionDriverEvent::SenderRtp(sender_id, mut packet, extensions) => {
                 let mut core = self.inner.core.lock().await;
                 if let Some(mut sender) = core.rtp_sender(sender_id) {
+                    // Ids are looked up now, not when the track was bound: a track added before
+                    // the remote description only knew provisional ids, which negotiation may
+                    // reassign to other extensions.
+                    let negotiated = &sender.get_parameters().rtp_parameters.header_extensions;
+                    for (uri, payload) in extensions {
+                        if let Some(id) = negotiated
+                            .iter()
+                            .find(|extension| extension.uri == uri)
+                            .map(|extension| extension.id)
+                            && let Err(err) = packet.header.set_extension(id as u8, payload)
+                        {
+                            error!("Failed to set RTP header extension {}: {}", uri, err);
+                        }
+                    }
                     if let Err(err) = sender.write_rtp(now, packet) {
                         error!("Failed to send RTP: {}", err);
                     }
@@ -1747,16 +1789,30 @@ where
                     error!("Failed to gather relay candidates: {}", err);
                 }
             }
-            PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidate(candidate) => {
-                RTCTcpTransport::connect(
-                    &candidate,
-                    self.inner.runtime.clone(),
-                    self.inner.driver_event_tx.clone(),
-                );
+            PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
+                candidates,
+                remote_restarted,
+            } => {
+                if remote_restarted {
+                    self.tcp_passive.forget_known();
+                }
+                for candidate in &candidates {
+                    if let Some(addr) = self.tcp_passive.learn(candidate) {
+                        self.dial_tcp_passive(addr);
+                    }
+                }
             }
-            PeerConnectionDriverEvent::IncomingTcpStream(four_tuple, stream) => {
-                trace!("TCP stream connection established: {:?}", four_tuple);
-                self.tcp_transport.register_stream(four_tuple, stream);
+            PeerConnectionDriverEvent::TcpDialFinished {
+                remote_addr,
+                generation,
+                stream,
+            } => {
+                if self.tcp_passive.finished(remote_addr, generation)
+                    && let Some((four_tuple, stream)) = stream
+                {
+                    trace!("TCP stream connection established: {:?}", four_tuple);
+                    self.tcp_transport.register_stream(four_tuple, stream);
+                }
             }
             PeerConnectionDriverEvent::Close => {
                 self.release_turn_allocations().await;
@@ -1765,6 +1821,24 @@ where
         }
 
         false
+    }
+
+    /// Dials a passive address the remote offered, unless that would achieve nothing: without a
+    /// TCP listener there is no local TCP candidate to pair it with, and a second stream to an
+    /// address that has one only makes it ambiguous which of them the packets go out on.
+    fn dial_tcp_passive(&mut self, addr: SocketAddr) {
+        if self.tcp_transport.is_empty() || self.tcp_transport.has_stream_to(addr) {
+            trace!("Not dialing {addr}: no TCP listener, or already connected");
+            return;
+        }
+        if let Some(generation) = self.tcp_passive.start(addr) {
+            RTCTcpTransport::connect(
+                addr,
+                generation,
+                self.inner.runtime.clone(),
+                self.inner.driver_event_tx.clone(),
+            );
+        }
     }
 
     async fn populate_track_remote_codings(
@@ -1950,6 +2024,25 @@ where
         }
 
         // 1.b turn_relayer poll_write()
+        self.flush_turn_relayer_writes().await;
+
+        // 1.c peer_connection poll_write() - Send all outgoing packets, coalescing
+        // consecutive same-destination datagrams into single UDP GSO syscalls.
+        let writes = Self::drain_core_writes(self.inner.clone()).await;
+        self.flush_writes(writes).await;
+
+        // 1.d turn_relayer poll_write() again: 1.c hands every TURN-relayed packet to the
+        // relayer (`handle_write` -> `turn_relayer.handle_write`), which only queues it. Send
+        // it now, not on the driver's next wake-up, which on a quiet connection can be a
+        // keepalive or a report away.
+        self.flush_turn_relayer_writes().await;
+
+        Ok(())
+    }
+
+    /// Sends everything the TURN relayer has queued: its own requests (allocations,
+    /// permissions, refreshes) and the packets relayed through it.
+    async fn flush_turn_relayer_writes(&mut self) {
         while let Some(msg) = self.turn_relayer.poll_write() {
             let four_tuple: FourTuple = FourTuple::from(&msg.transport);
             if let Err(err) = self.handle_write(msg).await {
@@ -1968,13 +2061,6 @@ where
                 }
             }
         }
-
-        // 1.c peer_connection poll_write() - Send all outgoing packets, coalescing
-        // consecutive same-destination datagrams into single UDP GSO syscalls.
-        let writes = Self::drain_core_writes(self.inner.clone()).await;
-        self.flush_writes(writes).await;
-
-        Ok(())
     }
 
     /// Send a drained batch of outgoing packets, coalescing maximal runs of
@@ -2191,6 +2277,76 @@ mod tests {
     use super::*;
     use crate::data_channel::RTCDataChannelMessage;
     use crate::runtime::channel;
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_local_open_cannot_overtake_registration_of_its_event_receiver() {
+        use crate::peer_connection::{
+            PeerConnection, PeerConnectionImpl, new_test_peer_connection,
+        };
+        use crate::runtime::{Mutex, default_runtime};
+        use futures::FutureExt;
+
+        let runtime = default_runtime().expect("test requires a runtime feature");
+        runtime.block_on(Box::pin(async {
+            let (inner, _events) = new_test_peer_connection().await;
+            let connection = PeerConnectionImpl {
+                inner: inner.clone(),
+                driver_handle: Mutex::new(None),
+                driver_stopped: Mutex::new(None),
+                dedicated_reactor: false,
+            };
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner.clone(),
+                vec![],
+                vec![],
+                MulticastDnsMode::Disabled,
+                vec![],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+            );
+
+            // Pause registration while another driver task observes the local
+            // channel's Open event. Neither side relies on wall-clock timing.
+            let registration = inner.data_channel_events_tx.lock().await;
+            let mut creating = Box::pin(connection.create_data_channel("local", None));
+            assert!(creating.as_mut().now_or_never().is_none());
+
+            let mut opening = Box::pin(async {
+                loop {
+                    let exists = inner.core.lock().await.data_channel(0).is_some();
+                    if exists {
+                        break;
+                    }
+                    futures_lite::future::yield_now().await;
+                }
+                driver
+                    .handle_rtc_event(RTCPeerConnectionEvent::OnDataChannel(
+                        RTCDataChannelEvent::OnOpen(0),
+                    ))
+                    .await;
+            });
+            assert!(opening.as_mut().now_or_never().is_none());
+            drop(registration);
+
+            // Give an already-produced Open event its turn before resuming
+            // the caller that is registering the receiver.
+            let opened_early = opening.as_mut().now_or_never().is_some();
+            let channel = creating.await.unwrap();
+            if !opened_early {
+                opening.await;
+            }
+            assert!(
+                matches!(
+                    channel.poll().now_or_never(),
+                    Some(Some(DataChannelEvent::OnOpen))
+                ),
+                "the caller's receiver must retain its local channel's Open event"
+            );
+        }));
+    }
 
     #[test]
     fn insert_data_channel_event_sender_replaces_closed_sender() {

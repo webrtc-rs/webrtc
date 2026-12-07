@@ -4,9 +4,10 @@ use rtc::ice::mdns::MulticastDnsMode;
 use rtc::peer_connection::transport::RTCIceCandidate;
 use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM, ATTR_USERNAME};
 use rtc::stun::error_code::CODE_UNAUTHORIZED;
+use rtc::stun::integrity::MessageIntegrity;
 use rtc::stun::message::{
     CLASS_ERROR_RESPONSE, CLASS_SUCCESS_RESPONSE, Getter, METHOD_ALLOCATE,
-    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, MessageType,
+    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, MessageType, Setter,
 };
 use rtc::stun::textattrs::{Nonce, Realm, Username};
 use rtc::turn::proto::lifetime::Lifetime;
@@ -87,6 +88,7 @@ impl PeerConnectionEventHandler for CandidateTypeTracker {
 async fn run_mock_turn_server(
     turn_socket: Arc<dyn AsyncUdpSocket>,
     relay_addr: SocketAddr,
+    password: &'static str,
     username_tx: Option<Sender<(&'static str, String)>>,
 ) {
     let mut buf = vec![0u8; 2048];
@@ -101,7 +103,7 @@ async fn run_mock_turn_server(
             continue;
         }
 
-        let response = match msg.typ.method {
+        let mut response = match msg.typ.method {
             METHOD_ALLOCATE => {
                 if msg.get(ATTR_NONCE).is_ok() {
                     report_username(&username_tx, "allocate", &msg);
@@ -117,6 +119,9 @@ async fn run_mock_turn_server(
             METHOD_CREATE_PERMISSION => build_turn_create_permission_success(msg.transaction_id),
             _ => continue,
         };
+        if response.typ.class == CLASS_SUCCESS_RESPONSE {
+            sign_turn_response(&mut response, &msg, password);
+        }
 
         if turn_socket.send_to(&response.raw, peer_addr).await.is_err() {
             break;
@@ -135,6 +140,24 @@ fn report_username(
             let _ = tx.try_send((method, username.text.clone()));
         }
     }
+}
+
+/// Signs a response with the long-term credentials of the request, as TURN servers have to.
+fn sign_turn_response(response: &mut StunMessage, request: &StunMessage, password: &str) {
+    let mut username = Username::new(ATTR_USERNAME, String::new());
+    username
+        .get_from(request)
+        .expect("the request is authenticated");
+    let provider = rtc::crypto::default_provider().expect("a built-in crypto provider for tests");
+    MessageIntegrity::new_long_term_integrity_with_provider(
+        username.text,
+        "webrtc.rs".to_owned(),
+        password.to_owned(),
+        provider.crypto(),
+    )
+    .expect("failed to derive the TURN integrity key")
+    .add_to(response)
+    .expect("failed to sign TURN response");
 }
 
 fn build_turn_refresh_success(transaction_id: rtc::stun::message::TransactionId) -> StunMessage {
@@ -557,6 +580,7 @@ fn test_turn_relay_gathering_with_mock_turn_server() {
         let turn_task = runtime.spawn(Box::pin(run_mock_turn_server(
             turn_socket,
             relay_addr,
+            "pass",
             None,
         )));
 
@@ -636,6 +660,7 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
         let turn_task = runtime.spawn(Box::pin(run_mock_turn_server(
             turn_socket,
             relay_addr,
+            "password-a",
             Some(username_tx),
         )));
 
@@ -826,5 +851,101 @@ fn test_ice_tcp_only_connection() {
 
         task_a.abort();
         task_b.abort();
+    });
+}
+
+// webrtc#920: a TCP-only peer that does not trickle — every candidate travels inside the SDP,
+// as with WHIP or any full-SDP signaling — must still be dialed. Before the fix only
+// `add_ice_candidate` triggered the active TCP dial, so this pair stayed in `Checking`.
+#[test]
+fn test_ice_tcp_only_connection_without_trickle() {
+    block_on(async {
+        env_logger::builder()
+            .filter_level(log::LevelFilter::Info)
+            .is_test(true)
+            .try_init()
+            .ok();
+
+        let (a_gathered_tx, mut a_gathered_rx) = channel::<()>(1);
+        let (b_gathered_tx, mut b_gathered_rx) = channel::<()>(1);
+        let (a_connected_tx, mut a_connected_rx) = channel::<()>(1);
+        let (b_connected_tx, mut b_connected_rx) = channel::<()>(1);
+
+        struct TestHandler {
+            gathered_tx: Sender<()>,
+            connected_tx: Sender<()>,
+        }
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for TestHandler {
+            // Candidates are deliberately not forwarded: the SDP carries them.
+            async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+                if state == RTCIceGatheringState::Complete {
+                    let _ = self.gathered_tx.try_send(());
+                }
+            }
+
+            async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+                if state == RTCPeerConnectionState::Connected {
+                    let _ = self.connected_tx.try_send(());
+                }
+            }
+        }
+
+        let build = |gathered_tx, connected_tx| async move {
+            let mut media_engine = MediaEngine::default();
+            media_engine.register_default_codecs().unwrap();
+            PeerConnectionBuilder::new()
+                .with_media_engine(media_engine)
+                .with_handler(Arc::new(TestHandler {
+                    gathered_tx,
+                    connected_tx,
+                }))
+                .with_tcp_addrs(vec!["127.0.0.1:0"])
+                .with_udp_addrs(Vec::<&str>::new()) // Force TCP only
+                .build()
+                .await
+                .unwrap()
+        };
+        let pc_a = build(a_gathered_tx, a_connected_tx).await;
+        let pc_b = build(b_gathered_tx, b_connected_tx).await;
+
+        let _dc_a = pc_a.create_data_channel("test-tcp", None).await.unwrap();
+
+        let offer = pc_a.create_offer(None).await.unwrap();
+        pc_a.set_local_description(offer).await.unwrap();
+        timeout(Duration::from_secs(5), a_gathered_rx.recv())
+            .await
+            .expect("offerer ICE gathering did not complete");
+        let offer = pc_a.local_description().await.unwrap();
+        assert!(
+            offer.sdp.contains("tcptype passive"),
+            "offer must carry a passive TCP candidate:\n{}",
+            offer.sdp
+        );
+        pc_b.set_remote_description(offer).await.unwrap();
+
+        let answer = pc_b.create_answer(None).await.unwrap();
+        pc_b.set_local_description(answer).await.unwrap();
+        timeout(Duration::from_secs(5), b_gathered_rx.recv())
+            .await
+            .expect("answerer ICE gathering did not complete");
+        let answer = pc_b.local_description().await.unwrap();
+        assert!(
+            answer.sdp.contains("tcptype passive"),
+            "answer must carry a passive TCP candidate:\n{}",
+            answer.sdp
+        );
+        pc_a.set_remote_description(answer).await.unwrap();
+
+        timeout(Duration::from_secs(10), async {
+            let _ = a_connected_rx.recv().await;
+            let _ = b_connected_rx.recv().await;
+        })
+        .await
+        .expect("TCP-only peers exchanging full SDP (no trickle) never connected");
+
+        pc_a.close().await.unwrap();
+        pc_b.close().await.unwrap();
     });
 }

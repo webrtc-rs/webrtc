@@ -19,7 +19,7 @@ direction they carry so a use site reads without a trip to the definition.
 
 | Constant | Direction | Payload | Contract |
 |---|---|---|---|
-| `APPLICATION_TO_DRIVER_EVENT_CHANNEL_CAPACITY` | app → driver | `SenderRtp`, `SenderRtcp`, `ReceiverRtcp`, `RemoteIceTcpPassiveCandidate`, `IncomingTcpStream`, `WriteNotify`, `UpdateIceConfiguration`, `IceGathering`, `Close` | never drops |
+| `APPLICATION_TO_DRIVER_EVENT_CHANNEL_CAPACITY` | app → driver | `SenderRtp`, `SenderRtcp`, `ReceiverRtcp`, `RemoteIceTcpPassiveCandidates`, `TcpDialFinished`, `WriteNotify`, `UpdateIceConfiguration`, `IceGathering`, `Close` | never drops |
 | `DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY` | driver → app, per channel | lifecycle + `OnMessage` | never drops |
 | `DRIVER_TO_TRACK_REMOTE_EVENT_CHANNEL_CAPACITY` | driver → app, per remote track | lifecycle + `OnRtpPacket` / `OnRtcpPacket` | media may drop, counted |
 | `DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY` | driver → app, per local track | `OnRtcpPacket` only | may drop, counted |
@@ -42,7 +42,7 @@ is about to run anyway.
 > the flag — which is why they are tagged.
 
 **`detached`** — the producer is a task spawned for one job with nothing else to do. A full
-channel parks that task alone. `IncomingTcpStream` is the only one: it is sent from a
+channel parks that task alone. `TcpDialFinished` is the only one: it is sent from a
 per-candidate task in `RTCTcpTransport::connect`, which hands the stream over and exits.
 (TCP *accepts* do not use this channel — the driver polls `accept_futures` directly.)
 
