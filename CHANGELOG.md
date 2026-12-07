@@ -70,8 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Separately, `RTCTurnRelayer::gather` propagated `RTCIceServer::urls()` validation errors, so
   one entry that fails validation — a `turn:` URL without credentials, a malformed URL — cost
   the relay candidates of *every* entry; the entry is now skipped, matching the STUN
-  gatherer's per-URL behavior. `MockRuntime` grows DNS hooks (delayed and never-answering
-  resolutions) so this is tested on virtual time.
+  gatherer's per-URL behavior. Crate-internal DNS hooks on `MockRuntime` (delayed and
+  never-answering resolutions) test this on virtual time; they are not public API.
 - STUN Binding requests sent while gathering server-reflexive candidates now use a random
   transaction ID instead of an all-zero one, as RFC 8489 section 5 requires
   ([rtc#283](https://github.com/webrtc-rs/rtc/issues/283)).

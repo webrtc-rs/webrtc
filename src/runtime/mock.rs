@@ -147,7 +147,7 @@ impl VirtualClock {
     /// (e.g. a DNS resolution bounded by a runtime timeout). The thread paces
     /// itself with a short real sleep per step so woken tasks can re-poll and
     /// register their next timer between advances.
-    pub fn drive(self: &Arc<Self>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    pub(crate) fn drive(self: &Arc<Self>, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
         let clock = Arc::clone(self);
         std::thread::spawn(move || {
             let step = Duration::from_millis(50);
@@ -483,7 +483,7 @@ impl MockRuntime {
     /// time. The delay is clock-driven, so it elapses only when the clock is
     /// advanced — a test blocks on the resolution while another thread (or the
     /// test body, between polls) advances time.
-    pub fn register_dns_answer(&self, host: &str, delay: Duration, addrs: Vec<SocketAddr>) {
+    pub(crate) fn register_dns_answer(&self, host: &str, delay: Duration, addrs: Vec<SocketAddr>) {
         self.dns
             .lock()
             .expect("dns poisoned")
@@ -492,7 +492,7 @@ impl MockRuntime {
 
     /// Make `resolve_host(host)` never answer, for exercising the caller's
     /// resolution timeout.
-    pub fn register_dns_pending(&self, host: &str) {
+    pub(crate) fn register_dns_pending(&self, host: &str) {
         self.dns
             .lock()
             .expect("dns poisoned")
@@ -505,7 +505,10 @@ impl MockRuntime {
     /// For tests whose future waits on virtual timers — a bounded DNS
     /// resolution, say — which would otherwise need every caller to wire the
     /// clock-driving thread by hand.
-    pub fn block_on_driving_clock<T>(&self, future: impl Future<Output = T>) -> (T, Duration) {
+    pub(crate) fn block_on_driving_clock<T>(
+        &self,
+        future: impl Future<Output = T>,
+    ) -> (T, Duration) {
         let stop = Arc::new(AtomicBool::new(false));
         let driver = self.clock().drive(stop.clone());
         let start = self.clock.elapsed();
