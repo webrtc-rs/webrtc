@@ -96,7 +96,7 @@ Add the crate:
 
 ```toml
 [dependencies]
-webrtc = "0.21.0"
+webrtc = "0.21"
 ```
 
 **Feature flags:**
@@ -240,7 +240,7 @@ simulcast, ICE restart, insertable streams, and more.
 
 ### Release lines
 
-- **`v0.21.x`** — currently `v0.21.0`, and the recommended choice today. The pre-1.0 line, working towards a
+- **`v0.21.x`** — the recommended choice today. The pre-1.0 line, working towards a
   stable public API; see [what's in 0.21](#whats-in-021) below.
 - **`v0.20.x`** — the previous line.
 
@@ -300,7 +300,7 @@ We welcome your input as `v0.20.x` and `v0.21.x` grow:
 - Join discussions on [GitHub Issues](https://github.com/webrtc-rs/webrtc/issues)
 - Chat with us on [Discord](https://discord.gg/4Ju8UHdXMs)
 
-**New projects:** start on `v0.21.0`.  
+**New projects:** start on `v0.21`.  
 **Hit a gap?** Open an issue — reports of what is missing directly shape what we prioritise before `1.0`.
 
 ## Building and Testing
