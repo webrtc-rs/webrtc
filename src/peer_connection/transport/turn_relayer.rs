@@ -1,5 +1,6 @@
 //! TURN relayer for async peer connections.
 
+use super::{Resolution, ResolutionRequest};
 use crate::runtime::Runtime;
 use log::{debug, error, trace, warn};
 use rtc::crypto::RTCCryptoProvider;
@@ -76,6 +77,9 @@ pub(crate) struct RTCTurnRelayer {
     wouts: VecDeque<TaggedBytesMut>,
     routs: VecDeque<TaggedBytesMut>,
     events: VecDeque<RTCTurnRelayEventOut>,
+    /// The resolution `begin_gather` handed out and `finish_gather` has yet to receive, with
+    /// the TURN URLs it covers, in the same order.
+    pending_resolution: Option<(u64, Vec<(IceUrl, String)>)>,
 }
 
 impl RTCTurnRelayer {
@@ -104,6 +108,7 @@ impl RTCTurnRelayer {
             wouts: VecDeque::new(),
             routs: VecDeque::new(),
             events: VecDeque::new(),
+            pending_resolution: None,
         }
     }
 
@@ -135,6 +140,7 @@ impl RTCTurnRelayer {
         self.wouts.clear();
         self.routs.clear();
         self.events.clear();
+        self.pending_resolution = None;
         self.ice_servers = ice_servers;
         self.ice_gather_policy = ice_gather_policy;
         self.state = RTCIceGatheringState::New;
@@ -190,28 +196,32 @@ impl RTCTurnRelayer {
         self.relay_addrs.contains_key(&local_addr)
     }
 
-    pub(crate) async fn gather(&mut self) -> Result<()> {
+    /// Start gathering and return the TURN servers that must be resolved before any
+    /// allocation can start, if there are any.
+    ///
+    /// Performs no I/O. The caller resolves the request (off the driver loop) and hands the
+    /// outcomes to [`finish_gather`](Self::finish_gather); until then the relayer stays in
+    /// `Gathering`.
+    pub(crate) fn begin_gather(&mut self) -> Result<Option<ResolutionRequest>> {
         if self.state == RTCIceGatheringState::Gathering {
-            return Ok(());
+            return Ok(None);
         }
 
         if self.state == RTCIceGatheringState::Complete {
             self.emit_existing_candidates()?;
             self.events
                 .push_back(RTCTurnRelayEventOut::TurnGatheringComplete);
-            return Ok(());
+            return Ok(None);
         }
 
         self.state = RTCIceGatheringState::Gathering;
+        self.pending_resolution = None;
 
-        // Clone the handle up front so the per-server borrows below stay disjoint.
-        let runtime = Arc::clone(&self.runtime);
-
-        // Parse and filter every TURN URL before resolving anything, so the lookups
-        // below run concurrently: one slow or hung resolver bounds the phase by
-        // DNS_RESOLUTION_TIMEOUT once instead of stalling it per server. A server
-        // entry whose URLs do not validate (e.g. a `turn:` URL without credentials)
-        // skips that entry — it must not abort gathering for the remaining servers.
+        // Parse and filter every TURN URL before resolving anything, so the lookups run
+        // concurrently: one slow or hung resolver bounds the phase by DNS_RESOLUTION_TIMEOUT
+        // once instead of stalling it per server. A server entry whose URLs do not validate
+        // (e.g. a `turn:` URL without credentials) skips that entry — it must not abort
+        // gathering for the remaining servers.
         let mut servers: Vec<(IceUrl, String)> = vec![];
         for ice_server in &self.ice_servers {
             let urls = match ice_server.urls() {
@@ -240,28 +250,45 @@ impl RTCTurnRelayer {
                     continue;
                 }
 
-                servers.push((url.clone(), format!("{}:{}", url.host, url.port)));
+                let server_addr = format!("{}:{}", url.host, url.port);
+                servers.push((url, server_addr));
             }
         }
 
-        let resolutions = futures::future::join_all(
-            servers
-                .iter()
-                .map(|(_, server_addr)| super::resolve_ice_server(&runtime, server_addr)),
-        )
-        .await;
+        if servers.is_empty() {
+            self.complete_if_idle();
+            return Ok(None);
+        }
+        let request =
+            ResolutionRequest::new(servers.iter().map(|(_, addr)| addr.clone()).collect());
+        self.pending_resolution = Some((request.id, servers));
+        Ok(Some(request))
+    }
+
+    /// Finish gathering with the outcomes of the request `begin_gather` returned, in its order:
+    /// start an allocation from every local address to each server that resolved. Outcomes for
+    /// any other request — one made before a reset — are ignored.
+    pub(crate) fn finish_gather(&mut self, id: u64, resolutions: Vec<Resolution>) -> Result<()> {
+        let servers = match self.pending_resolution.take() {
+            Some((pending_id, servers)) if pending_id == id => servers,
+            other => {
+                debug!("Ignoring a stale TURN server resolution");
+                self.pending_resolution = other;
+                return Ok(());
+            }
+        };
 
         for ((url, turn_server_addr), resolution) in servers.iter().zip(resolutions) {
             let resolved_addrs = match resolution {
-                super::Resolution::Resolved(addrs) => addrs,
-                super::Resolution::Failed(err) => {
+                Resolution::Resolved(addrs) => addrs,
+                Resolution::Failed(err) => {
                     error!(
                         "Failed to resolve TURN server {}: {}",
                         turn_server_addr, err
                     );
                     continue;
                 }
-                super::Resolution::TimedOut => {
+                Resolution::TimedOut => {
                     warn!(
                         "Timed out resolving TURN server {} after {:?}",
                         turn_server_addr,
@@ -328,13 +355,28 @@ impl RTCTurnRelayer {
             }
         }
 
+        self.complete_if_idle();
+        Ok(())
+    }
+
+    /// Run a whole gather, resolving inline. For tests, which drive a relayer on its own.
+    #[cfg(test)]
+    pub(crate) async fn gather(&mut self) -> Result<()> {
+        if let Some(request) = self.begin_gather()? {
+            let resolutions =
+                super::resolve_ice_servers(&self.runtime, &request.server_addrs).await;
+            self.finish_gather(request.id, resolutions)?;
+        }
+        Ok(())
+    }
+
+    /// With no allocation under way there is nothing left to wait for.
+    fn complete_if_idle(&mut self) {
         if self.clients.is_empty() {
             self.state = RTCIceGatheringState::Complete;
             self.events
                 .push_back(RTCTurnRelayEventOut::TurnGatheringComplete);
         }
-
-        Ok(())
     }
 
     fn emit_existing_candidates(&mut self) -> Result<()> {
