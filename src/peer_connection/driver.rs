@@ -6,6 +6,7 @@ use super::transport::stun_gatherer::{
     RTCStunGatherEventIn, RTCStunGatherEventOut, RTCStunGatherer,
 };
 use super::transport::turn_relayer::{RTCTurnRelayEventIn, RTCTurnRelayEventOut, RTCTurnRelayer};
+use super::transport::{Resolution, ResolutionRequest, resolve_ice_servers};
 use crate::data_channel::{DataChannelEvent, DataChannelImpl, RTCDataChannelId};
 use crate::media_stream::track_local::TrackLocalEvent;
 use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
@@ -500,6 +501,14 @@ pub(crate) enum PeerConnectionDriverEvent {
         generation: u64,
         stream: Option<(FourTuple, Arc<dyn AsyncTcpStream>)>,
     },
+    /// The outcomes of resolving the ICE servers in a gatherer's `ResolutionRequest` `id`, in
+    /// request order. Resolution runs in a task of its own so a slow resolver never holds up
+    /// this loop, which also carries the peer's media and keepalives.
+    IceServersResolved {
+        gatherer: IceServerGatherer,
+        id: u64,
+        resolutions: Vec<Resolution>,
+    },
     WriteNotify,
     UpdateIceConfiguration {
         ice_servers: Vec<RTCIceServer>,
@@ -507,6 +516,13 @@ pub(crate) enum PeerConnectionDriverEvent {
     },
     IceGathering,
     Close,
+}
+
+/// Which gatherer an [`IceServersResolved`](PeerConnectionDriverEvent::IceServersResolved) is for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IceServerGatherer {
+    Stun,
+    Turn,
 }
 
 /// The driver for a peer connection
@@ -1778,16 +1794,32 @@ where
                     }
                 }
 
-                if self.stun_gatherer.state() != RTCIceGatheringState::Gathering
-                    && let Err(err) = self.stun_gatherer.gather().await
-                {
-                    error!("Failed to gather ice gathering: {}", err);
+                // Server hostnames are resolved off this loop; see `resolve_ice_servers`.
+                if self.stun_gatherer.state() != RTCIceGatheringState::Gathering {
+                    match self.stun_gatherer.begin_gather() {
+                        Ok(Some(request)) => {
+                            self.resolve_ice_servers(IceServerGatherer::Stun, request)
+                        }
+                        Ok(None) => {}
+                        Err(err) => error!("Failed to gather ice gathering: {}", err),
+                    }
                 }
-                if self.turn_relayer.state() != RTCIceGatheringState::Gathering
-                    && let Err(err) = self.turn_relayer.gather().await
-                {
-                    error!("Failed to gather relay candidates: {}", err);
+                if self.turn_relayer.state() != RTCIceGatheringState::Gathering {
+                    match self.turn_relayer.begin_gather() {
+                        Ok(Some(request)) => {
+                            self.resolve_ice_servers(IceServerGatherer::Turn, request)
+                        }
+                        Ok(None) => {}
+                        Err(err) => error!("Failed to gather relay candidates: {}", err),
+                    }
                 }
+            }
+            PeerConnectionDriverEvent::IceServersResolved {
+                gatherer,
+                id,
+                resolutions,
+            } => {
+                self.finish_ice_server_resolution(gatherer, id, resolutions);
             }
             PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                 candidates,
@@ -1821,6 +1853,50 @@ where
         }
 
         false
+    }
+
+    /// Resolve a gatherer's ICE servers and hand the outcomes back to it.
+    ///
+    /// Literal addresses are answered on the spot. Anything that needs DNS goes to a task of its
+    /// own, which reports back with `IceServersResolved`: lookups are bounded by
+    /// `DNS_RESOLUTION_TIMEOUT`, but even that long a stall here would hold up the media,
+    /// consent checks and DTLS/SCTP timers this loop drives. A gatherer reset or rebuilt before
+    /// the answer arrives has moved on to a different request id and ignores it.
+    fn resolve_ice_servers(&mut self, gatherer: IceServerGatherer, request: ResolutionRequest) {
+        if let Some(resolutions) = request.resolve_literals() {
+            self.finish_ice_server_resolution(gatherer, request.id, resolutions);
+            return;
+        }
+        let runtime = self.inner.runtime.clone();
+        let tx = self.inner.driver_event_tx.clone();
+        self.inner.runtime.spawn(Box::pin(async move {
+            let resolutions = resolve_ice_servers(&runtime, &request.server_addrs).await;
+            // overflow: detached — this is a per-gather task whose only remaining job is to hand
+            // the outcomes over. A full channel parks this task alone; the driver is unaffected.
+            let _ = tx
+                .send(PeerConnectionDriverEvent::IceServersResolved {
+                    gatherer,
+                    id: request.id,
+                    resolutions,
+                })
+                .await;
+        }));
+    }
+
+    fn finish_ice_server_resolution(
+        &mut self,
+        gatherer: IceServerGatherer,
+        id: u64,
+        resolutions: Vec<Resolution>,
+    ) {
+        match gatherer {
+            IceServerGatherer::Stun => self.stun_gatherer.finish_gather(id, resolutions),
+            IceServerGatherer::Turn => {
+                if let Err(err) = self.turn_relayer.finish_gather(id, resolutions) {
+                    error!("Failed to gather relay candidates: {}", err);
+                }
+            }
+        }
     }
 
     /// Dials a passive address the remote offered, unless that would achieve nothing: without a
