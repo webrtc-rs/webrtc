@@ -4,6 +4,7 @@
 //! Unlike the old async version, this gatherer is a configuration object that holds
 //! the ICE servers and state.
 
+use super::{Resolution, ResolutionRequest};
 use crate::runtime::Runtime;
 use rtc::ice::candidate::CandidateConfig;
 use rtc::ice::url::{SchemeType, Url as IceUrl};
@@ -56,6 +57,9 @@ pub(crate) struct RTCStunGatherer {
     runtime: Arc<dyn Runtime>,
 
     stun_clients: HashMap<FourTuple, StunClient>,
+    /// The resolution `begin_gather` handed out and `finish_gather` has yet to receive, with
+    /// the server addresses it covers.
+    pending_resolution: Option<(u64, Vec<String>)>,
 
     wouts: VecDeque<TaggedBytesMut>,
     events: VecDeque<RTCStunGatherEventOut>,
@@ -77,6 +81,7 @@ impl RTCStunGatherer {
             runtime,
 
             stun_clients: HashMap::new(),
+            pending_resolution: None,
 
             wouts: VecDeque::new(),
             events: VecDeque::new(),
@@ -95,6 +100,7 @@ impl RTCStunGatherer {
         for (_, mut stun_client) in self.stun_clients.drain() {
             let _ = stun_client.close();
         }
+        self.pending_resolution = None;
         self.wouts.clear();
         self.events.clear();
         self.ice_servers = ice_servers;
@@ -114,18 +120,61 @@ impl RTCStunGatherer {
         false
     }
 
-    pub(crate) async fn gather(&mut self) -> Result<(), Error> {
+    /// Start gathering: emit the host candidates and return the STUN servers that must be
+    /// resolved before any server-reflexive candidate can be gathered, if there are any.
+    ///
+    /// Performs no I/O. The caller resolves the request (off the driver loop) and hands the
+    /// outcomes to [`finish_gather`](Self::finish_gather); until then the gatherer stays in
+    /// `Gathering`.
+    pub(crate) fn begin_gather(&mut self) -> Result<Option<ResolutionRequest>, Error> {
         self.state = RTCIceGatheringState::Gathering;
+        self.pending_resolution = None;
         if self.ice_gather_policy != RTCIceTransportPolicy::Relay {
             self.gather_host_candidates()?;
-            self.gather_srflx_candidates().await?;
+            let server_addrs = self.stun_server_addrs();
+            if !server_addrs.is_empty() {
+                let request = ResolutionRequest::new(server_addrs);
+                self.pending_resolution = Some((request.id, request.server_addrs.clone()));
+                return Ok(Some(request));
+            }
         }
+        self.complete_if_idle();
+        Ok(None)
+    }
+
+    /// Finish gathering with the outcomes of the request `begin_gather` returned, in its order:
+    /// start a Binding transaction to every server that resolved. Outcomes for any other request
+    /// — one made before a reset — are ignored.
+    pub(crate) fn finish_gather(&mut self, id: u64, resolutions: Vec<Resolution>) {
+        let server_addrs = match self.pending_resolution.take() {
+            Some((pending_id, server_addrs)) if pending_id == id => server_addrs,
+            other => {
+                debug!("Ignoring a stale STUN server resolution");
+                self.pending_resolution = other;
+                return;
+            }
+        };
+        self.gather_srflx_candidates(&server_addrs, resolutions);
+        self.complete_if_idle();
+    }
+
+    /// Run a whole gather, resolving inline. For tests, which drive a gatherer on its own.
+    #[cfg(test)]
+    pub(crate) async fn gather(&mut self) -> Result<(), Error> {
+        if let Some(request) = self.begin_gather()? {
+            let resolutions =
+                super::resolve_ice_servers(&self.runtime, &request.server_addrs).await;
+            self.finish_gather(request.id, resolutions);
+        }
+        Ok(())
+    }
+
+    fn complete_if_idle(&mut self) {
         if self.stun_clients.is_empty() && self.state != RTCIceGatheringState::Complete {
             self.state = RTCIceGatheringState::Complete;
             self.events
                 .push_back(RTCStunGatherEventOut::StunGatheringComplete);
         }
-        Ok(())
     }
 
     /// Gather host ICE candidates from a local socket address
@@ -153,13 +202,11 @@ impl RTCStunGatherer {
         Ok(())
     }
 
-    /// Gather server reflexive (srflx) ICE candidates via STUN
-    ///
-    /// This performs actual I/O to query STUN servers and should be called
-    /// in an async context.
-    async fn gather_srflx_candidates(&mut self) -> Result<(), Error> {
-        // Clone the handle up front so the per-server borrows below stay disjoint.
-        let runtime = Arc::clone(&self.runtime);
+    /// The `host:port` of every usable `stun:` server, to be resolved before gathering
+    /// server-reflexive candidates. All of them are resolved together, so one slow or hung
+    /// resolver bounds the phase by DNS_RESOLUTION_TIMEOUT once instead of once per server.
+    fn stun_server_addrs(&self) -> Vec<String> {
+        let mut server_addrs = Vec::new();
         for ice_server in &self.ice_servers {
             for raw_url in &ice_server.urls {
                 // RFC 7064 defines no query component for `stun:`, but real-world
@@ -202,41 +249,57 @@ impl RTCStunGatherer {
                     format!("{}:{}", url.host, url.port)
                 };
 
-                // Resolve once per URL, then only create clients for matching families.
-                debug!("Resolving STUN server: {}", server_addr);
-                let resolved_addrs = match runtime.resolve_host(&server_addr).await {
-                    Ok(addrs) => addrs,
-                    Err(err) => {
-                        error!("Failed to resolve STUN server {}: {}", server_addr, err);
-                        continue;
-                    }
-                };
+                server_addrs.push(server_addr);
+            }
+        }
+        server_addrs
+    }
 
-                for local_addr in &self.local_addrs {
-                    match RTCStunGatherer::gather_from_stun_server(
-                        &*runtime,
-                        *local_addr,
-                        &resolved_addrs,
-                    ) {
-                        Ok(Some(stun_client)) => {
-                            self.stun_clients.insert(
-                                FourTuple {
-                                    local_addr: stun_client.local_addr(),
-                                    peer_addr: stun_client.peer_addr(),
-                                },
-                                stun_client,
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            error!("Failed to gather stun client: {}", err);
-                        }
+    /// Gather server reflexive (srflx) ICE candidates: start a Binding transaction from every
+    /// local address to each resolved server of a matching family.
+    fn gather_srflx_candidates(&mut self, server_addrs: &[String], resolutions: Vec<Resolution>) {
+        // Clone the handle up front so the per-server borrows below stay disjoint.
+        let runtime = Arc::clone(&self.runtime);
+
+        for (server_addr, resolution) in server_addrs.iter().zip(resolutions) {
+            let resolved_addrs = match resolution {
+                Resolution::Resolved(addrs) => addrs,
+                Resolution::Failed(err) => {
+                    error!("Failed to resolve STUN server {}: {}", server_addr, err);
+                    continue;
+                }
+                Resolution::TimedOut => {
+                    warn!(
+                        "Timed out resolving STUN server {} after {:?}",
+                        server_addr,
+                        super::DNS_RESOLUTION_TIMEOUT
+                    );
+                    continue;
+                }
+            };
+
+            for local_addr in &self.local_addrs {
+                match RTCStunGatherer::gather_from_stun_server(
+                    &*runtime,
+                    *local_addr,
+                    &resolved_addrs,
+                ) {
+                    Ok(Some(stun_client)) => {
+                        self.stun_clients.insert(
+                            FourTuple {
+                                local_addr: stun_client.local_addr(),
+                                peer_addr: stun_client.peer_addr(),
+                            },
+                            stun_client,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        error!("Failed to gather stun client: {}", err);
                     }
                 }
             }
         }
-
-        Ok(())
     }
 
     /// The server-reflexive candidate a Binding response reports, or `None` if the response
@@ -873,5 +936,138 @@ mod tests {
         assert_eq!(drain_events(&mut gatherer), vec![Seen::Complete]);
         assert_eq!(gatherer.state(), RTCIceGatheringState::Complete);
         assert!(gatherer.stun_clients.is_empty());
+    }
+
+    /// A server whose resolution never answers must not stall gathering: its
+    /// lookup is dropped at DNS_RESOLUTION_TIMEOUT and the remaining servers
+    /// gather normally. The virtual clock also proves the lookups ran
+    /// concurrently — serially this gather would take 2s + 5s, not 5s.
+    #[test]
+    fn an_unanswered_resolution_times_out_and_is_skipped() {
+        let runtime = Arc::new(MockRuntime::new());
+        runtime.register_dns_pending("blackhole.test:3478");
+        runtime.register_dns_answer(
+            "slow.test:3478",
+            Duration::from_secs(2),
+            vec!["192.0.2.2:3478".parse().unwrap()],
+        );
+        let mut gatherer = RTCStunGatherer::new(
+            vec!["192.0.2.1:5000".parse().unwrap()],
+            vec![RTCIceServer {
+                urls: vec![
+                    "stun:blackhole.test:3478".to_owned(),
+                    "stun:slow.test:3478".to_owned(),
+                ],
+                ..Default::default()
+            }],
+            RTCIceTransportPolicy::All,
+            runtime.clone(),
+        );
+
+        let (result, elapsed) = runtime.block_on_driving_clock(gatherer.gather());
+        result.unwrap();
+
+        let timeout = crate::peer_connection::transport::DNS_RESOLUTION_TIMEOUT;
+        assert!(
+            elapsed >= timeout && elapsed < timeout + Duration::from_secs(1),
+            "concurrent lookups end at the timeout, not at their sum: {elapsed:?}"
+        );
+        assert_eq!(gatherer.stun_clients.len(), 1);
+        let client = gatherer.stun_clients.values().next().unwrap();
+        assert_eq!(
+            client.peer_addr(),
+            "192.0.2.2:3478".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    /// Two slow servers resolve in parallel: gathering takes the slower of
+    /// the two delays, not their sum.
+    #[test]
+    fn servers_resolve_concurrently() {
+        let runtime = Arc::new(MockRuntime::new());
+        runtime.register_dns_answer(
+            "a.test:3478",
+            Duration::from_secs(2),
+            vec!["192.0.2.2:3478".parse().unwrap()],
+        );
+        runtime.register_dns_answer(
+            "b.test:3478",
+            Duration::from_secs(3),
+            vec!["192.0.2.3:3478".parse().unwrap()],
+        );
+        let mut gatherer = RTCStunGatherer::new(
+            vec!["192.0.2.1:5000".parse().unwrap()],
+            vec![RTCIceServer {
+                urls: vec!["stun:a.test:3478".to_owned(), "stun:b.test:3478".to_owned()],
+                ..Default::default()
+            }],
+            RTCIceTransportPolicy::All,
+            runtime.clone(),
+        );
+
+        let (result, elapsed) = runtime.block_on_driving_clock(gatherer.gather());
+        result.unwrap();
+
+        assert!(
+            elapsed >= Duration::from_secs(3) && elapsed < Duration::from_secs(4),
+            "parallel lookups take the slower delay, not the sum: {elapsed:?}"
+        );
+        assert_eq!(gatherer.stun_clients.len(), 2);
+    }
+
+    /// The driver resolves off its loop, so a resolution can outlive the request it answers: a
+    /// configuration change resets the gatherer and the next gather asks again. The late answer
+    /// to the old request must not start transactions for servers the gatherer no longer has.
+    #[test]
+    fn a_resolution_for_a_superseded_request_is_ignored() {
+        let mut gatherer = RTCStunGatherer::new(
+            vec!["192.0.2.1:5000".parse().unwrap()],
+            vec![RTCIceServer {
+                urls: vec!["stun:old.test:3478".to_owned()],
+                ..Default::default()
+            }],
+            RTCIceTransportPolicy::All,
+            Arc::new(MockRuntime::new()),
+        );
+        let old = gatherer
+            .begin_gather()
+            .unwrap()
+            .expect("a hostname to resolve");
+
+        gatherer.update_configuration(
+            vec![RTCIceServer {
+                urls: vec!["stun:new.test:3478".to_owned()],
+                ..Default::default()
+            }],
+            RTCIceTransportPolicy::All,
+        );
+        let new = gatherer
+            .begin_gather()
+            .unwrap()
+            .expect("a hostname to resolve");
+        assert_ne!(old.id, new.id);
+        assert_eq!(new.server_addrs, vec!["new.test:3478".to_owned()]);
+
+        gatherer.finish_gather(
+            old.id,
+            vec![Resolution::Resolved(vec![
+                "192.0.2.2:3478".parse().unwrap(),
+            ])],
+        );
+        assert!(gatherer.stun_clients.is_empty());
+        assert_eq!(gatherer.state(), RTCIceGatheringState::Gathering);
+
+        gatherer.finish_gather(
+            new.id,
+            vec![Resolution::Resolved(vec![
+                "192.0.2.3:3478".parse().unwrap(),
+            ])],
+        );
+        assert_eq!(gatherer.stun_clients.len(), 1);
+        let client = gatherer.stun_clients.values().next().unwrap();
+        assert_eq!(
+            client.peer_addr(),
+            "192.0.2.3:3478".parse::<SocketAddr>().unwrap()
+        );
     }
 }
