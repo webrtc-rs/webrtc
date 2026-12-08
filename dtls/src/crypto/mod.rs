@@ -139,11 +139,12 @@ pub(crate) fn value_key_message(
     plaintext
 }
 
-/// Either ED25519, ECDSA or RSA keypair.
+/// Either ED25519, ECDSA (P-256 or P-384) or RSA keypair.
 #[derive(Debug)]
 pub enum CryptoPrivateKeyKind {
     Ed25519(Ed25519KeyPair),
     Ecdsa256(EcdsaKeyPair),
+    Ecdsa384(EcdsaKeyPair),
     Rsa256(ring::rsa::KeyPair),
 }
 
@@ -171,6 +172,9 @@ impl PartialEq for CryptoPrivateKey {
                 CryptoPrivateKeyKind::Ecdsa256(_),
                 CryptoPrivateKeyKind::Ecdsa256(_)
             ) | (
+                CryptoPrivateKeyKind::Ecdsa384(_),
+                CryptoPrivateKeyKind::Ecdsa384(_)
+            ) | (
                 CryptoPrivateKeyKind::Ed25519(_),
                 CryptoPrivateKeyKind::Ed25519(_)
             )
@@ -191,6 +195,17 @@ impl Clone for CryptoPrivateKey {
                 kind: CryptoPrivateKeyKind::Ecdsa256(
                     EcdsaKeyPair::from_pkcs8(
                         &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                        &self.serialized_der,
+                        &SystemRandom::new(),
+                    )
+                    .unwrap(),
+                ),
+                serialized_der: self.serialized_der.clone(),
+            },
+            CryptoPrivateKeyKind::Ecdsa384(_) => CryptoPrivateKey {
+                kind: CryptoPrivateKeyKind::Ecdsa384(
+                    EcdsaKeyPair::from_pkcs8(
+                        &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
                         &self.serialized_der,
                         &SystemRandom::new(),
                     )
@@ -239,6 +254,18 @@ impl CryptoPrivateKey {
                 ),
                 serialized_der,
             })
+        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384) {
+            Ok(CryptoPrivateKey {
+                kind: CryptoPrivateKeyKind::Ecdsa384(
+                    EcdsaKeyPair::from_pkcs8(
+                        &ring::signature::ECDSA_P384_SHA384_ASN1_SIGNING,
+                        &serialized_der,
+                        &SystemRandom::new(),
+                    )
+                    .map_err(|e| Error::Other(e.to_string()))?,
+                ),
+                serialized_der,
+            })
         } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
             Ok(CryptoPrivateKey {
                 kind: CryptoPrivateKeyKind::Rsa256(
@@ -268,7 +295,7 @@ pub(crate) fn generate_key_signature(
     let msg = value_key_message(client_random, server_random, public_key, named_curve);
     let signature = match &private_key.kind {
         CryptoPrivateKeyKind::Ed25519(kp) => kp.sign(&msg).as_ref().to_vec(),
-        CryptoPrivateKeyKind::Ecdsa256(kp) => {
+        CryptoPrivateKeyKind::Ecdsa256(kp) | CryptoPrivateKeyKind::Ecdsa384(kp) => {
             let system_random = SystemRandom::new();
             kp.sign(&system_random, &msg)
                 .map_err(|e| Error::Other(e.to_string()))?
@@ -390,7 +417,7 @@ pub(crate) fn generate_certificate_verify(
 ) -> Result<Vec<u8>> {
     let signature = match &private_key.kind {
         CryptoPrivateKeyKind::Ed25519(kp) => kp.sign(handshake_bodies).as_ref().to_vec(),
-        CryptoPrivateKeyKind::Ecdsa256(kp) => {
+        CryptoPrivateKeyKind::Ecdsa256(kp) | CryptoPrivateKeyKind::Ecdsa384(kp) => {
             let system_random = SystemRandom::new();
             kp.sign(&system_random, handshake_bodies)
                 .map_err(|e| Error::Other(e.to_string()))?
@@ -522,6 +549,26 @@ mod test {
         let pem = cert.serialize_pem();
         let loaded_cert = Certificate::from_pem(&pem)?;
 
+        assert_eq!(loaded_cert, cert);
+
+        Ok(())
+    }
+
+    #[cfg(feature = "pem")]
+    #[test]
+    fn test_ecdsa384_certificate_serialize_pem_and_from_pem() -> crate::error::Result<()> {
+        let cert = Certificate::generate_self_signed_with_alg(
+            vec!["webrtc.rs".to_owned()],
+            &rcgen::PKCS_ECDSA_P384_SHA384,
+        )?;
+
+        let pem = cert.serialize_pem();
+        let loaded_cert = Certificate::from_pem(&pem)?;
+
+        assert!(matches!(
+            loaded_cert.private_key.kind,
+            CryptoPrivateKeyKind::Ecdsa384(_)
+        ));
         assert_eq!(loaded_cert, cert);
 
         Ok(())

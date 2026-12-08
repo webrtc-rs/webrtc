@@ -1484,6 +1484,157 @@ async fn test_server_certificate() -> Result<()> {
     Ok(())
 }
 
+async fn exchange_application_data(client: &DTLSConn, server: &DTLSConn) -> Result<()> {
+    client.write(b"ping", Some(Duration::from_secs(5))).await?;
+    let mut buf = vec![0u8; 64];
+    let n = server.read(&mut buf, Some(Duration::from_secs(5))).await?;
+    assert_eq!(&buf[..n], b"ping");
+
+    server.write(b"pong", Some(Duration::from_secs(5))).await?;
+    let n = client.read(&mut buf, Some(Duration::from_secs(5))).await?;
+    assert_eq!(&buf[..n], b"pong");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ecdsa384_server_certificate() -> Result<()> {
+    let server_name = "localhost".to_owned();
+    let certificate = Certificate::generate_self_signed_with_alg(
+        vec![server_name.clone()],
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+    )?;
+    let mut roots_cas = rustls::RootCertStore::empty();
+    roots_cas
+        .add(certificate.certificate[0].clone())
+        .map_err(|err| Error::Other(err.to_string()))?;
+
+    let tests = vec![
+        ("default_signature_schemes", vec![], None),
+        (
+            "ecdsa_secp384r1_sha384",
+            vec![SignatureScheme::EcdsaWithP384AndSha384],
+            None,
+        ),
+        (
+            "ecdsa_secp256r1_sha256",
+            vec![SignatureScheme::EcdsaWithP256AndSha256],
+            Some(Error::ErrNoAvailableSignatureSchemes),
+        ),
+    ];
+
+    for (name, signature_schemes, want_err) in tests {
+        let (ca, cb) = pipe();
+        let client = DTLSConn::new(
+            Arc::new(ca),
+            Config {
+                roots_cas: roots_cas.clone(),
+                server_name: server_name.clone(),
+                signature_schemes,
+                ..Default::default()
+            },
+            true,
+            None,
+        );
+        let server = DTLSConn::new(
+            Arc::new(cb),
+            Config {
+                certificates: vec![certificate.clone()],
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+        let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client, server)
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name}: DTLS handshake did not finish"));
+
+        match want_err {
+            None => {
+                let client = client.unwrap_or_else(|err| panic!("{name}: Client failed({err})"));
+                let server = server.unwrap_or_else(|err| panic!("{name}: Server failed({err})"));
+                exchange_application_data(&client, &server).await?;
+                client.close().await?;
+                server.close().await?;
+            }
+            Some(want_err) => {
+                match client {
+                    Err(err) => assert_eq!(
+                        err.to_string(),
+                        want_err.to_string(),
+                        "{name} Client error exp({want_err}) failed({err})"
+                    ),
+                    Ok(_) => panic!("{name}: Client error expected"),
+                }
+                assert!(server.is_err(), "{name}: Server error expected");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_ecdsa384_client_certificate() -> Result<()> {
+    let server_name = "localhost".to_owned();
+    let server_certificate = Certificate::generate_self_signed(vec![server_name.clone()])?;
+    let mut roots_cas = rustls::RootCertStore::empty();
+    roots_cas
+        .add(server_certificate.certificate[0].clone())
+        .map_err(|err| Error::Other(err.to_string()))?;
+
+    let client_certificate = Certificate::generate_self_signed_with_alg(
+        vec![server_name.clone()],
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+    )?;
+    let mut client_cas = rustls::RootCertStore::empty();
+    client_cas
+        .add(client_certificate.certificate[0].clone())
+        .map_err(|err| Error::Other(err.to_string()))?;
+
+    let (ca, cb) = pipe();
+    let client = DTLSConn::new(
+        Arc::new(ca),
+        Config {
+            certificates: vec![client_certificate.clone()],
+            roots_cas,
+            server_name,
+            ..Default::default()
+        },
+        true,
+        None,
+    );
+    let server = DTLSConn::new(
+        Arc::new(cb),
+        Config {
+            certificates: vec![server_certificate],
+            client_auth: ClientAuthType::RequireAndVerifyClientCert,
+            client_cas,
+            ..Default::default()
+        },
+        false,
+        None,
+    );
+    let (client, server) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(client, server)
+    })
+    .await
+    .expect("DTLS handshake did not finish")?;
+
+    let peer_certificates = server.connection_state().await.peer_certificates;
+    assert_eq!(
+        peer_certificates,
+        vec![client_certificate.certificate[0].as_ref().to_vec()]
+    );
+    exchange_application_data(&client, &server).await?;
+
+    client.close().await?;
+    server.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_cipher_suite_configuration() -> Result<()> {
     /*env_logger::Builder::new()

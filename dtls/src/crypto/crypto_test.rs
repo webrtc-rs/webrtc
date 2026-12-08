@@ -6,6 +6,7 @@ use super::crypto_ccm::*;
 use super::*;
 use crate::content::ContentType;
 use crate::record_layer::record_layer_header::{ProtocolVersion, RECORD_LAYER_HEADER_SIZE};
+use crate::signature_hash_algorithm::{default_signature_schemes, select_signature_scheme};
 
 const RAW_PRIVATE_KEY: &str = "
 -----BEGIN RSA PRIVATE KEY-----
@@ -216,6 +217,64 @@ fn test_certificate_verify() -> Result<()> {
             .collect::<Vec<Vec<u8>>>(),
         false,
     )?;
+
+    Ok(())
+}
+
+#[test]
+fn test_certificate_verify_ecdsa384() -> Result<()> {
+    let plain_text: Vec<u8> = vec![
+        0x6f, 0x47, 0x97, 0x85, 0xcc, 0x76, 0x50, 0x93, 0xbd, 0xe2, 0x6a, 0x69, 0x0b, 0xc3, 0x03,
+        0xd1, 0xb7, 0xe4, 0xab, 0x88, 0x7b, 0xa6, 0x52, 0x80, 0xdf, 0xaa, 0x25, 0x7a, 0xdb, 0x29,
+    ];
+
+    let certificate = Certificate::generate_self_signed_with_alg(
+        vec!["localhost".to_owned()],
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+    )?;
+    assert!(matches!(
+        certificate.private_key.kind,
+        CryptoPrivateKeyKind::Ecdsa384(_)
+    ));
+    let raw_certificates = certificate
+        .certificate
+        .iter()
+        .map(|x| x.as_ref().to_owned())
+        .collect::<Vec<Vec<u8>>>();
+
+    let ecdsa_sha384 = SignatureHashAlgorithm {
+        hash: HashAlgorithm::Sha384,
+        signature: SignatureAlgorithm::Ecdsa,
+    };
+    let ecdsa_sha256 = SignatureHashAlgorithm {
+        hash: HashAlgorithm::Sha256,
+        signature: SignatureAlgorithm::Ecdsa,
+    };
+    assert_eq!(
+        select_signature_scheme(&default_signature_schemes(), &certificate.private_key)?,
+        ecdsa_sha384
+    );
+
+    // Sign with a clone to check that the clone keeps the P-384 key.
+    let private_key = certificate.private_key.clone();
+    assert_eq!(private_key, certificate.private_key);
+    let cert_verify = generate_certificate_verify(&plain_text, &private_key)?;
+
+    verify_certificate_verify(
+        &plain_text,
+        &ecdsa_sha384,
+        &cert_verify,
+        &raw_certificates,
+        false,
+    )?;
+    assert!(verify_certificate_verify(
+        &plain_text,
+        &ecdsa_sha256,
+        &cert_verify,
+        &raw_certificates,
+        false,
+    )
+    .is_err());
 
     Ok(())
 }

@@ -99,6 +99,11 @@ impl SignatureHashAlgorithm {
         match &private_key.kind {
             CryptoPrivateKeyKind::Ed25519(_) => self.signature == SignatureAlgorithm::Ed25519,
             CryptoPrivateKeyKind::Ecdsa256(_) => self.signature == SignatureAlgorithm::Ecdsa,
+            // A P-384 key signs with SHA-384 (ECDSA_P384_SHA384_ASN1_SIGNING), so only
+            // ecdsa_secp384r1_sha384 matches it.
+            CryptoPrivateKeyKind::Ecdsa384(_) => {
+                self.signature == SignatureAlgorithm::Ecdsa && self.hash == HashAlgorithm::Sha384
+            }
             CryptoPrivateKeyKind::Rsa256(_) => self.signature == SignatureAlgorithm::Rsa,
         }
     }
