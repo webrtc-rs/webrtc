@@ -48,7 +48,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::IoSliceMut;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -660,6 +660,11 @@ where
     /// cannot continue from. A single dead address is exactly what a network handover leaves
     /// behind (webrtc#874), and taking the whole connection down for it would throw away every
     /// interface that is still there — the ones the restart exists to move onto.
+    ///
+    /// **mDNS socket setup is opportunistic.** Matching `rtc-ice`, failing to open or wrap the
+    /// mDNS multicast socket on the default interface (e.g. Windows `WSAEHOSTUNREACH` / 10065
+    /// when joining `224.0.0.251`) falls back to bound non-loopback IPv4 interfaces and, if none
+    /// succeed, logs a warning and continues without mDNS so IP-based ICE paths remain available.
     async fn bind_transports(&mut self) -> Result<()> {
         let runtime = Arc::clone(&self.inner.runtime);
 
@@ -678,10 +683,6 @@ where
         self.mdns_socket = None;
         self.tcp_transport = RTCTcpTransport::new(HashMap::new());
         self.tcp_passive.forget_dials();
-
-        if self.mdns_mode != MulticastDnsMode::Disabled {
-            self.mdns_socket = Some(runtime.wrap_udp_socket(MulticastSocket::new().into_std()?)?);
-        }
 
         // Resolve here, not at construction: this runs again on every ICE-restart rebind, which
         // is what makes the rebind follow a network change (webrtc#874).
@@ -724,6 +725,27 @@ where
             return Err(Error::Other(
                 "no udp_sockets or tcp_listeners available".to_owned(),
             ));
+        }
+
+        if self.mdns_mode != MulticastDnsMode::Disabled {
+            let mut fallback_ipv4s: Vec<Ipv4Addr> = self
+                .udp_sockets
+                .keys()
+                .filter_map(|addr| match addr.ip() {
+                    IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
+                    _ => None,
+                })
+                .collect();
+            fallback_ipv4s.sort_unstable();
+            fallback_ipv4s.dedup();
+            self.mdns_socket = bind_mdns_socket_with(&fallback_ipv4s, |iface| {
+                let builder = match iface {
+                    Some(ipv4) => MulticastSocket::new().with_interface(ipv4),
+                    None => MulticastSocket::new(),
+                };
+                let std_socket = builder.into_std()?;
+                runtime.wrap_udp_socket(std_socket)
+            });
         }
 
         self.tcp_transport = RTCTcpTransport::new(tcp_listeners);
@@ -2348,6 +2370,49 @@ where
     }
 }
 
+/// Opportunistically open and wrap the mDNS multicast socket.
+///
+/// Tries the default IPv4 interface (`None` -> `0.0.0.0`) first, then each
+/// unique non-unspecified, non-loopback IPv4 interface in `fallback_interfaces`.
+/// Returns `None` if every attempt fails so callers can keep IP-based ICE
+/// transports operational.
+fn bind_mdns_socket_with<S, F>(
+    fallback_interfaces: &[Ipv4Addr],
+    mut open_on_interface: F,
+) -> Option<S>
+where
+    F: FnMut(Option<Ipv4Addr>) -> std::io::Result<S>,
+{
+    match open_on_interface(None) {
+        Ok(socket) => return Some(socket),
+        Err(err) => {
+            warn!(
+                "Failed to initialize mDNS socket on default interface: {err}; trying fallback IPv4 interfaces"
+            );
+        }
+    }
+
+    let mut tried = Vec::new();
+    for &iface in fallback_interfaces {
+        if iface.is_unspecified() || iface.is_loopback() || tried.contains(&iface) {
+            continue;
+        }
+        tried.push(iface);
+        match open_on_interface(Some(iface)) {
+            Ok(socket) => {
+                debug!("Initialized mDNS socket on fallback IPv4 interface {iface}");
+                return Some(socket);
+            }
+            Err(err) => {
+                debug!("Skipping mDNS socket on IPv4 interface {iface}: {err}");
+            }
+        }
+    }
+
+    warn!("Continuing without mDNS socket; IP-based ICE transports remain available");
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2769,5 +2834,57 @@ mod tests {
             MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS,
             pending.get(&0).map(|q| q.len()).unwrap_or(0)
         );
+    }
+
+    #[test]
+    fn mdns_bind_uses_default_interface_when_available() {
+        let mut attempted = Vec::new();
+        let socket = bind_mdns_socket_with(&[Ipv4Addr::new(192, 168, 1, 25)], |iface| {
+            attempted.push(iface);
+            Ok("default-mdns")
+        });
+
+        assert_eq!(socket, Some("default-mdns"));
+        assert_eq!(attempted, vec![None]);
+    }
+
+    #[test]
+    fn mdns_bind_falls_back_to_active_ipv4_interface_after_default_error() {
+        let wlan = Ipv4Addr::new(192, 168, 1, 25);
+        let other = Ipv4Addr::new(10, 0, 0, 2);
+        let mut attempted = Vec::new();
+        let socket = bind_mdns_socket_with(
+            &[
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::LOCALHOST,
+                other,
+                other,
+                wlan,
+            ],
+            |iface| {
+                attempted.push(iface);
+                match iface {
+                    None => Err(std::io::Error::from_raw_os_error(10065)),
+                    Some(ip) if ip == wlan => Ok(ip),
+                    Some(_) => Err(std::io::Error::from_raw_os_error(10065)),
+                }
+            },
+        );
+
+        assert_eq!(socket, Some(wlan));
+        assert_eq!(attempted, vec![None, Some(other), Some(wlan)]);
+    }
+
+    #[test]
+    fn mdns_bind_returns_none_when_all_interfaces_fail() {
+        let mut attempted = Vec::new();
+        let socket: Option<()> =
+            bind_mdns_socket_with(&[Ipv4Addr::new(192, 168, 1, 25)], |iface| {
+                attempted.push(iface);
+                Err(std::io::Error::from_raw_os_error(10065))
+            });
+
+        assert!(socket.is_none());
+        assert_eq!(attempted, vec![None, Some(Ipv4Addr::new(192, 168, 1, 25))]);
     }
 }
