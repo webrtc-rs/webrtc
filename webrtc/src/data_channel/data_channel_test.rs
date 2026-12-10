@@ -1960,27 +1960,6 @@ async fn test_local_description_advertises_max_message_size() -> Result<()> {
     Ok(())
 }
 
-/// Resolves on its second poll. The first poll wakes the task at once, so the task goes to the
-/// back of the run queue, behind tasks that are already scheduled.
-struct RequeueOnce(bool);
-
-impl Future for RequeueOnce {
-    type Output = ();
-
-    fn poll(
-        mut self: Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        if self.0 {
-            std::task::Poll::Ready(())
-        } else {
-            self.0 = true;
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
-        }
-    }
-}
-
 async fn new_sctp_association_pair(
     br: &Arc<util::conn::conn_bridge::Bridge>,
     ca: Arc<dyn util::Conn + Send + Sync>,
@@ -2017,19 +1996,31 @@ async fn tick_until_idle(br: &Arc<util::conn::conn_bridge::Bridge>) {
     }
 }
 
+/// Records that a task was woken, without scheduling anything.
+struct WokenFlag(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for WokenFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// A local `close()` that lands while a received message is queued must not drop the message:
 /// the read loop hands it to `on_message` and only then runs `on_close`.
 ///
-/// The read loop is parked waiting for data. One task delivers the message to the receiving
-/// association and, while the read loop is still only scheduled, calls `close()`, so the read
-/// loop wakes with both the message and the close notification ready. This runs on the
-/// current-thread runtime, where tasks run in the order they were woken.
+/// The test polls `read_loop` itself, so it decides when the loop runs:
+/// 1. poll it once: it parks waiting for data;
+/// 2. deliver a message; the stream wakes the parked loop when the message is queued, which the
+///    test sees on its own waker (the precondition);
+/// 3. call `close()` while the loop is still not polled again;
+/// 4. run the loop: it now sees the queued message and the close at the same time.
 #[tokio::test]
 async fn test_data_channel_local_close_delivers_queued_message() {
     const ITERATIONS: usize = 300;
-    let mut failed = 0;
+    let mut dropped = 0;
+    let mut not_queued = 0;
 
-    for _ in 0..ITERATIONS {
+    for i in 0..ITERATIONS {
         let (br, ca, cb) = util::conn::conn_bridge::Bridge::new(0, None, None);
         let (a0, a1) = new_sctp_association_pair(&br, Arc::new(ca), Arc::new(cb)).await;
 
@@ -2042,9 +2033,11 @@ async fn test_data_channel_local_close_delivers_queued_message() {
             .unwrap();
         tick_until_idle(&br).await;
         let existing: Vec<data::data_channel::DataChannel> = vec![];
-        let dc1 = data::data_channel::DataChannel::accept(&a1, Default::default(), &existing)
-            .await
-            .unwrap();
+        let dc1 = Arc::new(
+            data::data_channel::DataChannel::accept(&a1, Default::default(), &existing)
+                .await
+                .unwrap(),
+        );
         tick_until_idle(&br).await;
 
         let rdc = Arc::new(RTCDataChannel::new(
@@ -2055,6 +2048,9 @@ async fn test_data_channel_local_close_delivers_queued_message() {
             },
             Arc::new(SettingEngine::default()),
         ));
+        *rdc.data_channel.lock().await = Some(Arc::clone(&dc1));
+        rdc.set_ready_state(RTCDataChannelState::Open);
+
         let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
         let ev = Arc::clone(&events);
@@ -2070,36 +2066,54 @@ async fn test_data_channel_local_close_delivers_queued_message() {
             let _ = closed_tx.try_send(());
             Box::pin(async {})
         }));
-        rdc.handle_open(Arc::new(dc1)).await;
-        // Let the read loop park with nothing to read.
-        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let mut read_loop = Box::pin(RTCDataChannel::read_loop(
+            65536,
+            Arc::clone(&dc1),
+            Arc::clone(&rdc.ready_state),
+            Arc::clone(&rdc.on_message_handler),
+            Arc::clone(&rdc.on_close_handler),
+            Arc::clone(&rdc.on_error_handler),
+        ));
+        let woken = Arc::new(WokenFlag(std::sync::atomic::AtomicBool::new(false)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        assert!(
+            read_loop
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending(),
+            "read loop did not park with nothing to read"
+        );
 
         dc0.write_data_channel(&Bytes::from_static(b"last"), false)
             .await
             .unwrap();
-        while br.len(0).await == 0 {
+        for _ in 0..1000 {
+            if woken.0.load(Ordering::SeqCst) {
+                break;
+            }
+            br.tick().await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
+        let queued = woken.0.load(Ordering::SeqCst);
 
-        let rdc2 = Arc::clone(&rdc);
-        let br2 = Arc::clone(&br);
-        tokio::spawn(async move {
-            // Wakes the receiving association's read loop, which queues the message and
-            // schedules the data channel read loop. Requeue behind it, then close before the
-            // data channel read loop runs.
-            br2.tick().await;
-            RequeueOnce(false).await;
-            rdc2.close().await
-        })
-        .await
-        .unwrap()
-        .unwrap();
-
+        rdc.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_loop)
+            .await
+            .expect("read loop did not end after close");
         tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
             .await
             .expect("on_close did not run");
-        if *events.lock().unwrap() != ["last", "close"] {
-            failed += 1;
+
+        let events = events.lock().unwrap().clone();
+        if !queued {
+            not_queued += 1;
+            eprintln!(
+                "iteration {i}: precondition: message not yet queued when close ran; events {events:?}"
+            );
+        } else if events != ["last", "close"] {
+            dropped += 1;
+            eprintln!("iteration {i}: queued message dropped on close; events {events:?}");
         }
 
         tokio::spawn(async move {
@@ -2109,7 +2123,11 @@ async fn test_data_channel_local_close_delivers_queued_message() {
     }
 
     assert_eq!(
-        failed, 0,
-        "{failed} of {ITERATIONS} iterations dropped the queued message on close"
+        not_queued, 0,
+        "precondition: message not yet queued when close ran in {not_queued} of {ITERATIONS} iterations"
+    );
+    assert_eq!(
+        dropped, 0,
+        "{dropped} of {ITERATIONS} iterations dropped the queued message on close"
     );
 }
