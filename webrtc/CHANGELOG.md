@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Deliver data channel messages that were already received when `close()` is called locally; the read loop's close branch raced the read and dropped them about half the time [#993](https://github.com/webrtc-rs/webrtc/pull/993)
+
 ## v0.7.0
 
 * Added support for insecure/deprecated signature verification algorithms, opt in via `SettingsEngine::allow_insecure_verification_algorithm` [#342](https://github.com/webrtc-rs/webrtc/pull/342).

@@ -20,7 +20,7 @@ use data_channel_parameters::*;
 use data_channel_state::RTCDataChannelState;
 use portable_atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize};
 use sctp::stream::OnBufferedAmountLowFn;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Mutex;
 use util::sync::Mutex as SyncMutex;
 
 use crate::api::setting_engine::SettingEngine;
@@ -83,8 +83,6 @@ pub struct RTCDataChannel {
     pub(crate) sctp_transport: Mutex<Option<Weak<RTCSctpTransport>>>,
     pub(crate) data_channel: Mutex<Option<Arc<data::data_channel::DataChannel>>>,
 
-    pub(crate) notify_tx: Arc<Notify>,
-
     // A reference to the associated api object used by this datachannel
     pub(crate) setting_engine: Arc<SettingEngine>,
 }
@@ -111,8 +109,6 @@ impl RTCDataChannel {
             max_retransmits: params.max_retransmits,
             ready_state: Arc::new(AtomicU8::new(RTCDataChannelState::Connecting as u8)),
             detach_called: Arc::new(AtomicBool::new(false)),
-
-            notify_tx: Arc::new(Notify::new()),
 
             setting_engine,
             ..Default::default()
@@ -282,11 +278,9 @@ impl RTCDataChannel {
             let on_message_handler = Arc::clone(&self.on_message_handler);
             let on_close_handler = Arc::clone(&self.on_close_handler);
             let on_error_handler = Arc::clone(&self.on_error_handler);
-            let notify_rx = self.notify_tx.clone();
             let buffer_size = self.setting_engine.get_sctp_max_message_size_can_receive() as usize;
             tokio::spawn(async move {
                 RTCDataChannel::read_loop(
-                    notify_rx,
                     buffer_size,
                     dc,
                     ready_state,
@@ -306,7 +300,6 @@ impl RTCDataChannel {
     }
 
     async fn read_loop(
-        notify_rx: Arc<Notify>,
         buffer_size: usize,
         data_channel: Arc<data::data_channel::DataChannel>,
         ready_state: Arc<AtomicU8>,
@@ -318,9 +311,15 @@ impl RTCDataChannel {
         // that does not fit and the channel is closed with ErrShortBuffer.
         let mut buffer = vec![0u8; buffer_size];
         loop {
-            let (n, is_string) = tokio::select! {
-                _ = notify_rx.notified() => {
+            // A local close() shuts the stream down, so the read returns the messages that were
+            // already received and then EOF; no separate close signal is needed. Selecting on one
+            // dropped those messages whenever both were ready.
+            let (n, is_string) = match data_channel.read_data_channel(&mut buffer).await {
+                // EOF (`data_channel` was either closed or the underlying stream got
+                // reset by the remote) => close and run `on_close` handler.
+                Ok((0, _)) => {
                     ready_state.store(RTCDataChannelState::Closed as u8, Ordering::SeqCst);
+
                     let on_close_handler2 = Arc::clone(&on_close_handler);
                     tokio::spawn(async move {
                         if let Some(handler) = &*on_close_handler2.load() {
@@ -331,47 +330,27 @@ impl RTCDataChannel {
 
                     break;
                 }
-                result = data_channel.read_data_channel(&mut buffer) => {
-                    match result{
-                        // EOF (`data_channel` was either closed or the underlying stream got
-                        // reset by the remote) => close and run `on_close` handler.
-                        Ok((0, _)) =>
-                        {
-                            ready_state.store(RTCDataChannelState::Closed as u8, Ordering::SeqCst);
+                Ok((n, is_string)) => (n, is_string),
+                Err(err) => {
+                    ready_state.store(RTCDataChannelState::Closed as u8, Ordering::SeqCst);
 
-                            let on_close_handler2 = Arc::clone(&on_close_handler);
-                            tokio::spawn(async move {
-                                if let Some(handler) = &*on_close_handler2.load() {
-                                    let mut f = handler.lock().await;
-                                    f().await;
-                                }
-                            });
-
-                            break;
+                    let on_error_handler2 = Arc::clone(&on_error_handler);
+                    tokio::spawn(async move {
+                        if let Some(handler) = &*on_error_handler2.load() {
+                            let mut f = handler.lock().await;
+                            f(err.into()).await;
                         }
-                        Ok((n, is_string)) => (n, is_string),
-                        Err(err) => {
-                            ready_state.store(RTCDataChannelState::Closed as u8, Ordering::SeqCst);
+                    });
 
-                            let on_error_handler2 = Arc::clone(&on_error_handler);
-                            tokio::spawn(async move {
-                                if let Some(handler) = &*on_error_handler2.load() {
-                                    let mut f = handler.lock().await;
-                                    f(err.into()).await;
-                                }
-                            });
-
-                            let on_close_handler2 = Arc::clone(&on_close_handler);
-                            tokio::spawn(async move {
-                                if let Some(handler) = &*on_close_handler2.load() {
-                                    let mut f = handler.lock().await;
-                                    f().await;
-                                }
-                            });
-
-                            break;
+                    let on_close_handler2 = Arc::clone(&on_close_handler);
+                    tokio::spawn(async move {
+                        if let Some(handler) = &*on_close_handler2.load() {
+                            let mut f = handler.lock().await;
+                            f().await;
                         }
-                    }
+                    });
+
+                    break;
                 }
             };
 
@@ -449,7 +428,6 @@ impl RTCDataChannel {
         }
 
         self.set_ready_state(RTCDataChannelState::Closing);
-        self.notify_tx.notify_waiters();
 
         let data_channel = self.data_channel.lock().await;
         if let Some(dc) = &*data_channel {
