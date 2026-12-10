@@ -638,3 +638,51 @@ async fn test_assoc_max_message_size_explicit() -> Result<()> {
 
     Ok(())
 }
+
+/// `unregister_stream` (a peer's stream reset) wakes readers with `notify_waiters`, which stores
+/// no permit. The hook lands the reset exactly between `read_sctp`'s empty-queue/shutdown check
+/// and its wait. Unless the reader registers for the wakeup before the check, it misses it and
+/// waits forever (bounded here by the timeout).
+#[tokio::test]
+async fn test_stream_reset_between_check_and_wait_wakes_reader() -> Result<()> {
+    const SI: u16 = 1;
+    const ITERATIONS: usize = 300;
+
+    for i in 0..ITERATIONS {
+        let mut a = create_association_internal(Config {
+            net_conn: Arc::new(DumbConn {}),
+            max_receive_buffer_size: 0,
+            max_message_size: 0,
+            mtu: 0,
+            name: "client".to_owned(),
+            local_port: 5000,
+            remote_port: 5000,
+        });
+        let s = a.create_stream(SI, false).expect("create stream");
+        let a = Arc::new(std::sync::Mutex::new(a));
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let a = Arc::clone(&a);
+            let fired = Arc::clone(&fired);
+            *s.read_wait_hook.lock().unwrap() = Some(Box::new(move || {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    a.lock().unwrap().unregister_stream(SI);
+                }
+            }));
+        }
+
+        let mut buf = vec![0u8; 64];
+        let res =
+            tokio::time::timeout(std::time::Duration::from_secs(2), s.read_sctp(&mut buf)).await;
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "hook did not run (iteration {i})"
+        );
+        let (n, ppi) =
+            res.unwrap_or_else(|_| panic!("reader missed the reset wakeup (iteration {i})"))?;
+        assert_eq!((n, ppi), (0, PayloadProtocolIdentifier::Unknown));
+    }
+
+    Ok(())
+}

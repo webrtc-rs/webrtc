@@ -2698,3 +2698,51 @@ async fn test_assoc_write_loop_sends_data_chunks_in_tsn_order() -> Result<()> {
     close_association_pair(&br, a0, a1).await;
     Ok(())
 }
+
+// A message that reached the receiver's reassembly queue before the peer's stream reset
+// must still be readable after the reset is processed. The reader is held until the reset
+// has shut the stream's read side, which is the order a busy receiver sees when its read
+// loop has not been scheduled yet.
+#[tokio::test]
+async fn test_assoc_reset_after_unread_message_still_reads_message() -> Result<()> {
+    const SI: u16 = 1;
+    static MSG: Bytes = Bytes::from_static(b"last message before close");
+
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, mut a1) =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
+    let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
+
+    let n = s0
+        .write_sctp(&MSG, PayloadProtocolIdentifier::String)
+        .await?;
+    assert_eq!(n, MSG.len());
+    s0.shutdown(Shutdown::Both).await?; // send the reset right behind the data
+
+    // Deliver data and reset without reading; wait until the reset shut s1's read side.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !s1.read_shutdown.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "reset was not processed within 5 s"
+        );
+        br.process().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    let mut buf = vec![0u8; 64];
+    let (n, ppi) = s1.read_sctp(&mut buf).await?;
+    assert_eq!(
+        &buf[..n],
+        &MSG[..],
+        "message queued before the reset was dropped (read returned {n} bytes, ppi {ppi:?})"
+    );
+    assert_eq!(ppi, PayloadProtocolIdentifier::String);
+
+    // The queue is now empty: the next read reports EOF.
+    let (n, ppi) = s1.read_sctp(&mut buf).await?;
+    assert_eq!((n, ppi), (0, PayloadProtocolIdentifier::Unknown));
+
+    close_association_pair(&br, a0, a1).await;
+    Ok(())
+}

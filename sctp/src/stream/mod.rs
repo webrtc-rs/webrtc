@@ -81,6 +81,10 @@ pub struct Stream {
     pub(crate) buffered_amount_low: AtomicUsize,
     pub(crate) on_buffered_amount_low: ArcSwapOption<Mutex<OnBufferedAmountLowFn>>,
     pub(crate) name: String,
+    /// Test-only hook run after `read_sctp` found nothing to read and before it waits; lets a
+    /// test land a reset exactly between the check and the wait.
+    #[cfg(test)]
+    pub(crate) read_wait_hook: std::sync::Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl fmt::Debug for Stream {
@@ -137,6 +141,8 @@ impl Stream {
             buffered_amount_low: AtomicUsize::new(0),
             on_buffered_amount_low: ArcSwapOption::empty(),
             name,
+            #[cfg(test)]
+            read_wait_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -169,7 +175,8 @@ impl Stream {
     /// Reads a packet of len(p) bytes, dropping the Payload Protocol Identifier.
     ///
     /// Returns `Error::ErrShortBuffer` if `p` is too short.
-    /// Returns `0` if the reading half of this stream is shutdown or it (the stream) was reset.
+    /// After the reading half of this stream is shut down or the stream was reset, messages that
+    /// were already queued are returned first; then it returns `0` (end of stream).
     pub async fn read(&self, p: &mut [u8]) -> Result<usize> {
         let (n, _) = self.read_sctp(p).await?;
         Ok(n)
@@ -178,13 +185,22 @@ impl Stream {
     /// Reads a packet of len(p) bytes and returns the associated Payload Protocol Identifier.
     ///
     /// Returns `Error::ErrShortBuffer` if `p` is too short.
-    /// Returns `(0, PayloadProtocolIdentifier::Unknown)` if the reading half of this stream is shutdown or it (the stream) was reset.
+    /// After the reading half of this stream is shut down or the stream was reset, messages that
+    /// were already queued are returned first; then it returns
+    /// `(0, PayloadProtocolIdentifier::Unknown)` (end of stream).
     pub async fn read_sctp(&self, p: &mut [u8]) -> Result<(usize, PayloadProtocolIdentifier)> {
         loop {
-            if self.read_shutdown.load(Ordering::SeqCst) {
-                return Ok((0, PayloadProtocolIdentifier::Unknown));
-            }
+            // Register for a wakeup before checking the queue and `read_shutdown`.
+            // `unregister_stream` and `shutdown` wake readers with `notify_waiters`, which stores
+            // no permit, so a reset landing between the check and an un-enabled `notified()` would
+            // be missed and the reader would wait forever.
+            let notified = self.read_notifier.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
+            // Read the queue before checking `read_shutdown`: a stream reset is only
+            // processed once all of the stream's data has arrived, so the queue may still
+            // hold messages. EOF only when the read side is shut down and the queue is empty.
             let result = {
                 let mut reassembly_queue = self.reassembly_queue.lock().await;
                 reassembly_queue.read(p)
@@ -192,9 +208,14 @@ impl Stream {
 
             match result {
                 Ok(_) | Err(Error::ErrShortBuffer { .. }) => return result,
+                Err(_) if self.read_shutdown.load(Ordering::SeqCst) => {
+                    return Ok((0, PayloadProtocolIdentifier::Unknown));
+                }
                 Err(_) => {
+                    #[cfg(test)]
+                    self.run_read_wait_hook();
                     // wait for the next chunk to become available
-                    self.read_notifier.notified().await;
+                    notified.await;
                 }
             }
         }
@@ -364,10 +385,18 @@ impl Stream {
         self.shutdown(Shutdown::Both).await
     }
 
+    #[cfg(test)]
+    fn run_read_wait_hook(&self) {
+        if let Some(hook) = self.read_wait_hook.lock().unwrap().as_ref() {
+            hook();
+        }
+    }
+
     /// Shuts down the read, write, or both halves of this stream.
     ///
-    /// This function will cause all pending and future I/O on the specified portions to return
-    /// immediately with an appropriate value (see the documentation of [`Shutdown`]).
+    /// Pending and future writes on a shut-down write half fail. Pending and future reads on a
+    /// shut-down read half first return the messages that were already queued, then end of
+    /// stream (see [`Stream::read_sctp`]).
     ///
     /// Resets the stream when both halves of this stream are shutdown.
     pub async fn shutdown(&self, how: Shutdown) -> Result<()> {
