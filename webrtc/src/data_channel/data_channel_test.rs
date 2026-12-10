@@ -1959,3 +1959,157 @@ async fn test_local_description_advertises_max_message_size() -> Result<()> {
     }
     Ok(())
 }
+
+/// Resolves on its second poll. The first poll wakes the task at once, so the task goes to the
+/// back of the run queue, behind tasks that are already scheduled.
+struct RequeueOnce(bool);
+
+impl Future for RequeueOnce {
+    type Output = ();
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if self.0 {
+            std::task::Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    }
+}
+
+async fn new_sctp_association_pair(
+    br: &Arc<util::conn::conn_bridge::Bridge>,
+    ca: Arc<dyn util::Conn + Send + Sync>,
+    cb: Arc<dyn util::Conn + Send + Sync>,
+) -> (
+    Arc<sctp::association::Association>,
+    Arc<sctp::association::Association>,
+) {
+    let config = |net_conn, name: &str| sctp::association::Config {
+        net_conn,
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        mtu: 0,
+        name: name.to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    };
+    let client = tokio::spawn(sctp::association::Association::client(config(ca, "client")));
+    let server = tokio::spawn(sctp::association::Association::server(config(cb, "server")));
+    while !client.is_finished() || !server.is_finished() {
+        br.tick().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    (
+        Arc::new(client.await.unwrap().unwrap()),
+        Arc::new(server.await.unwrap().unwrap()),
+    )
+}
+
+async fn tick_until_idle(br: &Arc<util::conn::conn_bridge::Bridge>) {
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        br.tick().await;
+    }
+}
+
+/// A local `close()` that lands while a received message is queued must not drop the message:
+/// the read loop hands it to `on_message` and only then runs `on_close`.
+///
+/// The read loop is parked waiting for data. One task delivers the message to the receiving
+/// association and, while the read loop is still only scheduled, calls `close()`, so the read
+/// loop wakes with both the message and the close notification ready. This runs on the
+/// current-thread runtime, where tasks run in the order they were woken.
+#[tokio::test]
+async fn test_data_channel_local_close_delivers_queued_message() {
+    const ITERATIONS: usize = 300;
+    let mut failed = 0;
+
+    for _ in 0..ITERATIONS {
+        let (br, ca, cb) = util::conn::conn_bridge::Bridge::new(0, None, None);
+        let (a0, a1) = new_sctp_association_pair(&br, Arc::new(ca), Arc::new(cb)).await;
+
+        let cfg = data::data_channel::Config {
+            label: "data".to_owned(),
+            ..Default::default()
+        };
+        let dc0 = data::data_channel::DataChannel::dial(&a0, 1, cfg)
+            .await
+            .unwrap();
+        tick_until_idle(&br).await;
+        let existing: Vec<data::data_channel::DataChannel> = vec![];
+        let dc1 = data::data_channel::DataChannel::accept(&a1, Default::default(), &existing)
+            .await
+            .unwrap();
+        tick_until_idle(&br).await;
+
+        let rdc = Arc::new(RTCDataChannel::new(
+            DataChannelParameters {
+                label: "data".to_owned(),
+                ordered: true,
+                ..Default::default()
+            },
+            Arc::new(SettingEngine::default()),
+        ));
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
+        let ev = Arc::clone(&events);
+        rdc.on_message(Box::new(move |msg: DataChannelMessage| {
+            ev.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&msg.data).into_owned());
+            Box::pin(async {})
+        }));
+        let ev = Arc::clone(&events);
+        rdc.on_close(Box::new(move || {
+            ev.lock().unwrap().push("close".to_owned());
+            let _ = closed_tx.try_send(());
+            Box::pin(async {})
+        }));
+        rdc.handle_open(Arc::new(dc1)).await;
+        // Let the read loop park with nothing to read.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        dc0.write_data_channel(&Bytes::from_static(b"last"), false)
+            .await
+            .unwrap();
+        while br.len(0).await == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let rdc2 = Arc::clone(&rdc);
+        let br2 = Arc::clone(&br);
+        tokio::spawn(async move {
+            // Wakes the receiving association's read loop, which queues the message and
+            // schedules the data channel read loop. Requeue behind it, then close before the
+            // data channel read loop runs.
+            br2.tick().await;
+            RequeueOnce(false).await;
+            rdc2.close().await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
+            .await
+            .expect("on_close did not run");
+        if *events.lock().unwrap() != ["last", "close"] {
+            failed += 1;
+        }
+
+        tokio::spawn(async move {
+            let _ = a0.close().await;
+            let _ = a1.close().await;
+        });
+    }
+
+    assert_eq!(
+        failed, 0,
+        "{failed} of {ITERATIONS} iterations dropped the queued message on close"
+    );
+}
