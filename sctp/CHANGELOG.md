@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Register for the read wakeup before checking the reassembly queue and `read_shutdown`; a stream reset landing between the check and the wait was missed (`notify_waiters` stores no permit) and the reader waited forever [#991](https://github.com/webrtc-rs/webrtc/pull/991)
 * Read data already in the reassembly queue before honouring an incoming stream reset; `read_sctp` returned EOF early and dropped the last message sent before a data channel close [#991](https://github.com/webrtc-rs/webrtc/pull/991)
 * Marshal each batch of packets from `gather_outbound` in one `spawn_blocking` instead of one per packet, cutting the write loop's blocking-pool round trips (and the pool's lock contention) by the batch size; packet order and the read loop's fairness are unchanged [#941](https://github.com/webrtc-rs/webrtc/pull/941)
 * Expose the association MTU (SCTP packet size budget) in `Config` as `mtu`; 0 keeps the default. Allows matching the real path MTU on networks where the default is wrong in either direction [#754](https://github.com/webrtc-rs/webrtc/issues/754) [#806](https://github.com/webrtc-rs/webrtc/issues/806)
