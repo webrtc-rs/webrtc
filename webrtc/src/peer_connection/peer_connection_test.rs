@@ -1220,14 +1220,16 @@ impl turn::auth::AuthHandler for RecordingTurnAuth {
     }
 }
 
-/// TURN credentials renewed with setConfiguration are the ones an ICE restart allocates with, rather than the
-/// ones the first gathering used, which may have expired by then.
-#[tokio::test]
-async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()> {
+/// A TURN server on 127.0.0.1 that records the usernames it authenticates: its port, and the usernames.
+async fn recording_turn_server() -> (
+    turn::server::Server,
+    u16,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let port = socket.local_addr().unwrap().port();
     let usernames = Arc::new(std::sync::Mutex::new(vec![]));
-    let turn_server = turn::server::Server::new(turn::server::config::ServerConfig {
+    let server = turn::server::Server::new(turn::server::config::ServerConfig {
         conn_configs: vec![turn::server::config::ConnConfig {
             conn: socket,
             relay_addr_generator: Box::new(
@@ -1245,7 +1247,18 @@ async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()
     })
     .await
     .unwrap();
-    let server = |username: &str| RTCIceServer {
+    (server, port, usernames)
+}
+
+/// TURN credentials renewed with setConfiguration are the ones an ICE restart allocates with, rather than the
+/// ones the first gathering used, which may have expired by then. The renewed credentials are for a second
+/// server: on Windows, the first server's socket can stop reading once the restart closes the first relay (an
+/// ICMP port unreachable surfaces there as a receive error, which ends `turn`'s read loop).
+#[tokio::test]
+async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()> {
+    let (first_server, first_port, first_usernames) = recording_turn_server().await;
+    let (renewed_server, renewed_port, renewed_usernames) = recording_turn_server().await;
+    let server = |port: u16, username: &str| RTCIceServer {
         urls: vec![format!("turn:127.0.0.1:{port}")],
         username: username.to_owned(),
         credential: "secret".to_owned(),
@@ -1254,7 +1267,7 @@ async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()
     let api = APIBuilder::new().build();
     let pc = api
         .new_peer_connection(RTCConfiguration {
-            ice_servers: vec![server("first")],
+            ice_servers: vec![server(first_port, "first")],
             ..Default::default()
         })
         .await?;
@@ -1265,15 +1278,24 @@ async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()
     tokio::time::timeout(Duration::from_secs(5), gathered.recv())
         .await
         .expect("the first gathering completes");
-    assert!(usernames.lock().unwrap().iter().all(|u| u == "first"));
+    assert!(
+        first_usernames.lock().unwrap().iter().any(|u| u == "first"),
+        "the first gathering allocates with the first credentials"
+    );
+    assert!(renewed_usernames.lock().unwrap().is_empty());
 
     let mut config = pc.get_configuration().await;
-    config.ice_servers = vec![server("renewed")];
+    config.ice_servers = vec![server(renewed_port, "renewed")];
     pc.set_configuration(config).await?;
     // The restart gathers again, with the renewed credentials.
     pc.restart_ice().await?;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !usernames.lock().unwrap().iter().any(|u| u == "renewed") {
+        while !renewed_usernames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == "renewed")
+        {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -1281,7 +1303,8 @@ async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()
     .expect("the restart allocates with the renewed credentials");
 
     pc.close().await?;
-    turn_server.close().await.unwrap();
+    first_server.close().await.unwrap();
+    renewed_server.close().await.unwrap();
     Ok(())
 }
 
