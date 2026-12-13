@@ -667,56 +667,68 @@ impl RTCPeerConnection {
             return Err(Error::ErrConnectionClosed);
         }
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #3)
-        if !configuration.peer_identity.is_empty() {
-            if configuration.peer_identity != config_lock.peer_identity {
-                return Err(Error::ErrModifyingPeerIdentity);
-            }
-            config_lock.peer_identity = configuration.peer_identity;
+        // https://www.w3.org/TR/webrtc/#set-the-configuration: every check comes before anything is
+        // changed, so a configuration that fails one leaves the old configuration whole.
+
+        // (step #3)
+        if !configuration.peer_identity.is_empty()
+            && configuration.peer_identity != config_lock.peer_identity
+        {
+            return Err(Error::ErrModifyingPeerIdentity);
         }
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #4)
-        if !configuration.certificates.is_empty() {
-            if configuration.certificates.len() != config_lock.certificates.len() {
-                return Err(Error::ErrModifyingCertificates);
-            }
-
-            config_lock.certificates = configuration.certificates;
+        // (step #4)
+        if !configuration.certificates.is_empty()
+            && configuration.certificates.len() != config_lock.certificates.len()
+        {
+            return Err(Error::ErrModifyingCertificates);
         }
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #5)
-
+        // (step #5)
         if configuration.bundle_policy != config_lock.bundle_policy {
             return Err(Error::ErrModifyingBundlePolicy);
         }
-        config_lock.bundle_policy = configuration.bundle_policy;
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #6)
+        // (step #6)
         if configuration.rtcp_mux_policy != config_lock.rtcp_mux_policy {
             return Err(Error::ErrModifyingRTCPMuxPolicy);
         }
-        config_lock.rtcp_mux_policy = configuration.rtcp_mux_policy;
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #7)
+        // (step #7)
+        if configuration.ice_candidate_pool_size != 0
+            && config_lock.ice_candidate_pool_size != configuration.ice_candidate_pool_size
+            && self.local_description().await.is_some()
+        {
+            return Err(Error::ErrModifyingICECandidatePoolSize);
+        }
+
+        // (step #11.3)
+        let mut validated_servers = vec![];
+        for server in &configuration.ice_servers {
+            validated_servers.extend(server.urls()?);
+        }
+
+        // Every check passed: apply the configuration.
+        if !configuration.peer_identity.is_empty() {
+            config_lock.peer_identity = configuration.peer_identity;
+        }
+        if !configuration.certificates.is_empty() {
+            config_lock.certificates = configuration.certificates;
+        }
         if configuration.ice_candidate_pool_size != 0 {
-            if config_lock.ice_candidate_pool_size != configuration.ice_candidate_pool_size
-                && self.local_description().await.is_some()
-            {
-                return Err(Error::ErrModifyingICECandidatePoolSize);
-            }
             config_lock.ice_candidate_pool_size = configuration.ice_candidate_pool_size;
         }
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #8)
-
+        // (step #8)
         config_lock.ice_transport_policy = configuration.ice_transport_policy;
 
-        // https://www.w3.org/TR/webrtc/#set-the-configuration (step #11)
+        // (step #11)
         if !configuration.ice_servers.is_empty() {
-            // https://www.w3.org/TR/webrtc/#set-the-configuration (step #11.3)
-            for server in &configuration.ice_servers {
-                server.validate()?;
-            }
+            // The new servers take effect at the next gathering: after an ICE restart, or the first one.
+            self.internal
+                .ice_gatherer
+                .set_servers(validated_servers)
+                .await;
             config_lock.ice_servers = configuration.ice_servers
         }
         Ok(())

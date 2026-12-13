@@ -16,6 +16,7 @@ use crate::api::APIBuilder;
 use crate::ice_transport::ice_candidate_pair::RTCIceCandidatePair;
 use crate::ice_transport::ice_server::RTCIceServer;
 use crate::peer_connection::configuration::RTCConfiguration;
+use crate::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
 use crate::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use crate::stats::StatsReportType;
 use crate::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
@@ -1159,5 +1160,203 @@ async fn test_receiver_reuse_during_renegotiation_issue_749() -> Result<()> {
     // Cleanup
     close_pair_now(&pc_offer, &pc_answer).await;
 
+    Ok(())
+}
+
+/// setConfiguration's new ICE servers reach the gatherer, and its agent once there is one, so the next
+/// gathering (an ICE restart's) uses them: for example TURN credentials renewed before the first expire.
+#[tokio::test]
+async fn test_set_configuration_ice_servers_reach_the_gatherer() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let server = |username: &str| RTCIceServer {
+        urls: vec!["turn:127.0.0.1:3478".to_owned()],
+        username: username.to_owned(),
+        credential: "secret".to_owned(),
+    };
+    let pc = api
+        .new_peer_connection(RTCConfiguration {
+            ice_servers: vec![server("1000:first")],
+            ..Default::default()
+        })
+        .await?;
+    // The first local description starts gathering, which creates the agent.
+    pc.create_data_channel("data", None).await?;
+    let offer = pc.create_offer(None).await?;
+    pc.set_local_description(offer).await?;
+    assert!(pc.internal.ice_gatherer.get_agent().await.is_some());
+
+    let mut config = pc.get_configuration().await;
+    config.ice_servers = vec![server("2000:renewed")];
+    pc.set_configuration(config).await?;
+    {
+        let servers = pc.internal.ice_gatherer.validated_servers.lock().unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].username, "2000:renewed");
+    }
+    assert_eq!(
+        pc.get_configuration().await.ice_servers[0].username,
+        "2000:renewed"
+    );
+
+    pc.close().await?;
+    Ok(())
+}
+
+struct RecordingTurnAuth(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl turn::auth::AuthHandler for RecordingTurnAuth {
+    fn auth_handle(
+        &self,
+        username: &str,
+        _realm: &str,
+        _src_addr: std::net::SocketAddr,
+    ) -> std::result::Result<Vec<u8>, turn::Error> {
+        self.0.lock().unwrap().push(username.to_owned());
+        Ok(turn::auth::generate_auth_key(
+            username,
+            "webrtc.rs",
+            "secret",
+        ))
+    }
+}
+
+/// A TURN server on 127.0.0.1 that records the usernames it authenticates: its port, and the usernames.
+async fn recording_turn_server() -> (
+    turn::server::Server,
+    u16,
+    Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let port = socket.local_addr().unwrap().port();
+    let usernames = Arc::new(std::sync::Mutex::new(vec![]));
+    let server = turn::server::Server::new(turn::server::config::ServerConfig {
+        conn_configs: vec![turn::server::config::ConnConfig {
+            conn: socket,
+            relay_addr_generator: Box::new(
+                turn::relay::relay_static::RelayAddressGeneratorStatic {
+                    relay_address: std::net::IpAddr::from([127, 0, 0, 1]),
+                    address: "127.0.0.1".to_owned(),
+                    net: Arc::new(Net::new(None)),
+                },
+            ),
+        }],
+        realm: "webrtc.rs".to_owned(),
+        auth_handler: Arc::new(RecordingTurnAuth(Arc::clone(&usernames))),
+        channel_bind_timeout: Duration::from_secs(0),
+        alloc_close_notify: None,
+    })
+    .await
+    .unwrap();
+    (server, port, usernames)
+}
+
+/// TURN credentials renewed with setConfiguration are the ones an ICE restart allocates with, rather than the
+/// ones the first gathering used, which may have expired by then. The renewed credentials are for a second
+/// server: on Windows, the first server's socket can stop reading once the restart closes the first relay (an
+/// ICMP port unreachable surfaces there as a receive error, which ends `turn`'s read loop).
+#[tokio::test]
+async fn test_ice_restart_allocates_with_renewed_turn_credentials() -> Result<()> {
+    let (first_server, first_port, first_usernames) = recording_turn_server().await;
+    let (renewed_server, renewed_port, renewed_usernames) = recording_turn_server().await;
+    let server = |port: u16, username: &str| RTCIceServer {
+        urls: vec![format!("turn:127.0.0.1:{port}")],
+        username: username.to_owned(),
+        credential: "secret".to_owned(),
+    };
+
+    let api = APIBuilder::new().build();
+    let pc = api
+        .new_peer_connection(RTCConfiguration {
+            ice_servers: vec![server(first_port, "first")],
+            ..Default::default()
+        })
+        .await?;
+    pc.create_data_channel("data", None).await?;
+    let offer = pc.create_offer(None).await?;
+    let mut gathered = pc.gathering_complete_promise().await;
+    pc.set_local_description(offer).await?;
+    tokio::time::timeout(Duration::from_secs(5), gathered.recv())
+        .await
+        .expect("the first gathering completes");
+    assert!(
+        first_usernames.lock().unwrap().iter().any(|u| u == "first"),
+        "the first gathering allocates with the first credentials"
+    );
+    assert!(renewed_usernames.lock().unwrap().is_empty());
+
+    let mut config = pc.get_configuration().await;
+    config.ice_servers = vec![server(renewed_port, "renewed")];
+    pc.set_configuration(config).await?;
+    // The restart gathers again, with the renewed credentials.
+    pc.restart_ice().await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !renewed_usernames
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|u| u == "renewed")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the restart allocates with the renewed credentials");
+
+    pc.close().await?;
+    first_server.close().await.unwrap();
+    renewed_server.close().await.unwrap();
+    Ok(())
+}
+
+/// An ICE-lite agent gathers no server candidates, but setConfiguration still takes its servers, as before:
+/// W3C has no error for them.
+#[tokio::test]
+async fn test_set_configuration_ice_servers_on_ice_lite() -> Result<()> {
+    let mut setting_engine = SettingEngine::default();
+    setting_engine.set_lite(true);
+    let api = APIBuilder::new()
+        .with_setting_engine(setting_engine)
+        .build();
+    let pc = api.new_peer_connection(RTCConfiguration::default()).await?;
+    pc.create_data_channel("data", None).await?;
+    let offer = pc.create_offer(None).await?;
+    pc.set_local_description(offer).await?;
+    assert!(pc.internal.ice_gatherer.get_agent().await.is_some());
+
+    let mut config = pc.get_configuration().await;
+    config.ice_servers = vec![RTCIceServer {
+        urls: vec!["stun:127.0.0.1:3478".to_owned()],
+        ..Default::default()
+    }];
+    pc.set_configuration(config).await?;
+    assert_eq!(pc.get_configuration().await.ice_servers.len(), 1);
+
+    pc.close().await?;
+    Ok(())
+}
+
+/// A configuration that fails a check changes nothing, not even the fields before the one that failed.
+#[tokio::test]
+async fn test_set_configuration_that_fails_changes_nothing() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let pc = api.new_peer_connection(RTCConfiguration::default()).await?;
+
+    let before = pc.get_configuration().await.ice_transport_policy;
+    assert_ne!(before, RTCIceTransportPolicy::Relay);
+    let mut config = pc.get_configuration().await;
+    config.ice_transport_policy = RTCIceTransportPolicy::Relay;
+    config.ice_servers = vec![RTCIceServer {
+        urls: vec!["turn:127.0.0.1:3478".to_owned()],
+        ..Default::default()
+    }];
+    assert_eq!(
+        pc.set_configuration(config).await,
+        Err(Error::ErrNoTurnCredentials)
+    );
+    let after = pc.get_configuration().await;
+    assert_eq!(after.ice_transport_policy, before);
+    assert!(after.ice_servers.is_empty());
+
+    pc.close().await?;
     Ok(())
 }
