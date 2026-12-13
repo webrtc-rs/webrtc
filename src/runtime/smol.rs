@@ -352,6 +352,12 @@ impl AsyncTcpListener for TcpListener {
         Box::pin(async move {
             let (std_stream, addr) = self.io.read_with(|io| io.accept()).await?;
             std_stream.set_nonblocking(true)?;
+            // Every ICE-TCP packet is its own small write; Nagle would hold each one back
+            // until the previous one is acknowledged. Best effort: a peer that has already
+            // reset the connection can make this fail, and that is no reason to fail accept.
+            if let Err(err) = std_stream.set_nodelay(true) {
+                log::debug!("failed to set TCP_NODELAY on a stream from {addr}: {err}");
+            }
             let std_stream2 = std_stream.try_clone()?;
             let read_io = ::smol::Async::new(std_stream)?;
             let write_io = ::smol::Async::new(std_stream2)?;
@@ -419,19 +425,6 @@ impl AsyncTcpStream for TcpStream {
 mod tests {
     use super::*;
     use std::time::Duration;
-
-    /// The same for smol: see the tokio runtime's test for why this matters.
-    #[test]
-    fn a_connected_stream_has_nagle_off() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
-        let addr = listener.local_addr().expect("its address");
-        let stream = ::smol::block_on(SmolRuntime.connect_tcp(addr)).expect("the connection");
-        let local_addr = stream.local_addr().expect("its local address");
-        assert!(
-            crate::runtime::nagle_is_off(local_addr),
-            "TCP_NODELAY is set on the connection itself"
-        );
-    }
 
     /// A connect whose handshake is still in flight must yield, not block the executor.
     #[test]
