@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::{TcpListener, UdpSocket};
 
 use super::*;
-use crate::candidate::candidate_base::CandidateBaseConfig;
+use crate::candidate::candidate_base::{unmarshal_candidate, CandidateBaseConfig};
 use crate::candidate::candidate_relay::CandidateRelayConfig;
 
 /// Long-term credentials `user`/`pass` in realm `webrtc.rs`, each request's source address noted.
@@ -162,10 +162,10 @@ async fn relay_candidates(
         network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
         candidate_types: vec![CandidateType::Relay],
         multicast_dns_mode: MulticastDnsMode::Disabled,
-        turn_tls,
         ..Default::default()
     })
     .await?;
+    a.set_turn_tls_config(turn_tls);
     Agent::gather_candidates_relay(vec![url], Arc::clone(&a.net), Arc::clone(&a.internal)).await;
     let candidates = a.get_local_candidates().await?;
     a.close().await?;
@@ -255,6 +255,45 @@ async fn test_gather_relay_from_an_ipv6_udp_socket() -> Result<()> {
     Ok(())
 }
 
+/// A name with both an IPv6 and an IPv4 address (`localhost`) reaches a server that listens on IPv4 only: the socket
+/// is IPv6 only for a server with no IPv4 address.
+#[tokio::test]
+async fn test_gather_relay_through_a_name_with_both_families() -> Result<()> {
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let port = socket.local_addr()?.port();
+    let sources = Arc::default();
+    let _server = turn_server_on(socket, &sources).await;
+    let url = turn_url(SchemeType::Turn, "localhost", port, ProtoType::Udp);
+    let candidates = tokio::time::timeout(Duration::from_secs(3), relay_candidates(url, None))
+        .await
+        .expect("gathering took too long")?;
+    assert_eq!(candidates.len(), 1, "one relay candidate");
+    assert_eq!(candidates[0].relay_protocol(), "udp");
+    Ok(())
+}
+
+/// The same over TCP, from a name that resolves to IPv6 first.
+#[tokio::test]
+async fn test_gather_relay_over_tcp_through_a_name_with_both_families() -> Result<()> {
+    let server = stream_turn_server("127.0.0.1:0", None).await;
+    let url = turn_url(SchemeType::Turn, "localhost", server.port, ProtoType::Tcp);
+    let candidates = tokio::time::timeout(Duration::from_secs(3), relay_candidates(url, None))
+        .await
+        .expect("gathering took too long")?;
+    assert_eq!(candidates.len(), 1, "one relay candidate");
+    assert_eq!(candidates[0].relay_protocol(), "tcp");
+    Ok(())
+}
+
+/// A remote relay candidate, as parsed from SDP, has no relay protocol: W3C's `relayProtocol` is for local candidates.
+#[test]
+fn test_remote_relay_candidate_has_no_relay_protocol() -> Result<()> {
+    let c = unmarshal_candidate("1 1 udp 16777215 10.0.0.1 5000 typ relay raddr 0.0.0.0 rport 0")?;
+    assert_eq!(c.candidate_type(), CandidateType::Relay);
+    assert_eq!(c.relay_protocol(), "");
+    Ok(())
+}
+
 /// Relays reached over UDP rank above TCP, and TCP above TLS.
 #[test]
 fn test_relay_priority_follows_its_protocol() -> Result<()> {
@@ -269,10 +308,9 @@ fn test_relay_priority_follows_its_protocol() -> Result<()> {
             },
             rel_addr: "0.0.0.0".to_owned(),
             rel_port: 0,
-            relay_protocol: relay_protocol.to_owned(),
             ..Default::default()
         }
-        .new_candidate_relay()?;
+        .new_candidate_relay_over(relay_protocol)?;
         Ok(c.priority())
     };
     assert_eq!(priority("")?, priority("udp")?, "UDP when unsaid");

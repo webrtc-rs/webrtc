@@ -236,6 +236,17 @@ impl Agent {
         Ok(agent)
     }
 
+    /// Sets the TLS client configuration `turns:` servers (TURN over TLS over TCP) are reached with: its roots, its
+    /// verifier, its crypto provider. The server's certificate is checked against the URL's host. Without one,
+    /// `turns:` URLs are left out of gathering. Takes effect for candidates gathered after the call.
+    pub fn set_turn_tls_config(&self, config: Option<Arc<rustls::ClientConfig>>) {
+        *self
+            .internal
+            .turn_tls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+    }
+
     pub fn get_bytes_received(&self) -> usize {
         self.internal.agent_conn.bytes_received()
     }

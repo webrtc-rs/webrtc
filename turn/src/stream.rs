@@ -14,8 +14,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, Wr
 use tokio::sync::Mutex;
 use util::conn::Conn;
 
-/// The largest message a stream may carry: a STUN message or ChannelData's 16-bit length, plus its header.
-const MAX_MESSAGE: usize = 4 + u16::MAX as usize + 3;
+/// The largest message a stream may carry: a STUN message's 16-bit length plus its 20-byte header, which is more than
+/// a ChannelData message with its padding.
+const MAX_MESSAGE: usize = 20 + u16::MAX as usize;
 
 /// A packet [`Conn`] over a stream to one peer, framed as TURN frames it (see the module's docs).
 pub struct StreamConn<S> {
@@ -60,6 +61,13 @@ impl<S: AsyncRead + AsyncWrite + Send + 'static> StreamConn<S> {
             util::Error::Other("a TURN stream carried neither STUN nor ChannelData".into())
         })?;
         if buf.len() < len {
+            // Skip the rest of the message, so the next read starts at the next one.
+            let rest = (framed - 4) as u64;
+            let skipped =
+                tokio::io::copy(&mut (&mut *reader).take(rest), &mut tokio::io::sink()).await?;
+            if skipped != rest {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
             return Err(util::Error::ErrBufferShort);
         }
         buf[..4].copy_from_slice(&header);
@@ -190,7 +198,8 @@ mod tests {
         );
     }
 
-    /// A message bigger than the buffer is an error, not a truncation; one split across reads arrives whole.
+    /// A message bigger than the buffer is an error, not a truncation, and the next message still arrives whole; one
+    /// split across reads arrives whole.
     #[tokio::test]
     async fn short_buffers_and_split_reads() {
         let (a, mut b) = tokio::io::duplex(4096);
@@ -202,6 +211,9 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             b.write_all(&message[3..]).await.unwrap();
             b.write_all(&message).await.unwrap();
+            b.write_all(&[0x40, 0x02, 0x00, 0x01, 7, 0, 0, 0])
+                .await
+                .unwrap();
         });
         let mut buf = [0u8; 64];
         assert_eq!(conn.recv(&mut buf).await.unwrap(), 12);
@@ -210,6 +222,27 @@ mod tests {
             conn.recv(&mut small).await,
             Err(util::Error::ErrBufferShort)
         ));
+        let n = conn.recv(&mut buf).await.unwrap();
+        assert_eq!(
+            &buf[..n],
+            &[0x40, 0x02, 0x00, 0x01, 7],
+            "the short read skipped its whole message"
+        );
+    }
+
+    /// A STUN message of the largest length is written; one byte more is refused.
+    #[tokio::test]
+    async fn the_largest_stun_message() {
+        let (a, mut b) = tokio::io::duplex(1 << 18);
+        let conn = StreamConn::new(a, addr(1), addr(2));
+        let mut stun = vec![0u8; 20 + 65_532];
+        stun[..4].copy_from_slice(&[0x00, 0x01, 0xff, 0xfc]);
+        assert_eq!(conn.send(&stun).await.unwrap(), stun.len());
+        let mut read = vec![0u8; stun.len()];
+        b.read_exact(&mut read).await.unwrap();
+        assert_eq!(read, stun);
+        stun.push(0);
+        assert!(conn.send(&stun).await.is_err());
     }
 
     #[test]
