@@ -258,6 +258,16 @@ struct MuxedPacket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UDPMuxConnHandle(u64);
 
+impl UDPMuxConnHandle {
+    /// Create an opaque registration token for a custom [`UDPMux`].
+    ///
+    /// The mux must allocate a distinct id for each registration, including
+    /// when a later connection reuses an earlier connection's ICE ufrag.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 /// A UDP socket shared by many peer connections, demultiplexing inbound datagrams by ICE
 /// ufrag and peer address.
 ///
@@ -593,7 +603,7 @@ impl UDPMux for UDPMuxDefault {
             ));
         }
 
-        let handle = UDPMuxConnHandle(self.next_handle.fetch_add(1, Ordering::Relaxed));
+        let handle = UDPMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = async_channel::bounded(MUXED_CONN_CHANNEL_CAPACITY);
         let conn = Arc::new(UdpMuxedConn {
             handle,

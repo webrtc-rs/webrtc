@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle, UDPMuxDefault};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -770,4 +770,17 @@ async fn build_peer_wildcard() -> Result<TestPeer> {
         dc_open_rx,
         dc: Some(dc),
     })
+}
+
+/// Compile outside the library, where the opaque handle's fields are private.
+#[test]
+fn custom_mux_can_allocate_registration_handles() {
+    let mut registrations = std::collections::HashMap::new();
+    registrations.insert(UDPMuxConnHandle::new(1), "first");
+    registrations.insert(UDPMuxConnHandle::new(2), "second");
+    assert_eq!(
+        registrations.remove(&UDPMuxConnHandle::new(1)),
+        Some("first")
+    );
+    assert_eq!(registrations.len(), 1);
 }
