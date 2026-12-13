@@ -1857,6 +1857,182 @@ async fn test_ecdsa_server_certificate_selects_ecdsa_cipher_suite() -> Result<()
     Ok(())
 }
 
+#[tokio::test]
+async fn test_server_certificate_without_matching_cipher_suite_is_rejected() -> Result<()> {
+    // The generated certificate has an ECDSA key, which no ECDHE_RSA suite can use.
+    // The config check fails at once; without it, the server waits for a client.
+    let (_client_transport, server_transport) = pipe();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        create_test_server(
+            Arc::new(server_transport),
+            Config {
+                cipher_suites: vec![CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256],
+                ..Default::default()
+            },
+            true,
+        ),
+    )
+    .await
+    .expect("server config was accepted and the handshake started");
+    assert!(
+        matches!(result, Err(Error::ErrNoCipherSuiteForCertificate)),
+        "expected ErrNoCipherSuiteForCertificate, got {:?}",
+        result.err()
+    );
+    Ok(())
+}
+
+/// A ClientHello record with no extensions, as the `message_sequence`th
+/// handshake message and record of epoch 0.
+fn raw_client_hello(
+    message_sequence: u16,
+    cookie: Vec<u8>,
+    cipher_suites: Vec<CipherSuiteId>,
+) -> RecordLayer {
+    let mut handshake =
+        Handshake::new(HandshakeMessage::ClientHello(HandshakeMessageClientHello {
+            version: PROTOCOL_VERSION1_2,
+            cookie,
+            random: HandshakeRandom {
+                gmt_unix_time: SystemTime::UNIX_EPOCH
+                    .checked_add(Duration::new(500, 0))
+                    .unwrap(),
+                random_bytes: [0u8; RANDOM_BYTES_LENGTH],
+            },
+            cipher_suites,
+            compression_methods: default_compression_methods(),
+            extensions: vec![],
+        }));
+    handshake.handshake_header.message_sequence = message_sequence;
+    let mut record = RecordLayer::new(PROTOCOL_VERSION1_2, 0, Content::Handshake(handshake));
+    record.record_layer_header.sequence_number = u64::from(message_sequence);
+    record
+}
+
+/// Sends `record` on `conn`, then returns the first record of the next
+/// datagram that is not a retransmitted HelloVerifyRequest, unless
+/// `want_hello_verify_request` is set.
+async fn exchange_record(
+    conn: &Arc<dyn util::Conn + Send + Sync>,
+    record: &RecordLayer,
+    want_hello_verify_request: bool,
+) -> Result<RecordLayer> {
+    let mut packet = vec![];
+    {
+        let mut writer = BufWriter::<&mut Vec<u8>>::new(packet.as_mut());
+        record.marshal(&mut writer)?;
+    }
+    conn.send(&packet).await?;
+
+    let mut buf = vec![0; 1500];
+    loop {
+        let n = tokio::time::timeout(Duration::from_secs(5), conn.recv(&mut buf))
+            .await
+            .expect("server did not answer")?;
+        let response = RecordLayer::unmarshal(&mut BufReader::new(&buf[..n]))?;
+        let is_hello_verify_request = matches!(
+            &response.content,
+            Content::Handshake(Handshake {
+                handshake_message: HandshakeMessage::HelloVerifyRequest(_),
+                ..
+            })
+        );
+        if want_hello_verify_request || !is_hello_verify_request {
+            return Ok(response);
+        }
+    }
+}
+
+fn alert_description(record: &RecordLayer) -> Option<AlertDescription> {
+    match &record.content {
+        Content::Alert(alert) => Some(alert.alert_description),
+        _ => None,
+    }
+}
+
+/// Starts a server with the default configuration on one end of a pipe and
+/// returns the other end.
+fn spawn_raw_server() -> (
+    Arc<dyn util::Conn + Send + Sync>,
+    tokio::task::JoinHandle<Result<DTLSConn>>,
+) {
+    let (client_transport, server_transport) = pipe();
+    let server = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            create_test_server(Arc::new(server_transport), Config::default(), true),
+        )
+        .await
+        .expect("server handshake did not end")
+    });
+    (Arc::new(client_transport), server)
+}
+
+#[tokio::test]
+async fn test_no_cipher_suite_for_certificate_sends_handshake_failure() -> Result<()> {
+    // The server allows ECDHE_RSA suites by default, but its certificate has an
+    // ECDSA key, so a client offering only an ECDHE_RSA suite has no acceptable
+    // choice (RFC 5246 section 7.4.1.3).
+    let (client, server) = spawn_raw_server();
+    let hello = raw_client_hello(
+        0,
+        vec![],
+        vec![CipherSuiteId::Tls_Ecdhe_Rsa_With_Aes_128_Gcm_Sha256],
+    );
+    let response = exchange_record(&client, &hello, false).await?;
+    assert_eq!(
+        alert_description(&response),
+        Some(AlertDescription::HandshakeFailure)
+    );
+    let result = server.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::ErrCipherSuiteNoIntersection)),
+        "expected ErrCipherSuiteNoIntersection, got {:?}",
+        result.err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_second_client_hello_must_offer_chosen_cipher_suite() -> Result<()> {
+    let (client, server) = spawn_raw_server();
+
+    // The server chooses from the first ClientHello and answers with a cookie.
+    let first = raw_client_hello(
+        0,
+        vec![],
+        vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256],
+    );
+    let response = exchange_record(&client, &first, true).await?;
+    let cookie = match response.content {
+        Content::Handshake(Handshake {
+            handshake_message: HandshakeMessage::HelloVerifyRequest(request),
+            ..
+        }) => request.cookie,
+        other => panic!("expected HelloVerifyRequest, got {other:?}"),
+    };
+
+    // The second ClientHello drops that suite for another the server allows.
+    let second = raw_client_hello(
+        1,
+        cookie,
+        vec![CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Cbc_Sha],
+    );
+    let response = exchange_record(&client, &second, false).await?;
+    assert_eq!(
+        alert_description(&response),
+        Some(AlertDescription::HandshakeFailure)
+    );
+    let result = server.await.unwrap();
+    assert!(
+        matches!(result, Err(Error::ErrCipherSuiteNoIntersection)),
+        "expected ErrCipherSuiteNoIntersection, got {:?}",
+        result.err()
+    );
+    Ok(())
+}
+
 fn psk_callback(_b: &[u8]) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send>> {
     Box::pin(async move { Ok(vec![0x00, 0x01, 0x02]) })
 }

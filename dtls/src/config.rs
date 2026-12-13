@@ -183,11 +183,26 @@ pub(crate) fn validate_config(is_client: bool, config: &Config) -> Result<()> {
         }
     }
 
-    parse_cipher_suites(
+    let cipher_suites = parse_cipher_suites(
         &config.cipher_suites,
         config.psk.is_none(),
         config.psk.is_some(),
     )?;
+
+    // A server only negotiates a suite its certificate can be used with
+    // (RFC 5246 section 7.4.2). Catch a certificate that no configured suite
+    // fits here, rather than failing every handshake with that certificate.
+    if !is_client {
+        for cert in &config.certificates {
+            let required = cert.certificate_type();
+            if !cipher_suites
+                .iter()
+                .any(|suite| suite.certificate_type() == required)
+            {
+                return Err(Error::ErrNoCipherSuiteForCertificate);
+            }
+        }
+    }
 
     Ok(())
 }

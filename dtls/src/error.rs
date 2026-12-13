@@ -86,6 +86,8 @@ pub enum Error {
     ErrNilNextConn,
     #[error("connection can not be created, no CipherSuites satisfy this Config")]
     ErrNoAvailableCipherSuites,
+    #[error("connection can not be created, no configured CipherSuite can be used with a server certificate's key type")]
+    ErrNoCipherSuiteForCertificate,
     #[error("connection can not be created, no SignatureScheme satisfy this Config")]
     ErrNoAvailableSignatureSchemes,
     #[error("no certificates configured")]

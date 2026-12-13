@@ -6,10 +6,8 @@ use rand::Rng;
 
 use super::flight2::*;
 use super::*;
-use crate::client_certificate_type::ClientCertificateType;
 use crate::config::*;
 use crate::conn::*;
-use crate::crypto::CryptoPrivateKeyKind;
 use crate::curve::named_curve::NamedCurve;
 use crate::error::Error;
 use crate::extension::*;
@@ -28,13 +26,7 @@ fn select_server_cipher_suite(
         None
     } else {
         // Use the same certificate that Flight4 uses for ServerKeyExchange.
-        let certificate = cfg.get_certificate(&cfg.server_name)?;
-        Some(match &certificate.private_key.kind {
-            CryptoPrivateKeyKind::Ed25519(_) | CryptoPrivateKeyKind::Ecdsa256(_) => {
-                ClientCertificateType::EcdsaSign
-            }
-            CryptoPrivateKeyKind::Rsa256(_) => ClientCertificateType::RsaSign,
-        })
+        Some(cfg.get_certificate(&cfg.server_name)?.certificate_type())
     };
 
     offered
@@ -108,12 +100,14 @@ impl Flight for Flight0 {
 
             state.remote_random = client_hello.random.clone();
 
+            // RFC 5246 section 7.4.1.3: with no acceptable cipher suite,
+            // return a handshake_failure alert.
             let cipher_suite = select_server_cipher_suite(cfg, &client_hello.cipher_suites)
                 .map_err(|error| {
                     (
                         Some(Alert {
                             alert_level: AlertLevel::Fatal,
-                            alert_description: AlertDescription::InsufficientSecurity,
+                            alert_description: AlertDescription::HandshakeFailure,
                         }),
                         Some(error),
                     )

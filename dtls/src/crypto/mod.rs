@@ -21,6 +21,7 @@ use rcgen::{generate_simple_self_signed, CertifiedKey, KeyPair};
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, Ed25519KeyPair};
 
+use crate::client_certificate_type::ClientCertificateType;
 use crate::curve::named_curve::*;
 use crate::error::*;
 use crate::record_layer::record_layer_header::*;
@@ -116,6 +117,18 @@ impl Certificate {
             ));
         }
         pem::encode_many(&data)
+    }
+
+    /// The certificate type a cipher suite needs for this certificate's key:
+    /// ECDHE_ECDSA suites need an ECDSA or EdDSA key (RFC 8422 section 2.1),
+    /// ECDHE_RSA suites an RSA key (RFC 5246 section 7.4.2).
+    pub(crate) fn certificate_type(&self) -> ClientCertificateType {
+        match &self.private_key.kind {
+            CryptoPrivateKeyKind::Ed25519(_) | CryptoPrivateKeyKind::Ecdsa256(_) => {
+                ClientCertificateType::EcdsaSign
+            }
+            CryptoPrivateKeyKind::Rsa256(_) => ClientCertificateType::RsaSign,
+        }
     }
 }
 
