@@ -676,6 +676,110 @@ async fn test_answer_accepts_single_unbundled_audio() -> Result<()> {
     Ok(())
 }
 
+/// Offers from `offerer` to `answerer` with the BUNDLE group removed, as an
+/// endpoint without BUNDLE support would send, and applies the answer on both
+/// sides. Returns the answer.
+async fn negotiate_unbundled(
+    offerer: &RTCPeerConnection,
+    answerer: &RTCPeerConnection,
+) -> Result<SessionDescription> {
+    let offer = offerer.create_offer(None).await?;
+    let mut gathered = offerer.gathering_complete_promise().await;
+    offerer.set_local_description(offer).await?;
+    let _ = gathered.recv().await;
+    let offer = offerer.local_description().await.expect("local offer");
+    let unbundled: String = offer
+        .sdp
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("a=group:BUNDLE "))
+        .collect();
+    answerer
+        .set_remote_description(RTCSessionDescription::offer(unbundled)?)
+        .await?;
+
+    let answer = answerer.create_answer(None).await?;
+    let mut gathered = answerer.gathering_complete_promise().await;
+    answerer.set_local_description(answer).await?;
+    let _ = gathered.recv().await;
+    let answer = answerer.local_description().await.expect("local answer");
+    offerer.set_remote_description(answer.clone()).await?;
+    answer.unmarshal()
+}
+
+fn active_media(answer: &SessionDescription) -> Vec<(String, bool)> {
+    answer
+        .media_descriptions
+        .iter()
+        .map(|m| (m.media_name.media.clone(), m.media_name.port.value != 0))
+        .collect()
+}
+
+#[tokio::test]
+async fn test_unbundled_audio_connects_and_survives_renegotiation() -> Result<()> {
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs()?;
+    let api = APIBuilder::new().with_media_engine(media_engine).build();
+    let (offerer, answerer) = new_pair(&api).await?;
+    let (connected_tx, mut connected_rx) = mpsc::channel(1);
+    answerer.on_peer_connection_state_change(Box::new(move |state| {
+        let connected_tx = connected_tx.clone();
+        Box::pin(async move {
+            if state == RTCPeerConnectionState::Connected {
+                let _ = connected_tx.try_send(());
+            }
+        })
+    }));
+
+    offerer
+        .add_transceiver_from_kind(RTPCodecType::Audio, None)
+        .await?;
+    let answer = negotiate_unbundled(&offerer, &answerer).await?;
+    assert_eq!(active_media(&answer), [("audio".to_owned(), true)]);
+    tokio::time::timeout(Duration::from_secs(10), connected_rx.recv())
+        .await
+        .expect("unbundled audio did not connect");
+
+    // Adding a section must not reject the one already in use. The new one
+    // would need a second transport, so it is rejected instead.
+    offerer
+        .add_transceiver_from_kind(RTPCodecType::Video, None)
+        .await?;
+    let answer = negotiate_unbundled(&offerer, &answerer).await?;
+    assert_eq!(
+        active_media(&answer),
+        [("audio".to_owned(), true), ("video".to_owned(), false)]
+    );
+    assert!(answer.attribute("group").is_none());
+    assert_eq!(
+        answerer.connection_state(),
+        RTCPeerConnectionState::Connected
+    );
+
+    close_pair_now(&offerer, &answerer).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_unbundled_data_channel_opens() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let (offerer, answerer) = new_pair(&api).await?;
+    let (open_tx, mut open_rx) = mpsc::channel(1);
+    let channel = offerer.create_data_channel("unbundled", None).await?;
+    channel.on_open(Box::new(move || {
+        let _ = open_tx.try_send(());
+        Box::pin(async {})
+    }));
+
+    let answer = negotiate_unbundled(&offerer, &answerer).await?;
+    assert_eq!(active_media(&answer), [("application".to_owned(), true)]);
+    tokio::time::timeout(Duration::from_secs(10), open_rx.recv())
+        .await
+        .expect("unbundled data channel did not open");
+
+    close_pair_now(&offerer, &answerer).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_peer_connection_state() -> Result<()> {
     let mut m = MediaEngine::default();

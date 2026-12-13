@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Answer an offer without a BUNDLE group by keeping its first media section on the single ICE/DTLS transport, instead of rejecting every section with port 0. This works for an audio or video section with `a=rtcp-mux`, or a data channel section. Other sections are rejected, and the answer has no BUNDLE group (RFC 9429 section 5.3.1, RFC 9143 section 7.3). The accepted section stays accepted when the peer renegotiates. Answers also no longer read another group type, such as `a=group:LS`, as the BUNDLE group [#981](https://github.com/webrtc-rs/webrtc/pull/981)
 * Deliver empty text and binary messages to `on_message` without closing the channel. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Deliver data channel messages that were already received when `close()` is called locally; the read loop's close branch raced the read and dropped them about half the time [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 

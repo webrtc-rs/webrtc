@@ -783,9 +783,30 @@ impl TryFrom<&String> for SimulcastRid {
 }
 
 pub(crate) enum BundleGroup {
+    /// Offers: bundle every media section.
     All,
+    /// Answers to an offer with a BUNDLE group: bundle the sections with these
+    /// MIDs and reject the others.
     Offered(String),
-    Unbundled,
+    /// Answers to an offer without one: keep the section with this MID on its
+    /// own transport and reject the others.
+    Unbundled(String),
+}
+
+/// Whether this peer connection can carry `media` on its single ICE/DTLS
+/// transport without a BUNDLE group.
+fn usable_without_bundle(media: &MediaDescription) -> bool {
+    if media.media_name.port.value == 0 || media.has_attribute("bundle-only") {
+        return false;
+    }
+    match media.media_name.media.as_str() {
+        "audio" | "video" => {
+            media.media_name.protos == ["UDP", "TLS", "RTP", "SAVPF"]
+                && media.has_attribute(ATTR_KEY_RTCPMUX)
+        }
+        "application" => media.media_name.protos == ["UDP", "DTLS", "SCTP"],
+        _ => false,
+    }
 }
 
 impl BundleGroup {
@@ -810,16 +831,18 @@ impl BundleGroup {
                 return Self::Offered(mids.to_owned());
             }
 
-            // The peer connection has one ICE/DTLS transport. A single RTP
-            // section can use it without negotiating a BUNDLE group.
-            if let [media] = offer.media_descriptions.as_slice() {
-                if matches!(media.media_name.media.as_str(), "audio" | "video")
-                    && media.media_name.port.value != 0
-                    && media.media_name.protos == ["UDP", "TLS", "RTP", "SAVPF"]
-                    && media.has_attribute(ATTR_KEY_RTCPMUX)
-                    && !media.has_attribute("bundle-only")
-                {
-                    return Self::Unbundled;
+            // Without a BUNDLE group, each offered section expects a transport
+            // of its own, but this peer connection has one ICE/DTLS transport.
+            // Keep the first section on it, as a "max-bundle" answerer does,
+            // and reject the others (RFC 9429 section 5.3.1). Only the first
+            // section carries candidates, so no later one could be used. The
+            // order of sections is stable across renegotiation (RFC 3264
+            // section 8), so a section accepted once stays accepted.
+            if let Some(media) = offer.media_descriptions.first() {
+                if usable_without_bundle(media) {
+                    if let Some(mid) = get_mid_value(media) {
+                        return Self::Unbundled(mid.clone());
+                    }
                 }
             }
         }
@@ -915,8 +938,12 @@ pub(crate) async fn populate_sdp(
 
         if should_add_id {
             match &params.bundle_group {
-                BundleGroup::Unbundled => {}
-                BundleGroup::Offered(mids) if !mids.split_whitespace().any(|mid| mid == m.id) => {
+                BundleGroup::All => append_bundle(&m.id, &mut bundle_value, &mut bundle_count),
+                BundleGroup::Offered(mids) if mids.split_whitespace().any(|mid| mid == m.id) => {
+                    append_bundle(&m.id, &mut bundle_value, &mut bundle_count)
+                }
+                BundleGroup::Unbundled(mid) if *mid == m.id => {}
+                BundleGroup::Offered(_) | BundleGroup::Unbundled(_) => {
                     if let Some(desc) = d.media_descriptions.last_mut() {
                         desc.media_name.port = RangedPort {
                             value: 0,
@@ -924,7 +951,6 @@ pub(crate) async fn populate_sdp(
                         };
                     }
                 }
-                _ => append_bundle(&m.id, &mut bundle_value, &mut bundle_count),
             }
         }
     }
