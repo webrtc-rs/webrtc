@@ -2055,9 +2055,10 @@ async fn test_data_channel_local_close_delivers_queued_message() {
         let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
         let ev = Arc::clone(&events);
         rdc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let kind = if msg.is_string { "text" } else { "binary" };
             ev.lock()
                 .unwrap()
-                .push(String::from_utf8_lossy(&msg.data).into_owned());
+                .push(format!("{kind}:{}", String::from_utf8_lossy(&msg.data)));
             Box::pin(async {})
         }));
         let ev = Arc::clone(&events);
@@ -2085,17 +2086,27 @@ async fn test_data_channel_local_close_delivers_queued_message() {
             "read loop did not park with nothing to read"
         );
 
+        // Exercise both empty PPIDs before a nonempty message on the first run.
+        let include_empty = i == 0;
+        if include_empty {
+            dc0.write_data_channel(&Bytes::new(), true).await.unwrap();
+            dc0.write_data_channel(&Bytes::new(), false).await.unwrap();
+        }
         dc0.write_data_channel(&Bytes::from_static(b"last"), false)
             .await
             .unwrap();
+        // A wakeup proves only the first message arrived. For a batch, also
+        // wait for the sender to receive acknowledgments for all messages.
+        let all_queued =
+            || woken.0.load(Ordering::SeqCst) && (!include_empty || dc0.buffered_amount() == 0);
         for _ in 0..1000 {
-            if woken.0.load(Ordering::SeqCst) {
+            if all_queued() {
                 break;
             }
             br.tick().await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let queued = woken.0.load(Ordering::SeqCst);
+        let queued = all_queued();
 
         rdc.close().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), read_loop)
@@ -2106,12 +2117,17 @@ async fn test_data_channel_local_close_delivers_queued_message() {
             .expect("on_close did not run");
 
         let events = events.lock().unwrap().clone();
+        let expected: &[&str] = if include_empty {
+            &["text:", "binary:", "binary:last", "close"]
+        } else {
+            &["binary:last", "close"]
+        };
         if !queued {
             not_queued += 1;
             eprintln!(
                 "iteration {i}: precondition: message not yet queued when close ran; events {events:?}"
             );
-        } else if events != ["last", "close"] {
+        } else if events != expected {
             dropped += 1;
             eprintln!("iteration {i}: queued message dropped on close; events {events:?}");
         }

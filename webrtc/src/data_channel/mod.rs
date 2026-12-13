@@ -314,10 +314,10 @@ impl RTCDataChannel {
             // A local close() shuts the stream down, so the read returns the messages that were
             // already received and then EOF; no separate close signal is needed. Selecting on one
             // dropped those messages whenever both were ready.
-            let (n, is_string) = match data_channel.read_data_channel(&mut buffer).await {
+            let (n, is_string) = match data_channel.read_message(&mut buffer).await {
                 // EOF (`data_channel` was either closed or the underlying stream got
                 // reset by the remote) => close and run `on_close` handler.
-                Ok((0, _)) => {
+                Ok(None) => {
                     ready_state.store(RTCDataChannelState::Closed as u8, Ordering::SeqCst);
 
                     let on_close_handler2 = Arc::clone(&on_close_handler);
@@ -330,7 +330,7 @@ impl RTCDataChannel {
 
                     break;
                 }
-                Ok((n, is_string)) => (n, is_string),
+                Ok(Some(message)) => message,
                 Err(err) => {
                     ready_state.store(RTCDataChannelState::Closed as u8, Ordering::SeqCst);
 

@@ -165,13 +165,20 @@ impl DataChannel {
     /// `true` if the data read is a string.
     ///
     /// See [`sctp::stream::Stream::read_sctp`].
+    /// Use [`Self::read_message`] to distinguish empty binary messages from EOF.
     pub async fn read_data_channel(&self, buf: &mut [u8]) -> Result<(usize, bool)> {
+        Ok(self.read_message(buf).await?.unwrap_or((0, false)))
+    }
+
+    /// Reads one message, returning its length and whether it is text.
+    /// Empty messages return `Some((0, is_string))`. Only EOF returns `None`.
+    pub async fn read_message(&self, buf: &mut [u8]) -> Result<Option<(usize, bool)>> {
         loop {
             //TODO: add handling of cancel read_data_channel
             let (mut n, ppi) = match self.stream.read_sctp(buf).await {
                 Ok((0, PayloadProtocolIdentifier::Unknown)) => {
                     // The incoming stream was reset or the reading half was shutdown
-                    return Ok((0, false));
+                    return Ok(None);
                 }
                 Ok((n, ppi)) => (n, ppi),
                 Err(err) => {
@@ -209,7 +216,7 @@ impl DataChannel {
             self.messages_received.fetch_add(1, Ordering::SeqCst);
             self.bytes_received.fetch_add(n, Ordering::SeqCst);
 
-            return Ok((n, is_string));
+            return Ok(Some((n, is_string)));
         }
     }
 
