@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use log::*;
 use portable_atomic::{AtomicBool, AtomicU16};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::time::{Duration, Instant};
 use util::replay_detector::*;
 use util::Conn;
@@ -102,6 +102,9 @@ pub struct DTLSConn {
     connection_closed_by_user: bool,
     // closeLock              sync.Mutex
     closed: AtomicBool, //  *closer.Closer
+    // Application data writes hold this shared while they encrypt and send, and close() takes
+    // it exclusively before close_notify, so no record follows the alert onto the wire.
+    app_data_writes: RwLock<()>,
     //handshakeLoopsFinished sync.WaitGroup
 
     //readDeadline  :deadline.Deadline,
@@ -336,6 +339,7 @@ impl DTLSConn {
             handshake_completed_successfully,
             connection_closed_by_user: false,
             closed: AtomicBool::new(false),
+            app_data_writes: RwLock::new(()),
 
             current_flight: flight,
             flights: None,
@@ -498,7 +502,7 @@ impl DTLSConn {
             return Err(Error::ErrHandshakeInProgress);
         }
 
-        let pkts = vec![Packet {
+        let mut pkt = Packet {
             record: RecordLayer::new(
                 PROTOCOL_VERSION1_2,
                 self.get_local_epoch(),
@@ -506,23 +510,57 @@ impl DTLSConn {
             ),
             should_encrypt: true,
             reset_local_sequence_number: false,
-        }];
+        };
 
         if let Some(d) = duration {
             let timer = tokio::time::sleep(d);
             tokio::pin!(timer);
 
             tokio::select! {
-                result = self.write_packets(pkts) => {
+                result = self.write_application_data(&mut pkt) => {
                     result?;
                 }
                 _ = timer.as_mut() => return Err(Error::ErrDeadlineExceeded),
             }
         } else {
-            self.write_packets(pkts).await?;
+            self.write_application_data(&mut pkt).await?;
         }
 
         Ok(p.len())
+    }
+
+    /// Encrypts one application data record and hands it to the next
+    /// connection in the caller's task. Handshake flights and alerts go
+    /// through the writer task, which a per-record round trip to would cost
+    /// two task wake-ups for every packet.
+    ///
+    /// With concurrent writers, records may leave in a different order from
+    /// their sequence numbers. Each writer has at most one record in flight,
+    /// so the reordering is at most the number of concurrent writers. The
+    /// peer's replay window accepts that while it stays within the window:
+    /// at least 32 records, 64 by default (RFC 6347 section 4.1.2.6).
+    async fn write_application_data(&self, pkt: &mut Packet) -> Result<()> {
+        {
+            let _in_flight = self.app_data_writes.read().await;
+            // close() may have begun after write() checked; data after
+            // close_notify is ignored by the peer (RFC 5246 section 7.2.1).
+            if self.is_connection_closed() {
+                return Err(Error::ErrConnClosed);
+            }
+            let raw = DTLSConn::process_packet(
+                &self.state.local_sequence_number,
+                &self.state.cipher_suite,
+                pkt,
+            )
+            .await?;
+            self.conn.send(&raw).await?;
+        }
+        // Encrypting and sending rarely has to wait, so without this a caller
+        // writing in a loop never yields. On a current-thread runtime the
+        // peer's reader then can't drain its socket while a burst is sent,
+        // and the burst overflows the socket's receive buffer.
+        tokio::task::yield_now().await;
+        Ok(())
     }
 
     // Close closes the connection.
@@ -532,6 +570,10 @@ impl DTLSConn {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
+            // Let application data records already being sent go out before
+            // close_notify. Writes that start later see `closed` and fail.
+            drop(self.app_data_writes.write().await);
+
             // Discard error from notify() to return non-error on the first user call of Close()
             // even if the underlying connection is already closed.
             self.notify(AlertLevel::Warning, AlertDescription::CloseNotify)

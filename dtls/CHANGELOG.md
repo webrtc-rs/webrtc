@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Encrypt and send application data in the task that calls `DTLSConn::write` instead of a round trip through the writer task; handshake flights and alerts still use the writer task. Each write yields once after sending, so a loop of writes can't starve the peer's reader on a current-thread runtime. With concurrent writers, records can leave out of sequence-number order, by at most the number of writers, which the peer's replay window accepts. A write that times out before its record is sent now drops the record instead of sending it after returning `ErrDeadlineExceeded`. `close()` waits for records already being sent, so none follows close_notify [#983](https://github.com/webrtc-rs/webrtc/pull/983)
+
 ## v0.7.1
 
 * Added support for insecure/deprecated signature verification

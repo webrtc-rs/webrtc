@@ -174,6 +174,171 @@ async fn test_routine_leak_on_close() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_concurrent_application_data_writers() -> Result<()> {
+    const WRITERS: u32 = 2;
+    const RECORDS: u32 = 1000;
+    let (ca, cb) = build_pipe().await?;
+    let ca = Arc::new(ca);
+
+    // Each writer encrypts and sends its own records, so they can reach the wire out of
+    // sequence-number order; the receiver must still accept every one exactly once.
+    let writers: Vec<_> = (0..WRITERS)
+        .map(|writer| {
+            let ca = Arc::clone(&ca);
+            tokio::spawn(async move {
+                for record in 0..RECORDS {
+                    let payload = (writer * RECORDS + record).to_be_bytes();
+                    ca.write(&payload, Some(Duration::from_secs(5))).await?;
+                }
+                Ok::<_, Error>(())
+            })
+        })
+        .collect();
+
+    let mut received = vec![false; (WRITERS * RECORDS) as usize];
+    let mut buf = vec![0; 1024];
+    for _ in 0..WRITERS * RECORDS {
+        let n = cb.read(&mut buf, Some(Duration::from_secs(5))).await?;
+        assert_eq!(n, 4);
+        let id = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+        assert!(!received[id], "record {id} arrived twice");
+        received[id] = true;
+    }
+    for writer in writers {
+        writer.await.unwrap()?;
+    }
+
+    cb.close().await?;
+    ca.close().await?;
+    Ok(())
+}
+
+/// Wraps one side of a pipe. While the test holds `gate` exclusively, sending a
+/// datagram that starts with an application data record waits; alerts and
+/// handshake records still go out.
+struct AppDataGateConn {
+    inner: Arc<dyn util::Conn + Send + Sync>,
+    gate: Arc<tokio::sync::RwLock<()>>,
+}
+
+#[async_trait]
+impl util::Conn for AppDataGateConn {
+    async fn connect(&self, addr: SocketAddr) -> UtilResult<()> {
+        self.inner.connect(addr).await
+    }
+    async fn recv(&self, buf: &mut [u8]) -> UtilResult<usize> {
+        self.inner.recv(buf).await
+    }
+    async fn recv_from(&self, buf: &mut [u8]) -> UtilResult<(usize, SocketAddr)> {
+        self.inner.recv_from(buf).await
+    }
+    async fn send(&self, buf: &[u8]) -> UtilResult<usize> {
+        const APPLICATION_DATA: u8 = 23;
+        if buf.first() == Some(&APPLICATION_DATA) {
+            let _open = self.gate.read().await;
+            return self.inner.send(buf).await;
+        }
+        self.inner.send(buf).await
+    }
+    async fn send_to(&self, buf: &[u8], target: SocketAddr) -> UtilResult<usize> {
+        self.inner.send_to(buf, target).await
+    }
+    fn local_addr(&self) -> UtilResult<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        self.inner.remote_addr()
+    }
+    async fn close(&self) -> UtilResult<()> {
+        self.inner.close().await
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+/// Like `build_pipe`, but the client's application data waits while the
+/// returned gate is held exclusively.
+async fn build_app_data_gated_pipe() -> Result<(DTLSConn, DTLSConn, Arc<tokio::sync::RwLock<()>>)> {
+    let (ua, ub) = pipe();
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let ua = AppDataGateConn {
+        inner: Arc::new(ua),
+        gate: Arc::clone(&gate),
+    };
+    let (ca, cb) = pipe_conn(Arc::new(ua), Arc::new(ub)).await?;
+    Ok((ca, cb, gate))
+}
+
+#[tokio::test]
+async fn test_application_data_write_timeout_cancels_record() -> Result<()> {
+    let (ca, cb, gate) = build_app_data_gated_pipe().await?;
+
+    // The write times out while its record waits to be sent: the record is
+    // dropped rather than sent after write() has already reported failure.
+    let blocked = gate.write().await;
+    let result = ca
+        .write(b"timed out", Some(Duration::from_millis(50)))
+        .await;
+    assert!(
+        matches!(result, Err(Error::ErrDeadlineExceeded)),
+        "expected ErrDeadlineExceeded, got {result:?}"
+    );
+    drop(blocked);
+
+    // The dropped record used a sequence number. The peer accepts the gap.
+    ca.write(b"after", Some(Duration::from_secs(5))).await?;
+    let mut buf = vec![0; 64];
+    let n = cb.read(&mut buf, Some(Duration::from_secs(5))).await?;
+    assert_eq!(&buf[..n], b"after");
+
+    cb.close().await?;
+    ca.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_close_waits_for_application_data_in_flight() -> Result<()> {
+    let (ca, cb, gate) = build_app_data_gated_pipe().await?;
+    let ca = Arc::new(ca);
+
+    let blocked = gate.write().await;
+    let writer = {
+        let ca = Arc::clone(&ca);
+        tokio::spawn(async move { ca.write(b"last", None).await })
+    };
+    // Let the write encrypt its record and block sending it.
+    sleep(Duration::from_millis(50)).await;
+    let closer = {
+        let ca = Arc::clone(&ca);
+        tokio::spawn(async move { ca.close().await })
+    };
+    sleep(Duration::from_millis(50)).await;
+    assert!(
+        !closer.is_finished(),
+        "close() sent close_notify while an application data record was still being sent"
+    );
+    let late = ca.write(b"late", None).await;
+    assert!(
+        matches!(late, Err(Error::ErrConnClosed)),
+        "expected ErrConnClosed, got {late:?}"
+    );
+    drop(blocked);
+
+    assert_eq!(writer.await.unwrap()?, 4);
+    closer.await.unwrap()?;
+
+    // The record left before close_notify, so the peer reads it (RFC 5246
+    // section 7.2.1: data received after a closure alert is ignored).
+    let mut buf = vec![0; 64];
+    let n = cb.read(&mut buf, Some(Duration::from_secs(5))).await?;
+    assert_eq!(&buf[..n], b"last");
+
+    cb.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_sequence_number_overflow_on_application_data() -> Result<()> {
     /*env_logger::Builder::new()
     .format(|buf, record| {
@@ -432,6 +597,7 @@ async fn test_export_keying_material() -> Result<()> {
         handshake_completed_successfully: Arc::new(AtomicBool::new(false)),
         connection_closed_by_user: false,
         closed: AtomicBool::new(false),
+        app_data_writes: RwLock::new(()),
         current_flight: Box::new(Flight0 {}) as Box<dyn Flight + Send + Sync>,
         flights: None,
         cfg: HandshakeConfig::default(),
