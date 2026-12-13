@@ -721,7 +721,7 @@ where
             // bind has no previous generation to release.
             if self.turn_relayer.has_clients() {
                 self.turn_relayer.close()?;
-                self.poll_writes().await?;
+                let _ = self.poll_writes().await?;
             }
             // The relayer is replaced below; hand back its TCP connections first, or nothing
             // ever closes them.
@@ -1299,14 +1299,7 @@ where
                 return Ok(());
             }
 
-            // Clear the coalescing write-flush gate BEFORE draining. `poll_writes`
-            // drains the core unconditionally, so clearing here can never strand
-            // data: a send that set the flag is either already enqueued (drained
-            // this iteration) or enqueues a fresh `WriteNotify` for the next one.
-            self.inner.write_pending.store(false, Ordering::Release);
-            self.poll_writes().await?;
-            self.poll_events().await;
-            self.poll_reads().await?;
+            self.process_pending().await?;
 
             // Wake senders blocked in `DataChannel::writable()`: the poll_* passes above
             // applied any SCTP buffer releases (acked/abandoned bytes) to the per-channel
@@ -2665,7 +2658,57 @@ where
         }
     }
 
-    async fn poll_writes(&mut self) -> Result<()> {
+    /// One pass over everything a wakeup can have made ready, in dependency order, so the
+    /// whole reaction chain is sent before `poll_timeout()` arms timers and `select!` sleeps:
+    ///
+    /// 1. Gatherer and relayer events. `turn_relayer.poll_event()` moves decapsulated
+    ///    `DataIndication`/`ChannelData` into `turn_relayer.poll_read()`, and newly gathered
+    ///    local candidates reach the core.
+    /// 2. Relayed traffic into `core.handle_read()`.
+    /// 3. Core events. Taking them out of the core is protocol work (`DTLSHandshakeComplete`
+    ///    queues SCTP `INIT`, `SCTPHandshakeComplete` queues DCEP `DATA_CHANNEL_OPEN`), but
+    ///    dispatching them runs application callbacks, which the driver awaits. So everything
+    ///    already queued — a `DATA_CHANNEL_ACK` for an `OPEN` just read, an `INIT` — is sent
+    ///    first: a slow `on_data_channel()` must not hold back the peer's handshake.
+    /// 4. Core media and data, which can raise SCTP window-update SACKs.
+    /// 5. Everything queued since, including writes the callbacks made.
+    ///
+    /// A failed gatherer or relayer write retires that client and queues its completion
+    /// event, so the pass repeats until no write fails. Bounded by the number of clients.
+    async fn process_pending(&mut self) -> Result<()> {
+        loop {
+            self.poll_transport_events().await;
+            self.poll_turn_reads().await?;
+            let core_events = Self::drain_core_events(self.inner.clone()).await;
+            let mut write_failed = false;
+            if !core_events.is_empty() {
+                write_failed |= self.send_queued().await?;
+            }
+            for event in core_events {
+                self.handle_rtc_event(event).await;
+            }
+            self.poll_reads().await?;
+            write_failed |= self.send_queued().await?;
+            if !write_failed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Clears the coalescing write-flush gate, then sends everything queued. Clearing it right
+    /// before the drain keeps the invariant that a send racing with `drain_core_writes` is
+    /// either drained here or leaves a `WriteNotify` for the next iteration. Returns whether a
+    /// gatherer or relayer write failed.
+    async fn send_queued(&mut self) -> Result<bool> {
+        self.inner.write_pending.store(false, Ordering::Release);
+        self.poll_writes().await
+    }
+
+    /// Flushes outbound STUN, TURN, and core packets; returns `true` if any gatherer/relayer
+    /// write failed and queued a `SocketWriteFailure` completion event.
+    async fn poll_writes(&mut self) -> Result<bool> {
+        let mut had_write_failure = false;
+
         // 1.a stun_gatherer poll_write()
         while let Some(msg) = self.stun_gatherer.poll_write() {
             let four_tuple: FourTuple = FourTuple::from(&msg.transport);
@@ -2674,6 +2717,7 @@ where
                     "Failed to write packet to {:?} from {:?}: {}",
                     four_tuple.peer_addr, four_tuple.local_addr, err
                 );
+                had_write_failure = true;
                 if let Err(err) = self
                     .stun_gatherer
                     .handle_event(RTCStunGatherEventIn::SocketWriteFailure(four_tuple))
@@ -2687,7 +2731,9 @@ where
         }
 
         // 1.b turn_relayer poll_write()
-        self.flush_turn_relayer_writes().await;
+        if self.flush_turn_relayer_writes().await {
+            had_write_failure = true;
+        }
 
         // 1.c peer_connection poll_write() - Send all outgoing packets, coalescing
         // consecutive same-destination datagrams into single UDP GSO syscalls.
@@ -2698,14 +2744,17 @@ where
         // relayer (`handle_write` -> `turn_relayer.handle_write`), which only queues it. Send
         // it now, not on the driver's next wake-up, which on a quiet connection can be a
         // keepalive or a report away.
-        self.flush_turn_relayer_writes().await;
+        if self.flush_turn_relayer_writes().await {
+            had_write_failure = true;
+        }
 
-        Ok(())
+        Ok(had_write_failure)
     }
 
     /// Sends everything the TURN relayer has queued: its own requests (allocations,
     /// permissions, refreshes) and the packets relayed through it.
-    async fn flush_turn_relayer_writes(&mut self) {
+    async fn flush_turn_relayer_writes(&mut self) -> bool {
+        let mut had_write_failure = false;
         while let Some(msg) = self.turn_relayer.poll_write() {
             let key = FiveTuple::from(&msg.transport);
             if let Err(err) = self.handle_write(msg).await {
@@ -2713,6 +2762,7 @@ where
                     "Failed to write packet to {:?} from {:?}: {}",
                     key.peer_addr, key.local_addr, err
                 );
+                had_write_failure = true;
                 if let Err(err) = self
                     .turn_relayer
                     .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(key))
@@ -2724,6 +2774,7 @@ where
                 }
             }
         }
+        had_write_failure
     }
 
     /// Send a drained batch of outgoing packets, coalescing maximal runs of
@@ -2859,14 +2910,15 @@ where
         self.gso_scratch = scratch;
     }
 
-    async fn poll_events(&mut self) {
-        // 2.a stun_gatherer poll_event()
+    async fn poll_transport_events(&mut self) {
+        // stun_gatherer poll_event()
         while let Some(event) = self.stun_gatherer.poll_event() {
             self.handle_stun_gather_event(event).await;
         }
 
         // TURN connections: a loss ends the client using it, and a client the relayer let go
-        // of gives its connection back. Before 2.b, so what follows is handled in this pass.
+        // of gives its connection back. Before the relayer's events, so what follows is handled
+        // in this pass.
         for four_tuple in self.tcp_transport.take_closed_turn_streams() {
             if let Err(err) =
                 self.turn_relayer
@@ -2879,7 +2931,7 @@ where
                 error!("TURN relayer could not drop {:?}: {}", four_tuple, err);
             }
         }
-        // 2.b turn_relayer poll_event()
+        // turn_relayer poll_event() (also moves DataIndication/ChannelData into poll_read())
         while let Some(event) = self.turn_relayer.poll_event() {
             self.handle_turn_relay_event(event).await;
         }
@@ -2889,16 +2941,11 @@ where
         for four_tuple in self.turn_relayer.take_released_tcp_streams() {
             self.tcp_transport.release_turn_stream(&four_tuple);
         }
-
-        // 2.c peer_connection poll_event() - Process all events
-        for event in Self::drain_core_events(self.inner.clone()).await {
-            self.handle_rtc_event(event).await;
-        }
     }
 
-    async fn poll_reads(&mut self) -> Result<()> {
-        // 3.a turn_relayer poll_read() - deliver decapsulated relay data,
-        // but no need for stun_gatherer poll_read()
+    async fn poll_turn_reads(&mut self) -> Result<()> {
+        // turn_relayer poll_read() - deliver decapsulated relay data into the core before
+        // its events are taken (no need for stun_gatherer poll_read()).
         let mut turn_messages = Vec::new();
         while let Some(message) = self.turn_relayer.poll_read() {
             turn_messages.push(message);
@@ -2909,15 +2956,18 @@ where
                 core.handle_read(message)?;
             }
         }
+        Ok(())
+    }
 
-        // 3.b Media, unconditionally. It shares nothing with data-channel flow control, and
+    async fn poll_reads(&mut self) -> Result<()> {
+        // Media, unconditionally. It shares nothing with data-channel flow control, and
         // gating it on that was a real defect: a slow signalling consumer froze video on the
         // same connection for as long as it stalled.
         for message in Self::drain_core_media(self.inner.clone()).await {
             self.handle_rtc_message(message).await;
         }
 
-        // 3.c Retry anything the application was too slow to take last iteration. While a
+        // Retry anything the application was too slow to take last iteration. While a
         // retained event remains, do NOT pull more data-channel messages out of the core:
         // leaving them there is the whole mechanism. The core's data-channel queue grows, the
         // SCTP handler bounds its drain against it, bytes stay in the reassembly queue,
