@@ -336,6 +336,11 @@ impl RTCTurnRelayer {
         self.matching_client_key(msg).is_some()
     }
 
+    /// Whether any TURN client exists, established or still allocating.
+    pub(crate) fn has_clients(&self) -> bool {
+        !self.clients.is_empty()
+    }
+
     pub(crate) fn contains_local_addr(&self, local_addr: SocketAddr) -> bool {
         self.relay_addrs.contains_key(&local_addr)
     }

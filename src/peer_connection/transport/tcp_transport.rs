@@ -191,6 +191,13 @@ impl RTCTcpTransport {
             self.streams.remove(four_tuple);
             self.decoders.remove(four_tuple);
             self.dead_turn_streams.insert(*four_tuple);
+            // The pending read holds the last reference to the stream: drop it so the
+            // connection closes now, not whenever the server next sends something.
+            let tuple = *four_tuple;
+            self.read_futures = std::mem::take(&mut self.read_futures)
+                .into_iter()
+                .filter(|read| read.tuple != tuple)
+                .collect();
         }
     }
 
@@ -863,6 +870,33 @@ mod stream_framing_tests {
             assert!(
                 transport.write(&outgoing(four_tuple, &STUN)).await.is_err(),
                 "nothing more goes out on it"
+            );
+        });
+    }
+
+    /// Released means closed, even toward a server with nothing to say: the read waiting on
+    /// the stream holds the last reference to it, and would otherwise keep the connection
+    /// open until the server next sent something.
+    #[test]
+    fn a_released_turn_stream_closes_at_once() {
+        block_on(async {
+            let (ours, four_tuple, theirs) = connected_pair().await;
+            let mut transport = RTCTcpTransport::default();
+            transport.register_turn_stream(four_tuple, ours);
+            transport.release_turn_stream(&four_tuple);
+            let mut probe = [0u8; 1];
+            let read = futures::future::select(
+                Box::pin(theirs.read(&mut probe)),
+                Box::pin(
+                    default_runtime()
+                        .unwrap()
+                        .sleep(std::time::Duration::from_secs(2)),
+                ),
+            )
+            .await;
+            assert!(
+                matches!(read, futures::future::Either::Left((Ok(0), _))),
+                "the server sees the connection end"
             );
         });
     }

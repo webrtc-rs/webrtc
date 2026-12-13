@@ -719,9 +719,14 @@ where
             // them below, and a Refresh(0) sent from a new socket would not match the
             // allocation's 5-tuple, leaving it on the server until it expires. The initial
             // bind has no previous generation to release.
-            if !self.udp_sockets.is_empty() {
+            if self.turn_relayer.has_clients() {
                 self.turn_relayer.close()?;
                 self.poll_writes().await?;
+            }
+            // The relayer is replaced below; hand back its TCP connections first, or nothing
+            // ever closes them.
+            for four_tuple in self.turn_relayer.take_released_tcp_streams() {
+                self.tcp_transport.release_turn_stream(&four_tuple);
             }
 
             // Drop before binding — a configured fixed port cannot be reclaimed while its
