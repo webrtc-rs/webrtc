@@ -2879,13 +2879,15 @@ where
                 error!("TURN relayer could not drop {:?}: {}", four_tuple, err);
             }
         }
-        for four_tuple in self.turn_relayer.take_released_tcp_streams() {
-            self.tcp_transport.release_turn_stream(&four_tuple);
-        }
-
         // 2.b turn_relayer poll_event()
         while let Some(event) = self.turn_relayer.poll_event() {
             self.handle_turn_relay_event(event).await;
+        }
+
+        // Drain after polling: a terminal Allocate failure can release a stream
+        // in this pass, with no further I/O or timer to wake the driver.
+        for four_tuple in self.turn_relayer.take_released_tcp_streams() {
+            self.tcp_transport.release_turn_stream(&four_tuple);
         }
 
         // 2.c peer_connection poll_event() - Process all events
