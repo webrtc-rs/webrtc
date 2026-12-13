@@ -1355,11 +1355,10 @@ where
                         // unchanged credentials and right after a rebind (which synced).
                         if matches!(evt, PeerConnectionDriverEvent::IceGathering)
                             && self.udp_mux.is_some()
+                            && let Err(err) = self.sync_mux_credentials().await
                         {
-                            if let Err(err) = self.sync_mux_credentials().await {
-                                error!("Failed to sync muxed ICE credentials: {err}");
-                                return Err(err);
-                            }
+                            error!("Failed to sync muxed ICE credentials: {err}");
+                            return Err(err);
                         }
 
                         let is_closed = self.handle_driver_event(evt).await;

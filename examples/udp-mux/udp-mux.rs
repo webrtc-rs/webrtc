@@ -84,13 +84,17 @@ fn prune_pending(candidates: &mut PendingCandidates, now: Instant) {
 
 // ── Shared state for HTTP handlers ─────────────────────────────────────────────
 
+/// A session's offer on its way to the WebRTC loop: session id, the offer, and where to send
+/// the answer (or the error).
+type OfferJob = (
+    String,
+    RTCSessionDescription,
+    Sender<Result<RTCSessionDescription, String>>,
+);
+
 #[derive(Clone)]
 struct AppState {
-    offer_tx: Sender<(
-        String,
-        RTCSessionDescription,
-        Sender<Result<RTCSessionDescription, String>>,
-    )>,
+    offer_tx: Sender<OfferJob>,
     candidate_tx: Sender<(String, RTCIceCandidateInit)>,
 }
 
@@ -183,11 +187,7 @@ async fn async_main() -> Result<()> {
     let mux = UDPMuxDefault::new(runtime.clone(), mux_socket)?;
     info!("UDP mux: all sessions share {}", mux.local_addr()?);
 
-    let (offer_tx, mut offer_rx) = channel::<(
-        String,
-        RTCSessionDescription,
-        Sender<Result<RTCSessionDescription, String>>,
-    )>(8);
+    let (offer_tx, mut offer_rx) = channel::<OfferJob>(8);
     let (candidate_tx, mut candidate_rx) = channel::<(String, RTCIceCandidateInit)>(64);
     let (stopped_tx, stopped_rx) = async_channel::unbounded::<(String, u64)>();
 
