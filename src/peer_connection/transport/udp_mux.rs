@@ -90,13 +90,9 @@
 //!   clients whose connections each use their own socket; do not put *both* ends of a connection
 //!   on muxes at the same address (two muxes talking to each other, or a browser multiplexing
 //!   several peer connections over one UDP socket).
-//! * **Send back-pressure.** The mux shares one socket across every driver, so many tasks poll
-//!   its `poll_send`, and a socket keeps one send waker. tokio's remembers only the most recent
-//!   waiter, so a connection that gets `Pending` also parks itself on the mux, and the next
-//!   connection to complete a send wakes every parked one to retry. async-io (smol) instead
-//!   wakes the waiter it displaces, so its drivers take turns re-registering. Either way,
-//!   under a send buffer that stays full the drivers contend for it, so size the socket's send
-//!   buffer for the aggregate rate of every connection it carries.
+//! * **Send back-pressure.** All drivers poll the shared socket with one mux waker.
+//!   When the socket becomes writable, every waiting connection can retry. Size the socket's
+//!   send buffer for the aggregate rate of the connections it carries.
 //! * **Crypto provider.** STUN checks are verified with the provider the application passes
 //!   to [`UDPMuxDefault::new`]; give it the same one the muxed connections use.
 
@@ -110,6 +106,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use futures::task::{ArcWake, waker_ref};
 use futures::{FutureExt, Stream};
 use log::{trace, warn};
 use rtc::stun::attributes::ATTR_USERNAME;
@@ -168,48 +165,42 @@ impl CheckRateLimiter {
     }
 }
 
-/// Tasks waiting for the shared socket to accept a send.
-///
-/// A runtime's UDP socket keeps **one** send waker. tokio's `poll_send_ready` wakes only "the
-/// `Waker` from the `Context` passed to the most recent call". A per-connection socket has one
-/// sender, so that is enough. A mux socket has one sender per connection: when its send buffer
-/// fills, every driver gets `Pending`, but only the last one to poll is woken once it drains,
-/// and the others would stay parked until something unrelated (an inbound packet, a timer)
-/// happened to wake them. (async-io wakes the waker it displaces instead, so smol does not
-/// lose the wake-up; the extra wakes from here are harmless there.)
-///
-/// So each muxed connection that gets `Pending` also parks its waker here, and whichever
-/// connection next completes a send wakes them all to retry. The chain cannot break: the
-/// socket's one waker always belongs to the most recent connection to see `Pending`, which is
-/// parked here too, and a connection that closes wakes the rest on its way out.
+/// Tokio retains only the latest send waker. Give the socket one stable waker
+/// and fan out readiness to the drivers, even if the last send is cancelled.
 #[derive(Default)]
 struct SendWaiters {
     waiters: Mutex<Vec<Waker>>,
-    /// Set while `waiters` may be non-empty, so the send path skips the lock when nobody waits.
-    parked: AtomicBool,
+    generation: AtomicU64,
 }
 
 impl SendWaiters {
-    fn park(&self, waker: &Waker) {
+    fn park(&self, generation: u64, waker: &Waker) {
         let mut waiters = self.waiters.lock().unwrap();
-        if !waiters.iter().any(|parked| parked.will_wake(waker)) {
+        // Readiness may have fired while the socket was being polled. Check
+        // under the same lock as the drain so we cannot miss that notification.
+        if self.generation.load(Ordering::Relaxed) != generation {
+            drop(waiters);
+            waker.wake_by_ref();
+        } else if !waiters.iter().any(|parked| parked.will_wake(waker)) {
             waiters.push(waker.clone());
         }
-        self.parked.store(true, Ordering::Release);
     }
 
     fn wake_all(&self) {
-        if !self.parked.load(Ordering::Acquire) {
-            return;
-        }
         let waiters = {
             let mut waiters = self.waiters.lock().unwrap();
-            self.parked.store(false, Ordering::Release);
+            self.generation.fetch_add(1, Ordering::Relaxed);
             std::mem::take(&mut *waiters)
         };
         for waker in waiters {
             waker.wake();
         }
+    }
+}
+
+impl ArcWake for SendWaiters {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.wake_all();
     }
 }
 
@@ -895,8 +886,7 @@ impl UdpMuxedConn {
 
     fn close(&self) {
         self.tx.close();
-        // This connection may hold the shared socket's one send waker. Hand the wake-up on, or
-        // the connections parked behind it would wait for an unrelated event.
+        // Wake pending sends so they can observe the closed channel.
         self.send_waiters.wake_all();
     }
 }
@@ -907,6 +897,8 @@ impl AsyncUdpSocket for UdpMuxedConn {
     }
 
     fn poll_send(&self, cx: &mut Context<'_>, transmit: &Transmit<'_>) -> Poll<io::Result<usize>> {
+        // Snapshot before checking for closure: close also advances the generation.
+        let generation = self.send_waiters.generation.load(Ordering::Relaxed);
         if self.tx.is_closed() {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -947,17 +939,14 @@ impl AsyncUdpSocket for UdpMuxedConn {
             }
         }
         drop(learned);
-        match self.socket.poll_send(cx, transmit) {
-            Poll::Pending => {
-                self.send_waiters.park(cx.waker());
-                Poll::Pending
-            }
-            ready => {
-                // The socket took a datagram, so it has room: let every parked connection retry.
-                self.send_waiters.wake_all();
-                ready
-            }
+        let waker = waker_ref(&self.send_waiters);
+        let result = self
+            .socket
+            .poll_send(&mut Context::from_waker(&waker), transmit);
+        if result.is_pending() {
+            self.send_waiters.park(generation, cx.waker());
         }
+        result
     }
 
     fn poll_recv(
@@ -1308,12 +1297,11 @@ mod tests {
         assert_eq!(received, Some(datagram));
     }
 
-    /// Dropping the last mux handle is an implicit close: every conn's queue hangs up, so a
-    /// parked `poll_recv` reports the socket gone instead of waiting forever.
     /// A socket that, like tokio's and async-io's, remembers only the most recent waker of a
     /// `poll_send` that returned `Pending`.
     #[derive(Debug, Default)]
     struct OneWakerSocket {
+        pause_first: Mutex<Option<Arc<std::sync::Barrier>>>,
         writable: AtomicBool,
         waker: Mutex<Option<Waker>>,
     }
@@ -1341,6 +1329,11 @@ mod tests {
                 return Poll::Ready(Ok(transmit.contents.len()));
             }
             *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            let pause = self.pause_first.lock().unwrap().take();
+            if let Some(barrier) = pause {
+                barrier.wait();
+                barrier.wait();
+            }
             Poll::Pending
         }
 
@@ -1376,42 +1369,47 @@ mod tests {
         conn.poll_send(&mut cx, &transmit).is_ready()
     }
 
-    /// Two connections blocked on a full shared socket: the socket wakes only the last one, and
-    /// its completed send must wake the other, or that connection stalls until something
-    /// unrelated wakes its driver.
     #[test]
-    fn a_completed_send_wakes_connections_parked_behind_it() {
+    fn a_completion_during_another_poll_must_not_lose_the_wakeup() {
+        let pause = Arc::new(std::sync::Barrier::new(2));
+        let socket = Arc::new(OneWakerSocket {
+            pause_first: Mutex::new(Some(pause.clone())),
+            ..Default::default()
+        });
+        let mux = mux_over(socket.clone());
+        let (_, a) = mux.register_conn().unwrap();
+        let (_, b) = mux.register_conn().unwrap();
+        let wakes_a = Arc::new(WakeCount::default());
+        let wakes_b = Arc::new(WakeCount::default());
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| poll_send_with(&a, &wakes_a));
+            pause.wait(); // A registered with the socket but has not parked on the mux.
+            assert!(!poll_send_with(&b, &wakes_b));
+            socket.make_writable();
+            assert!(poll_send_with(&b, &wakes_b));
+            pause.wait();
+            let ready = first.join().unwrap();
+            assert!(ready || wakes_a.0.load(Ordering::SeqCst) > 0);
+        });
+    }
+
+    #[test]
+    fn socket_readiness_wakes_every_sender_before_any_retry() {
         let socket = Arc::new(OneWakerSocket::default());
         let mux = mux_over(socket.clone());
         let (_, conn_a) = mux.register_conn().unwrap();
         let (_, conn_b) = mux.register_conn().unwrap();
-        let (wakes_a, wakes_b) = (
-            Arc::new(WakeCount::default()),
-            Arc::new(WakeCount::default()),
-        );
-
+        let wakes_a = Arc::new(WakeCount::default());
+        let wakes_b = Arc::new(WakeCount::default());
         assert!(!poll_send_with(&conn_a, &wakes_a));
         assert!(!poll_send_with(&conn_b, &wakes_b));
-
         socket.make_writable();
-        assert_eq!(
-            wakes_a.0.load(Ordering::SeqCst),
-            0,
-            "the socket only wakes B"
-        );
+        assert_eq!(wakes_a.0.load(Ordering::SeqCst), 1);
         assert_eq!(wakes_b.0.load(Ordering::SeqCst), 1);
-
-        assert!(poll_send_with(&conn_b, &wakes_b));
-        assert_eq!(
-            wakes_a.0.load(Ordering::SeqCst),
-            1,
-            "B's completed send wakes A to retry"
-        );
         assert!(poll_send_with(&conn_a, &wakes_a));
+        assert!(poll_send_with(&conn_b, &wakes_b));
     }
 
-    /// The connection holding the socket's one waker closes before it is woken: the others must
-    /// not depend on it any more.
     #[test]
     fn a_closing_connection_hands_off_the_send_wakeup() {
         let socket = Arc::new(OneWakerSocket::default());
