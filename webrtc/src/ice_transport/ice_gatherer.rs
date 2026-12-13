@@ -146,7 +146,9 @@ impl RTCIceGatherer {
 
         config.network_types.extend(requested_network_types);
 
-        *agent = Some(Arc::new(ice::agent::Agent::new(config).await?));
+        let ice_agent = ice::agent::Agent::new(config).await?;
+        ice_agent.set_turn_tls_config(self.setting_engine.turn_tls.clone());
+        *agent = Some(Arc::new(ice_agent));
 
         Ok(())
     }

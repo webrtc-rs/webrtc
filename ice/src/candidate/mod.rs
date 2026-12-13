@@ -76,6 +76,12 @@ pub trait Candidate: fmt::Display {
     fn candidate_type(&self) -> CandidateType;
     fn tcp_type(&self) -> TcpType;
 
+    /// How a relay candidate reaches its TURN server (`udp`, `tcp` or `tls`, as W3C's `RTCIceCandidate.relayProtocol`);
+    /// empty for other candidates.
+    fn relay_protocol(&self) -> String {
+        String::new()
+    }
+
     fn marshal(&self) -> String;
 
     fn addr(&self) -> SocketAddr;

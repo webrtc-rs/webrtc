@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Added `stream::StreamConn`, a packet `Conn` over a TCP or TLS stream with TURN's framing (RFC 8656 section 12.5): STUN and ChannelData messages back to back, ChannelData padded to four bytes [#976](https://github.com/webrtc-rs/webrtc/pull/976)
 * [#330 Fix the problem that the UDP port of the server relay is not released](https://github.com/webrtc-rs/webrtc/pull/330) by [@clia](https://github.com/clia).
 * Added `alloc_close_notify` config parameter to `ServerConfig` and `Allocation`, to receive notify on allocation close event, with metrics data.
 
