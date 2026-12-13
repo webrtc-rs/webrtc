@@ -455,6 +455,10 @@ fn test_one_connection_on_both_muxes() {
                 build_peer_with(Some(&tcp_mux), Some(&udp_mux), &both, true, false).await?;
             let mut client = build_peer_with(None, None, &[client_network], false, true).await?;
             exercise_pair(&mut server, &mut client, tcp_port).await?;
+            if client_network == NetworkType::Udp4 {
+                // The UDP session must survive the shared TCP listener going away.
+                tcp_mux.close();
+            }
             restart_and_exchange(&mut server, &mut client).await?;
             server.pc.close().await?;
             client.pc.close().await?;
@@ -462,6 +466,80 @@ fn test_one_connection_on_both_muxes() {
 
         tcp_mux.close();
         udp_mux.close();
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn closing_tcp_mux_before_gathering_keeps_only_udp_candidates() {
+    block_on(async {
+        for pinned in [true, false] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let mux = TCPMuxDefault::new(runtime(), listener)?;
+            let (gather_complete_tx, mut gathered) = channel(1);
+            let mut engine = SettingEngineBuilder::new()
+                .with_network_types(vec![NetworkType::Tcp4, NetworkType::Udp4]);
+            if pinned {
+                engine = engine.with_ice_credentials(
+                    "pinnedufrag".to_owned(),
+                    "pinned-password-32bytes-padded".to_owned(),
+                );
+            }
+            let pc = PeerConnectionBuilder::<String>::new()
+                .with_runtime(runtime())
+                .with_handler(Arc::new(PeerHandler {
+                    gather_complete_tx,
+                    connected_tx: channel(1).0,
+                    msg_tx: channel(1).0,
+                    echo: false,
+                    runtime: runtime(),
+                }))
+                .with_setting_engine(engine.build())
+                .with_tcp_mux(mux.clone())
+                .with_udp_addrs(vec!["127.0.0.1:0".to_owned()])
+                .build()
+                .await?;
+            let _dc = pc.create_data_channel("test", None).await?;
+            mux.close();
+            let offer = pc.create_offer(None).await?;
+            pc.set_local_description(offer).await?;
+            timeout(Duration::from_secs(5), gathered.recv())
+                .await?
+                .expect("UDP gathering");
+            let sdp = pc.local_description().await.unwrap().sdp;
+            assert!(
+                !sdp.contains(" tcptype passive"),
+                "advertised a closed listener"
+            );
+            assert!(sdp.contains(" udp "), "lost UDP after TCP mux closure");
+            pc.close().await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn closing_the_only_tcp_mux_stops_the_driver() {
+    block_on(async {
+        struct Handler;
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for Handler {}
+        let mux = TCPMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
+        let pc = PeerConnectionBuilder::<String>::new()
+            .with_runtime(runtime())
+            .with_handler(Arc::new(Handler))
+            .with_tcp_mux(mux.clone())
+            .build()
+            .await?;
+        let dc = pc.create_data_channel("test", None).await?;
+        mux.close();
+        timeout(Duration::from_secs(3), async {
+            while dc.poll().await.is_some() {}
+        })
+        .await?;
+        pc.close().await?;
         Ok::<(), anyhow::Error>(())
     })
     .unwrap();

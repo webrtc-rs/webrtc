@@ -64,7 +64,7 @@ impl RTCTcpTransport {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.listeners.is_empty()
+        self.listeners.is_empty() && self.streams.is_empty()
     }
 
     pub(crate) fn listener_count(&self) -> usize {

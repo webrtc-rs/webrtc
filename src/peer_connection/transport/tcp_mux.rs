@@ -420,6 +420,9 @@ async fn read_exact(stream: &Arc<dyn AsyncTcpStream>, buf: &mut [u8]) -> io::Res
 
 impl TCPMux for TCPMuxDefault {
     fn local_addr(&self) -> io::Result<SocketAddr> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         Ok(self.local_addr)
     }
 
@@ -538,6 +541,10 @@ impl TcpMuxedConn {
     pub fn channel(capacity: usize) -> (TcpMuxedConnSender, TcpMuxedConn) {
         let (tx, rx) = async_channel::bounded(capacity);
         (TcpMuxedConnSender { tx }, TcpMuxedConn { rx })
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.rx.is_closed()
     }
 
     /// The next inbound stream routed to this connection, or `None` once the registration is

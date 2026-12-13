@@ -13,7 +13,7 @@ use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::ice_credentials;
-use crate::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxConnHandle};
+use crate::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxConnHandle, TcpMuxedConn};
 use crate::peer_connection::transport::tcp_transport::{self, RTCTcpTransport, TcpPassiveDialer};
 use crate::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle};
 use crate::peer_connection::transport::{
@@ -501,10 +501,6 @@ pub(crate) enum PeerConnectionDriverEvent {
         /// The remote's ICE credentials changed, so what it offered before no longer counts.
         remote_restarted: bool,
     },
-    /// A passive ICE-TCP stream the connection's TCP mux accepted and dispatched to it by the
-    /// ufrag in its first STUN frame (which the stream replays). Registered like a stream a
-    /// per-connection listener accepted.
-    MuxedTcpStream(FourTuple, Arc<dyn AsyncTcpStream>),
     /// The outcome of dialing `remote_addr`, with the stream if it connected.
     TcpDialFinished {
         remote_addr: SocketAddr,
@@ -602,10 +598,8 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// [`tcp_mux`](crate::peer_connection::transport::tcp_mux). Only the passive side is
     /// muxed — active ICE-TCP connects are outbound dials and need no shared listener.
     tcp_mux: Option<Arc<dyn TCPMux>>,
-    /// The connection's registration handle in `tcp_mux`, created at first bind. The
-    /// dispatched-stream receiver is handed to the forwarding task; the driver keeps the
-    /// handle for ufrag rotation and `Drop` deregistration.
-    tcp_mux_handle: Option<TCPMuxConnHandle>,
+    /// Poll the dispatch channel directly so its closure wakes the driver.
+    tcp_mux_conn: Option<(TCPMuxConnHandle, Arc<TcpMuxedConn>)>,
     mdns: MulticastDNS,
     ice_servers: Vec<RTCIceServer>,
     ice_gather_policy: RTCIceTransportPolicy,
@@ -677,7 +671,7 @@ where
             mux_conn: None,
             mux_active_credentials: None,
             mux_ufrag_expiry: VecDeque::new(),
-            tcp_mux_handle: None,
+            tcp_mux_conn: None,
             mdns,
             ice_servers,
             ice_gather_policy,
@@ -766,14 +760,7 @@ where
             self.bind_tcp_listeners(&runtime)?;
         }
 
-        if self.udp_sockets.is_empty()
-            && self.tcp_transport.is_empty()
-            && self.tcp_mux_handle.is_none()
-        {
-            return Err(Error::Other(
-                "no udp_sockets or tcp_listeners available".to_owned(),
-            ));
-        }
+        self.ensure_transport()?;
 
         // A rebind runs on the gathering that follows `set_local_description`, whose
         // description already carries the current (post-rotation) credentials. At the first
@@ -815,7 +802,7 @@ where
     /// rebind rotates its ufrag through [`sync_mux_credentials`](Self::sync_mux_credentials).
     /// No listener exists per connection: the mux owns it.
     fn bind_muxed_tcp(&mut self, mux: &Arc<dyn TCPMux>) -> Result<()> {
-        if self.tcp_mux_handle.is_some() {
+        if self.tcp_mux_conn.is_some() {
             return Ok(());
         }
         let (handle, conn) = mux.register_conn()?;
@@ -825,41 +812,32 @@ where
         // gathering phase.
         if let Some((ufrag, pwd)) = self.pinned_mux_credentials() {
             if let Err(err) = mux.add_ufrag(handle, &ufrag) {
-                // `Drop` keys off `tcp_mux_handle`, which is only set below.
+                // `Drop` keys off `tcp_mux_conn`, which is only set below.
                 mux.remove_conn(handle);
                 return Err(err.into());
             }
             self.mux_active_credentials = Some((ufrag, pwd));
         }
-        // Forward dispatched streams into the driver as `MuxedTcpStream` events, which register
-        // them with `tcp_transport` exactly like a per-connection listener's accepts. The channel
-        // closes on deregistration (driver `Drop`), which ends the task.
-        let tx = self.inner.driver_event_tx.clone();
-        self.inner.runtime.spawn(Box::pin(async move {
-            while let Some(stream) = conn.recv().await {
-                let addrs = stream.local_addr().and_then(|local_addr| {
-                    stream.peer_addr().map(|peer_addr| FourTuple {
-                        local_addr,
-                        peer_addr,
-                    })
-                });
-                match addrs {
-                    Ok(four_tuple) => {
-                        // overflow: detached — this task has nothing else to do, so a full
-                        // event channel parks it alone, never the driver.
-                        let _ = tx
-                            .send(PeerConnectionDriverEvent::MuxedTcpStream(
-                                four_tuple, stream,
-                            ))
-                            .await;
-                    }
-                    Err(err) => {
-                        warn!("TCP mux dispatched a stream with unusable addresses: {err}");
-                    }
-                }
-            }
-        }));
-        self.tcp_mux_handle = Some(handle);
+        self.tcp_mux_conn = Some((handle, Arc::new(conn)));
+        Ok(())
+    }
+
+    fn detach_tcp_mux(&mut self) -> Result<()> {
+        if let (Some(mux), Some((handle, _))) = (self.tcp_mux.take(), self.tcp_mux_conn.take()) {
+            mux.remove_conn(handle);
+        }
+        self.ensure_transport()
+    }
+
+    fn ensure_transport(&self) -> Result<()> {
+        if self.udp_sockets.is_empty()
+            && self.tcp_transport.is_empty()
+            && self.tcp_mux_conn.is_none()
+        {
+            return Err(Error::Other(
+                "no udp_sockets or tcp_listeners available".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -991,8 +969,16 @@ where
             (Some(mux), Some((handle, _))) => Some((Arc::clone(mux), *handle)),
             _ => None,
         };
-        let tcp = match (&self.tcp_mux, &self.tcp_mux_handle) {
-            (Some(mux), Some(handle)) => Some((Arc::clone(mux), *handle)),
+        // Gathering may win the select against a closed dispatch channel.
+        if self
+            .tcp_mux_conn
+            .as_ref()
+            .is_some_and(|(_, conn)| conn.is_closed())
+        {
+            self.detach_tcp_mux()?;
+        }
+        let tcp = match (&self.tcp_mux, &self.tcp_mux_conn) {
+            (Some(mux), Some((handle, _))) => Some((Arc::clone(mux), *handle)),
             _ => None,
         };
         if udp.is_none() && tcp.is_none() {
@@ -1022,8 +1008,13 @@ where
         if let Some((mux, handle)) = &udp {
             mux.add_ufrag(*handle, &ufrag, &pwd)?;
         }
-        if let Some((mux, handle)) = &tcp {
-            mux.add_ufrag(*handle, &ufrag)?;
+        if let Some((mux, handle)) = &tcp
+            && let Err(err) = mux.add_ufrag(*handle, &ufrag)
+        {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(err.into());
+            }
+            self.detach_tcp_mux()?;
         }
         if let Some((old, _)) = self.mux_active_credentials.replace((ufrag, pwd)) {
             // Custom muxes may choose a different grace period on each restart; the old ufrag
@@ -1418,6 +1409,16 @@ where
             .into();
             futures::pin_mut!(tcp_read_future);
 
+            let dispatched: OptionFuture<_> = self
+                .tcp_mux_conn
+                .as_ref()
+                .map(|(_, conn)| {
+                    let conn = Arc::clone(conn);
+                    async move { conn.recv().await }.fuse()
+                })
+                .into();
+            futures::pin_mut!(dispatched);
+
             // Runtime-agnostic select!
             futures::select! {
                 // A blocked consumer freed a slot: hand over what was retained, now.
@@ -1594,18 +1595,31 @@ where
 
                                 if active_socket_count == 0
                                     && self.tcp_transport.is_empty()
-                                    && self.tcp_mux_handle.is_none()
+                                    && self.tcp_mux_conn.is_none()
                                 {
                                     return Err(err.into());
                                 }
                             }
                             None => {
                                 // All socket futures completed (should never happen in normal operation)
-                                if self.tcp_transport.is_empty() && self.tcp_mux_handle.is_none() {
+                                if self.tcp_transport.is_empty() && self.tcp_mux_conn.is_none() {
                                     return Err(Error::Other("all socket futures completed".to_owned()));
                                 }
                             }
                         }
+                    }
+                }
+
+                result = dispatched => {
+                    match result {
+                        Some(Some(stream)) => match (stream.local_addr(), stream.peer_addr()) {
+                            (Ok(local_addr), Ok(peer_addr)) => self.tcp_transport.register_stream(
+                                FourTuple { local_addr, peer_addr }, stream,
+                            ),
+                            _ => warn!("TCP mux dispatched a stream with unusable addresses"),
+                        },
+                        Some(None) => self.detach_tcp_mux()?,
+                        None => unreachable!("disabled dispatch future"),
                     }
                 }
 
@@ -1619,6 +1633,7 @@ where
                 tcp_read_result = tcp_read_future => {
                     if let Some(Some(res) ) = tcp_read_result {
                         let packets = self.tcp_transport.on_read(self.inner.runtime.now(), res);
+                        self.ensure_transport()?;
                         for packet in packets {
                             if let Err(err) = self.handle_read(packet).await {
                                 error!("handle_read error on TCP: {}", err);
@@ -2333,10 +2348,6 @@ where
                     }
                 }
             }
-            PeerConnectionDriverEvent::MuxedTcpStream(four_tuple, stream) => {
-                trace!("TCP mux dispatched stream: {:?}", four_tuple);
-                self.tcp_transport.register_stream(four_tuple, stream);
-            }
             PeerConnectionDriverEvent::TcpDialFinished {
                 remote_addr,
                 generation,
@@ -2406,7 +2417,7 @@ where
     /// TCP listener there is no local TCP candidate to pair it with, and a second stream to an
     /// address that has one only makes it ambiguous which of them the packets go out on.
     fn dial_tcp_passive(&mut self, addr: SocketAddr) {
-        if self.tcp_transport.is_empty() || self.tcp_transport.has_stream_to(addr) {
+        if self.tcp_transport.listener_count() == 0 || self.tcp_transport.has_stream_to(addr) {
             trace!("Not dialing {addr}: no TCP listener, or already connected");
             return;
         }
@@ -2887,14 +2898,14 @@ impl<A> Drop for PeerConnectionDriver<A> {
     fn drop(&mut self) {
         // Deregister from the mux, whatever exit the driver took — a clean close, an error,
         // or an init failure after registration. Without it the mux would keep routing the
-        // ufrag to a conn nobody reads from. The `mux_conn`/`tcp_mux_handle` guards matter for
+        // ufrag to a conn nobody reads from. The `mux_conn`/`tcp_mux_conn` guards matter for
         // a driver whose build *failed before registering* (e.g. a duplicate ufrag): without
         // them, its drop would evict the live connection that owns the registration. Removal
         // is handle-keyed, so a ufrag a newer connection has since reused is left alone.
         if let (Some(mux), Some((handle, _))) = (&self.udp_mux, &self.mux_conn) {
             mux.remove_conn(*handle);
         }
-        if let (Some(mux), Some(handle)) = (&self.tcp_mux, &self.tcp_mux_handle) {
+        if let (Some(mux), Some((handle, _))) = (&self.tcp_mux, &self.tcp_mux_conn) {
             mux.remove_conn(*handle);
         }
     }
