@@ -235,6 +235,30 @@ impl ReassemblyQueue {
         Some(chunk_set)
     }
 
+    /// Once input stops, only complete unordered messages and the readable
+    /// prefix of the ordered queue can drain. Release the rest so they no
+    /// longer consume the association's receive window.
+    pub(crate) fn discard_unreadable(&mut self) {
+        self.unordered_chunks.clear();
+        let mut next = self.next_ssn;
+        for (i, set) in self.ordered.iter().enumerate() {
+            if !set.is_complete() || sna16gt(set.ssn, next) {
+                self.ordered.truncate(i);
+                break;
+            }
+            if set.ssn == next {
+                next = next.wrapping_add(1);
+            }
+        }
+        self.n_bytes = self
+            .ordered
+            .iter()
+            .chain(&self.unordered)
+            .flat_map(|set| &set.chunks)
+            .map(|chunk| chunk.user_data.len())
+            .sum();
+    }
+
     pub(crate) fn is_readable(&self) -> bool {
         // Check unordered first
         if !self.unordered.is_empty() {

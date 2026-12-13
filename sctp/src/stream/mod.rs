@@ -418,6 +418,7 @@ impl Stream {
             && !self.read_shutdown.swap(true, Ordering::SeqCst)
         {
             self.read_notifier.notify_waiters();
+            self.reassembly_queue.lock().await.discard_unreadable();
         }
 
         if how == Shutdown::Both

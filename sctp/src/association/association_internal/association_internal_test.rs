@@ -686,3 +686,35 @@ async fn test_stream_reset_between_check_and_wait_wakes_reader() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_read_shutdown_releases_receive_window() {
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 1024,
+        max_message_size: 0,
+        mtu: 0,
+        name: "client".to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    });
+    let s = a.create_stream(1, false).unwrap();
+    let original = a.get_my_receiver_window_credit().await;
+    s.handle_data(ChunkPayloadData {
+        stream_identifier: 1,
+        tsn: 1,
+        stream_sequence_number: 0,
+        beginning_fragment: true,
+        ending_fragment: false,
+        user_data: bytes::Bytes::from(vec![1; 1024]),
+        payload_type: PayloadProtocolIdentifier::Binary,
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(a.get_my_receiver_window_credit().await, 0);
+    s.shutdown(std::net::Shutdown::Read).await.unwrap();
+    assert_eq!(a.get_my_receiver_window_credit().await, original);
+    assert_eq!(s.read(&mut [0; 1024]).await.unwrap(), 0);
+    s.handle_forward_tsn_for_ordered(0).await;
+    assert_eq!(a.get_my_receiver_window_credit().await, original);
+}

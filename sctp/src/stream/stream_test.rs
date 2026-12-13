@@ -293,3 +293,34 @@ async fn test_read_shutdown_ignores_late_forward_tsn() -> Result<()> {
     assert_eq!(s.read(&mut buf).await?, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn test_read_shutdown_keeps_only_drainable_messages() -> Result<()> {
+    let s = create_test_stream();
+    for ssn in [0, 1, 3] {
+        s.handle_data(ordered_chunk(ssn)).await;
+    }
+    s.handle_data(ChunkPayloadData {
+        unordered: true,
+        user_data: Bytes::from_static(b"free"),
+        ..ordered_chunk(4)
+    })
+    .await;
+    s.handle_data(ChunkPayloadData {
+        unordered: true,
+        ending_fragment: false,
+        ..ordered_chunk(5)
+    })
+    .await;
+
+    s.shutdown(Shutdown::Read).await?;
+    assert_eq!(s.get_num_bytes_in_reassembly_queue().await, 12);
+    let mut buf = [0; 4];
+    for expected in [b"free", b"last", b"last"] {
+        assert_eq!(s.read(&mut buf).await?, 4);
+        assert_eq!(&buf, expected);
+    }
+    assert_eq!(s.read(&mut buf).await?, 0);
+    assert_eq!(s.get_num_bytes_in_reassembly_queue().await, 0);
+    Ok(())
+}
