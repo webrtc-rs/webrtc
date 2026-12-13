@@ -6,8 +6,15 @@
 //! those newly queued packets stay buffered inside the core until the next timer wakeup — on an
 //! idle connected link, the ICE keep-alive interval.
 //!
-//! Configuring a long keep-alive interval (10 s) makes any stalled flush fail the 2 s open
-//! deadline deterministically, while a healthy driver opens the channel within milliseconds.
+//! With a long keep-alive interval (10 s), a stalled flush waits for whatever wakes the driver
+//! next — a retransmission timer, from about 1 s, or a stray packet. A healthy driver opens the
+//! channel within a millisecond or two of `Connected`, so the offerer's open is bounded at
+//! 500 ms: below the retransmission timers, with wide headroom for a loaded machine.
+//!
+//! The driver awaits application callbacks, so it must also send what the protocol already
+//! queued before running them: the slow-callback variants hold the answerer's
+//! `on_data_channel()` for 3 s, and the offerer's channel must still open within that bound,
+//! because its `DATA_CHANNEL_ACK` was queued before the callback ran.
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -45,6 +52,10 @@ use common::{block_on, runtime, timeout};
 const LONG_KEEP_ALIVE: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+/// The bound under test: the offerer's channel opening, counted from `Connected`.
+const PROMPT_OPEN: Duration = Duration::from_millis(500);
+/// How long the slow-callback variants hold the answerer's `on_data_channel()`.
+const SLOW_CALLBACK: Duration = Duration::from_secs(3);
 const TURN_USER: &str = "user";
 const TURN_PASS: &str = "pass";
 const TURN_REALM: &str = "webrtc.rs";
@@ -198,6 +209,8 @@ struct TestHandler {
     gather_tx: Sender<()>,
     connected_tx: Sender<()>,
     channel_tx: Option<Sender<Arc<dyn DataChannel>>>,
+    runtime: Arc<dyn Runtime>,
+    on_data_channel_delay: Option<Duration>,
 }
 
 #[async_trait::async_trait]
@@ -218,14 +231,17 @@ impl PeerConnectionEventHandler for TestHandler {
         if let Some(tx) = &self.channel_tx {
             let _ = tx.try_send(dc);
         }
+        if let Some(delay) = self.on_data_channel_delay {
+            self.runtime.sleep(delay).await;
+        }
     }
 }
 
 async fn build_peer(
     runtime: Arc<dyn Runtime>,
     with_channel_rx: bool,
-    bind_addr: &str,
     turn_addr: Option<SocketAddr>,
+    on_data_channel_delay: Option<Duration>,
 ) -> Result<(
     Box<dyn PeerConnection>,
     Receiver<()>,
@@ -263,9 +279,11 @@ async fn build_peer(
             gather_tx,
             connected_tx,
             channel_tx,
+            runtime: runtime.clone(),
+            on_data_channel_delay,
         }))
         .with_runtime(runtime)
-        .with_udp_addrs(vec![bind_addr.to_owned()])
+        .with_udp_addrs(vec!["127.0.0.1:0".to_owned()])
         .build()
         .await?;
 
@@ -283,15 +301,25 @@ async fn wait_open(dc: &Arc<dyn DataChannel>, side: &str) -> Result<()> {
 
 #[test]
 fn test_data_channel_opens_promptly_with_long_ice_keepalive() {
-    block_on(run_test(false)).unwrap();
+    block_on(run_test(false, false)).unwrap();
 }
 
 #[test]
 fn test_data_channel_opens_promptly_through_turn_with_long_ice_keepalive() {
-    block_on(run_test(true)).unwrap();
+    block_on(run_test(true, false)).unwrap();
 }
 
-async fn run_test(use_turn: bool) -> Result<()> {
+#[test]
+fn test_data_channel_opens_promptly_with_a_slow_on_data_channel() {
+    block_on(run_test(false, true)).unwrap();
+}
+
+#[test]
+fn test_data_channel_opens_promptly_through_turn_with_a_slow_on_data_channel() {
+    block_on(run_test(true, true)).unwrap();
+}
+
+async fn run_test(use_turn: bool, slow_callback: bool) -> Result<()> {
     env_logger::builder().is_test(true).try_init().ok();
     let runtime = runtime();
     let (turn_addr, turn_stop) = if use_turn {
@@ -301,11 +329,13 @@ async fn run_test(use_turn: bool) -> Result<()> {
         (None, None)
     };
 
-    let bind_addr = if use_turn { "127.0.0.1:0" } else { "0.0.0.0:0" };
+    // Loopback for both scenarios: a wildcard bind gathers every host interface, which makes
+    // the time to `Connected` depend on the machine running the test.
     let (offerer, mut offerer_gathered, mut offerer_connected, _) =
-        build_peer(runtime.clone(), false, bind_addr, turn_addr).await?;
+        build_peer(runtime.clone(), false, turn_addr, None).await?;
+    let delay = slow_callback.then_some(SLOW_CALLBACK);
     let (answerer, mut answerer_gathered, mut answerer_connected, answerer_channels) =
-        build_peer(runtime, true, bind_addr, None).await?;
+        build_peer(runtime, true, None, delay).await?;
     let mut answerer_channels = answerer_channels.expect("answerer channel receiver");
 
     let offerer_dc = offerer.create_data_channel("data", None).await?;
@@ -343,26 +373,29 @@ async fn run_test(use_turn: bool) -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("timed out waiting for answerer Connected"))?;
 
-    timeout(OPEN_TIMEOUT, wait_open(&offerer_dc, "offerer"))
+    timeout(PROMPT_OPEN, wait_open(&offerer_dc, "offerer"))
         .await
         .map_err(|_| {
-            anyhow::anyhow!("offerer DataChannel did not open within {OPEN_TIMEOUT:?}")
+            anyhow::anyhow!("offerer DataChannel did not open within {PROMPT_OPEN:?} of Connected")
         })??;
 
-    let answerer_dc = timeout(OPEN_TIMEOUT, answerer_channels.recv())
+    // The answerer's own events are delivered by the driver that is inside the slow callback,
+    // so its side may take that long on top. The offerer's bound above is the one under test.
+    let answerer_timeout = OPEN_TIMEOUT + delay.unwrap_or_default();
+    let answerer_dc = timeout(answerer_timeout, answerer_channels.recv())
         .await
         .map_err(|_| {
-            anyhow::anyhow!("answerer did not receive DataChannel within {OPEN_TIMEOUT:?}")
+            anyhow::anyhow!("answerer did not receive DataChannel within {answerer_timeout:?}")
         })?
         .ok_or_else(|| anyhow::anyhow!("answerer channel sender dropped"))?;
-    timeout(OPEN_TIMEOUT, wait_open(&answerer_dc, "answerer"))
+    timeout(answerer_timeout, wait_open(&answerer_dc, "answerer"))
         .await
         .map_err(|_| {
-            anyhow::anyhow!("answerer DataChannel did not open within {OPEN_TIMEOUT:?}")
+            anyhow::anyhow!("answerer DataChannel did not open within {answerer_timeout:?}")
         })??;
 
     offerer_dc.send_text("ping").await?;
-    let msg = timeout(OPEN_TIMEOUT, async {
+    let msg = timeout(answerer_timeout, async {
         while let Some(event) = answerer_dc.poll().await {
             if let DataChannelEvent::OnMessage(msg) = event {
                 return Ok::<_, anyhow::Error>(msg);
