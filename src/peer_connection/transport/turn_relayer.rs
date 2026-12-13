@@ -12,7 +12,7 @@ use rtc::peer_connection::transport::{
 };
 use rtc::sansio::Protocol;
 use rtc::shared::error::{Error, Result};
-use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
+use rtc::shared::{FiveTuple, FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use rtc::stun::message::{
     CLASS_ERROR_RESPONSE, CLASS_INDICATION, CLASS_SUCCESS_RESPONSE, Message as StunMessage,
     TransactionId, is_stun_message,
@@ -46,7 +46,7 @@ struct PendingTcpConnect {
 
 #[derive(Debug)]
 pub(crate) enum RTCTurnRelayEventIn {
-    SocketWriteFailure(FourTuple),
+    SocketWriteFailure(FiveTuple),
 }
 
 #[derive(Debug)]
@@ -69,8 +69,6 @@ struct PendingPermission {
 
 struct ManagedTurnClient {
     client: TurnClient,
-    /// How this client reaches its server; a packet on the other transport is not its.
-    transport: TransportProtocol,
     url: String,
     allocate_tid: rtc::stun::message::TransactionId,
     local_addr: SocketAddr,
@@ -89,8 +87,9 @@ pub(crate) struct RTCTurnRelayer {
     /// provider, and no async-layer code selects crypto on its own.
     crypto_provider: Arc<dyn RTCCryptoProvider>,
     allocation_refresh_interval_cap: Option<Duration>,
-    clients: HashMap<FourTuple, ManagedTurnClient>,
-    relay_addrs: HashMap<SocketAddr, FourTuple>,
+    // RFC 8656 §3.2: TCP and UDP can share both endpoints.
+    clients: HashMap<FiveTuple, ManagedTurnClient>,
+    relay_addrs: HashMap<SocketAddr, FiveTuple>,
     pending_permissions: HashMap<rtc::stun::message::TransactionId, PendingPermission>,
     pending_permission_pairs: HashMap<(SocketAddr, SocketAddr), rtc::stun::message::TransactionId>,
     pending_packets: HashMap<(SocketAddr, SocketAddr), VecDeque<TaggedBytesMut>>,
@@ -159,7 +158,7 @@ impl RTCTurnRelayer {
             return;
         }
 
-        let keys: Vec<FourTuple> = self.clients.keys().copied().collect();
+        let keys: Vec<FiveTuple> = self.clients.keys().copied().collect();
         for key in keys {
             self.remove_client(key, true);
         }
@@ -245,7 +244,12 @@ impl RTCTurnRelayer {
                 return Ok(None);
             }
         };
-        if self.clients.contains_key(&four_tuple) {
+        let key = FiveTuple {
+            local_addr: four_tuple.local_addr,
+            peer_addr: four_tuple.peer_addr,
+            transport_protocol: TransportProtocol::TCP,
+        };
+        if self.clients.contains_key(&key) {
             warn!(
                 "TCP connection {:?} to {} collides with an existing TURN client",
                 four_tuple, pending.url
@@ -299,10 +303,9 @@ impl RTCTurnRelayer {
             four_tuple.local_addr, four_tuple.peer_addr, pending.url
         );
         self.clients.insert(
-            four_tuple,
+            key,
             ManagedTurnClient {
                 client,
-                transport: TransportProtocol::TCP,
                 url: pending.url,
                 allocate_tid,
                 local_addr: four_tuple.local_addr,
@@ -323,6 +326,7 @@ impl RTCTurnRelayer {
         let retiring: HashSet<FourTuple> = self
             .retirement_wouts
             .iter()
+            .filter(|msg| msg.transport.transport_protocol == TransportProtocol::TCP)
             .map(|msg| FourTuple::from(&msg.transport))
             .collect();
         let (held, ready): (Vec<_>, Vec<_>) = std::mem::take(&mut self.released_tcp)
@@ -503,11 +507,12 @@ impl RTCTurnRelayer {
                     continue;
                 };
 
-                let four_tuple = FourTuple {
+                let key = FiveTuple {
+                    transport_protocol: TransportProtocol::UDP,
                     local_addr: *local_addr,
                     peer_addr,
                 };
-                if self.clients.contains_key(&four_tuple) {
+                if self.clients.contains_key(&key) {
                     continue;
                 }
 
@@ -534,10 +539,9 @@ impl RTCTurnRelayer {
                 );
 
                 self.clients.insert(
-                    four_tuple,
+                    key,
                     ManagedTurnClient {
                         client,
-                        transport: TransportProtocol::UDP,
                         url: url.to_string(),
                         allocate_tid,
                         local_addr: *local_addr,
@@ -634,7 +638,7 @@ impl RTCTurnRelayer {
     /// framings that carry none fall back to addresses. See [webrtc#890].
     ///
     /// [webrtc#890]: https://github.com/webrtc-rs/webrtc/issues/890
-    fn matching_client_key(&self, msg: &TaggedBytesMut) -> Option<FourTuple> {
+    fn matching_client_key(&self, msg: &TaggedBytesMut) -> Option<FiveTuple> {
         // ChannelData is not STUN-framed and carries no transaction id, so addresses are all there
         // is — and they suffice, because the gatherer neither sends nor receives it.
         if ChannelData::is_channel_data(&msg.message) {
@@ -662,7 +666,7 @@ impl RTCTurnRelayer {
             // arriving from the address we share with it.
             CLASS_SUCCESS_RESPONSE | CLASS_ERROR_RESPONSE => self.match_by_transaction(
                 &stun_message.transaction_id,
-                msg.transport.transport_protocol,
+                FiveTuple::from(&msg.transport),
             ),
 
             // An inbound request on these sockets is an ICE connectivity check, which belongs to
@@ -673,56 +677,59 @@ impl RTCTurnRelayer {
 
     /// The client waiting on `transaction_id`.
     ///
-    /// Searches every client rather than the one whose four-tuple matches, because a multi-homed
+    /// For UDP, search clients on the same transport because a multi-homed
     /// server may answer from an address other than the one we sent to — the case
     /// [`match_same_local_client`](Self::match_same_local_client) exists for. A transaction id
     /// identifies the client outright, so that heuristic is not needed here.
     fn match_by_transaction(
         &self,
         transaction_id: &TransactionId,
-        transport: TransportProtocol,
-    ) -> Option<FourTuple> {
-        self.clients
-            .iter()
-            .find(|(_, managed)| {
-                managed.transport == transport && managed.client.has_transaction(transaction_id)
-            })
-            .map(|(four_tuple, _)| *four_tuple)
+        source: FiveTuple,
+    ) -> Option<FiveTuple> {
+        if source.transport_protocol == TransportProtocol::TCP {
+            return self
+                .clients
+                .get(&source)
+                .filter(|managed| managed.client.has_transaction(transaction_id))
+                .map(|_| source);
+        }
+        self.clients.iter().find_map(|(key, managed)| {
+            (key.transport_protocol == source.transport_protocol
+                && managed.client.has_transaction(transaction_id))
+            .then_some(*key)
+        })
     }
 
     /// The client on this packet's local socket, disambiguated by peer address.
     ///
-    /// For the framings that carry no transaction id. Prefers an exact four-tuple, then falls back
+    /// For the framings that carry no transaction id. Prefers an exact five-tuple, then falls back
     /// to clients sharing the local socket.
-    fn match_by_local_addr(&self, msg: &TaggedBytesMut) -> Option<FourTuple> {
+    fn match_by_local_addr(&self, msg: &TaggedBytesMut) -> Option<FiveTuple> {
         // A datagram never belongs to a stream's client, nor the other way round, even when
         // a TCP source port happens to equal a UDP socket's.
         let transport = msg.transport.transport_protocol;
-        let exact = FourTuple::from(&msg.transport);
-        if self
-            .clients
-            .get(&exact)
-            .is_some_and(|managed| managed.transport == transport)
-        {
+        let exact = FiveTuple::from(&msg.transport);
+        if self.clients.contains_key(&exact) {
             return Some(exact);
         }
-
-        let same_local: Vec<FourTuple> = self
+        // A TCP stream is bound to one server. Only UDP can share a local socket.
+        if transport != TransportProtocol::UDP {
+            return None;
+        }
+        let same_local: Vec<FiveTuple> = self
             .clients
-            .iter()
-            .filter(|(four_tuple, managed)| {
-                managed.transport == transport && four_tuple.local_addr == msg.transport.local_addr
-            })
-            .map(|(four_tuple, _)| *four_tuple)
+            .keys()
+            .filter(|key| key.transport_protocol == transport && key.local_addr == exact.local_addr)
+            .copied()
             .collect();
 
         Self::match_same_local_client(&same_local, msg.transport.peer_addr)
     }
 
     fn match_same_local_client(
-        candidates: &[FourTuple],
+        candidates: &[FiveTuple],
         peer_addr: SocketAddr,
-    ) -> Option<FourTuple> {
+    ) -> Option<FiveTuple> {
         if candidates.len() == 1 {
             return Some(candidates[0]);
         }
@@ -730,7 +737,7 @@ impl RTCTurnRelayer {
         if let Some(exact) = candidates
             .iter()
             .copied()
-            .find(|four_tuple| four_tuple.peer_addr == peer_addr)
+            .find(|key| key.peer_addr == peer_addr)
         {
             return Some(exact);
         }
@@ -738,7 +745,7 @@ impl RTCTurnRelayer {
         let mut matching_port = candidates
             .iter()
             .copied()
-            .filter(|four_tuple| four_tuple.peer_addr.port() == peer_addr.port());
+            .filter(|key| key.peer_addr.port() == peer_addr.port());
         let first = matching_port.next()?;
         if matching_port.next().is_none() {
             Some(first)
@@ -750,8 +757,8 @@ impl RTCTurnRelayer {
     /// Drops a TURN client. With `release_allocation`, a live allocation is released first
     /// (RFC 8656 §7: a Refresh with LIFETIME 0) instead of being left on the server until its
     /// lifetime expires.
-    fn remove_client(&mut self, four_tuple: FourTuple, release_allocation: bool) {
-        if let Some(mut managed_client) = self.clients.remove(&four_tuple) {
+    fn remove_client(&mut self, key: FiveTuple, release_allocation: bool) {
+        if let Some(mut managed_client) = self.clients.remove(&key) {
             // `Client::close` only clears transaction state; the release is `Relay::close`,
             // which queues an authenticated Refresh(LIFETIME=0). Clear the old transactions
             // first, then create and drain the release so the driver sends it on the socket
@@ -774,8 +781,11 @@ impl RTCTurnRelayer {
                 self.pending_permission_pairs
                     .retain(|(addr, _), _| *addr != relay_addr);
             }
-            if managed_client.transport == TransportProtocol::TCP {
-                self.released_tcp.push(four_tuple);
+            if key.transport_protocol == TransportProtocol::TCP {
+                self.released_tcp.push(FourTuple {
+                    local_addr: key.local_addr,
+                    peer_addr: key.peer_addr,
+                });
             }
         }
     }
@@ -797,13 +807,13 @@ impl RTCTurnRelayer {
     }
 
     fn flush_pending_packets(&mut self, relay_addr: SocketAddr, peer_addr: SocketAddr) {
-        let Some(four_tuple) = self.relay_addrs.get(&relay_addr).copied() else {
+        let Some(key) = self.relay_addrs.get(&relay_addr).copied() else {
             return;
         };
         let Some(mut packets) = self.pending_packets.remove(&(relay_addr, peer_addr)) else {
             return;
         };
-        let Some(managed_client) = self.clients.get_mut(&four_tuple) else {
+        let Some(managed_client) = self.clients.get_mut(&key) else {
             return;
         };
 
@@ -856,13 +866,13 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
         let relay_addr = msg.transport.local_addr;
         let peer_addr = msg.transport.peer_addr;
 
-        let Some(four_tuple) = self.relay_addrs.get(&relay_addr).copied() else {
+        let Some(key) = self.relay_addrs.get(&relay_addr).copied() else {
             return Err(Error::Other(format!(
                 "unknown relay local address {} for outbound packet",
                 relay_addr
             )));
         };
-        let Some(managed_client) = self.clients.get_mut(&four_tuple) else {
+        let Some(managed_client) = self.clients.get_mut(&key) else {
             return Err(Error::Other(format!(
                 "missing TURN client for relay local address {}",
                 relay_addr
@@ -916,10 +926,10 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
 
     fn handle_event(&mut self, evt: RTCTurnRelayEventIn) -> Result<()> {
         match evt {
-            RTCTurnRelayEventIn::SocketWriteFailure(four_tuple) => {
+            RTCTurnRelayEventIn::SocketWriteFailure(key) => {
                 // The socket is already unusable, so a Refresh(0) could not be delivered; the
                 // server reclaims this allocation when its lifetime expires.
-                self.remove_client(four_tuple, false);
+                self.remove_client(key, false);
                 self.maybe_emit_gathering_complete();
             }
         }
@@ -927,15 +937,15 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
     }
 
     fn poll_event(&mut self) -> Option<Self::Eout> {
-        let keys: Vec<FourTuple> = self.clients.keys().copied().collect();
-        for four_tuple in keys {
+        let keys: Vec<FiveTuple> = self.clients.keys().copied().collect();
+        for key in keys {
             let mut gathered_complete = false;
             let mut local_candidate = None;
             let mut pending_flush: Vec<(SocketAddr, SocketAddr)> = vec![];
             let mut pending_drop: Vec<(SocketAddr, SocketAddr)> = vec![];
             let mut read_msgs: Vec<TaggedBytesMut> = vec![];
 
-            if let Some(managed_client) = self.clients.get_mut(&four_tuple) {
+            if let Some(managed_client) = self.clients.get_mut(&key) {
                 while let Some(event) = managed_client.client.poll_event() {
                     match event {
                         TurnEvent::AllocateResponse(tid, relay_addr)
@@ -943,7 +953,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                         {
                             managed_client.relay_addr = Some(relay_addr);
                             managed_client.gather_finished = true;
-                            self.relay_addrs.insert(relay_addr, four_tuple);
+                            self.relay_addrs.insert(relay_addr, key);
                             local_candidate = Some(Self::build_local_candidate(
                                 relay_addr,
                                 managed_client.local_addr,
@@ -956,7 +966,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                         {
                             error!(
                                 "TURN allocation failed from {} to {}: {}",
-                                four_tuple.local_addr, four_tuple.peer_addr, err
+                                key.local_addr, key.peer_addr, err
                             );
                             managed_client.gather_finished = true;
                             gathered_complete = true;
@@ -1056,7 +1066,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
     }
 
     fn close(&mut self) -> Result<()> {
-        let keys: Vec<FourTuple> = self.clients.keys().copied().collect();
+        let keys: Vec<FiveTuple> = self.clients.keys().copied().collect();
         for key in keys {
             self.remove_client(key, true);
         }
@@ -1858,6 +1868,38 @@ mod tests {
         });
     }
 
+    #[test]
+    fn turn_clients_sharing_endpoints_route_and_retire_independently() {
+        futures::executor::block_on(async {
+            let tuple = tcp_tuple();
+            let mut relayer = tcp_relayer(&format!("turn:{}?transport=tcp", turn_server()));
+            relayer.ice_servers[0]
+                .urls
+                .push(format!("turn:{}?transport=udp", turn_server()));
+            relayer.local_addrs = vec![tuple.local_addr];
+            relayer.gather().await.unwrap();
+            let id = connect_id(&mut relayer);
+            assert_eq!(
+                relayer.on_tcp_connected(id, Ok(tuple)).unwrap(),
+                Some(tuple)
+            );
+            assert_eq!(relayer.clients.len(), 2);
+            let mut packet = tagged(tuple.local_addr, tuple.peer_addr, &[0x40, 0, 0, 0]);
+            let udp = FiveTuple::from(&packet.transport);
+            assert_eq!(relayer.matching_client_key(&packet), Some(udp));
+            packet.transport.transport_protocol = TransportProtocol::TCP;
+            let tcp = FiveTuple::from(&packet.transport);
+            assert_eq!(relayer.matching_client_key(&packet), Some(tcp));
+            relayer
+                .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(tcp))
+                .unwrap();
+            assert_eq!(relayer.take_released_tcp_streams(), vec![tuple]);
+            assert!(!relayer.is_turn_message(&packet));
+            packet.transport.transport_protocol = TransportProtocol::UDP;
+            assert_eq!(relayer.matching_client_key(&packet), Some(udp));
+        });
+    }
+
     /// The same four-tuple over UDP is not the TCP client's traffic.
     #[test]
     fn udp_traffic_never_routes_to_a_tcp_client() {
@@ -2014,7 +2056,8 @@ mod tests {
             while relayer.poll_write().is_some() {}
 
             // What remove_client queues for a live allocation: one message, on this connection.
-            let refresh = tagged(tcp_tuple().local_addr, turn_server(), &[0x00, 0x04]);
+            let mut refresh = tagged(tcp_tuple().local_addr, turn_server(), &[0x00, 0x04]);
+            refresh.transport.transport_protocol = TransportProtocol::TCP;
             relayer.retirement_wouts.push_back(refresh);
             relayer.update_configuration(vec![], RTCIceTransportPolicy::All);
 

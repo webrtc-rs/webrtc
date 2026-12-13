@@ -45,7 +45,7 @@ use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtc::sansio::Protocol;
 use rtc::shared::error::{Error, Result};
 use rtc::shared::ifaces::ifaces;
-use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
+use rtc::shared::{FiveTuple, FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use rtc::{rtcp, rtp};
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
@@ -2707,19 +2707,19 @@ where
     /// permissions, refreshes) and the packets relayed through it.
     async fn flush_turn_relayer_writes(&mut self) {
         while let Some(msg) = self.turn_relayer.poll_write() {
-            let four_tuple: FourTuple = FourTuple::from(&msg.transport);
+            let key = FiveTuple::from(&msg.transport);
             if let Err(err) = self.handle_write(msg).await {
                 error!(
                     "Failed to write packet to {:?} from {:?}: {}",
-                    four_tuple.peer_addr, four_tuple.local_addr, err
+                    key.peer_addr, key.local_addr, err
                 );
                 if let Err(err) = self
                     .turn_relayer
-                    .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(four_tuple))
+                    .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(key))
                 {
                     error!(
                         "Failed to handle event in turn_relayer to {:?} from {:?}: {}",
-                        four_tuple.peer_addr, four_tuple.local_addr, err
+                        key.peer_addr, key.local_addr, err
                     );
                 }
             }
@@ -2868,9 +2868,13 @@ where
         // TURN connections: a loss ends the client using it, and a client the relayer let go
         // of gives its connection back. Before 2.b, so what follows is handled in this pass.
         for four_tuple in self.tcp_transport.take_closed_turn_streams() {
-            if let Err(err) = self
-                .turn_relayer
-                .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(four_tuple))
+            if let Err(err) =
+                self.turn_relayer
+                    .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(FiveTuple {
+                        local_addr: four_tuple.local_addr,
+                        peer_addr: four_tuple.peer_addr,
+                        transport_protocol: TransportProtocol::TCP,
+                    }))
             {
                 error!("TURN relayer could not drop {:?}: {}", four_tuple, err);
             }
