@@ -144,7 +144,7 @@ impl Default for HandshakeConfig {
 }
 
 impl HandshakeConfig {
-    pub(crate) fn get_certificate(&self, server_name: &str) -> Result<Certificate> {
+    pub(crate) fn get_certificate(&self, server_name: &str) -> Result<&Certificate> {
         //TODO
         /*if self.name_to_certificate.is_empty() {
             let mut name_to_certificate = HashMap::new();
@@ -181,18 +181,18 @@ impl HandshakeConfig {
 
         if self.local_certificates.len() == 1 {
             // There's only one choice, so no point doing any work.
-            return Ok(self.local_certificates[0].clone());
+            return Ok(&self.local_certificates[0]);
         }
 
         if server_name.is_empty() {
-            return Ok(self.local_certificates[0].clone());
+            return Ok(&self.local_certificates[0]);
         }
 
         let lower = server_name.to_lowercase();
         let name = lower.trim_end_matches('.');
 
         if let Some(cert) = self.name_to_certificate.get(name) {
-            return Ok(cert.clone());
+            return Ok(cert);
         }
 
         // try replacing labels in the name with wildcards until we get a
@@ -202,12 +202,12 @@ impl HandshakeConfig {
             labels[i] = "*";
             let candidate = labels.join(".");
             if let Some(cert) = self.name_to_certificate.get(&candidate) {
-                return Ok(cert.clone());
+                return Ok(cert);
             }
         }
 
         // If nothing matches, return the first certificate.
-        Ok(self.local_certificates[0].clone())
+        Ok(&self.local_certificates[0])
     }
 }
 

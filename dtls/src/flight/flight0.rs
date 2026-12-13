@@ -18,6 +18,28 @@ use crate::*;
 #[derive(Debug, PartialEq)]
 pub(crate) struct Flight0;
 
+fn select_server_cipher_suite(
+    cfg: &HandshakeConfig,
+    offered: &[CipherSuiteId],
+) -> Result<Box<dyn CipherSuite + Send + Sync>, Error> {
+    let certificate_type = if cfg.local_psk_callback.is_some() {
+        None
+    } else {
+        // Use the same certificate that Flight4 uses for ServerKeyExchange.
+        Some(cfg.get_certificate(&cfg.server_name)?.certificate_type())
+    };
+
+    offered
+        .iter()
+        .filter(|id| cfg.local_cipher_suites.contains(id))
+        .filter_map(|&id| cipher_suite_for_id(id).ok())
+        .find(|suite| match certificate_type {
+            Some(required) => suite.certificate_type() == required,
+            None => suite.is_psk(),
+        })
+        .ok_or(Error::ErrCipherSuiteNoIntersection)
+}
+
 impl fmt::Display for Flight0 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Flight 0")
@@ -78,27 +100,24 @@ impl Flight for Flight0 {
 
             state.remote_random = client_hello.random.clone();
 
-            if let Ok(id) =
-                find_matching_cipher_suite(&client_hello.cipher_suites, &cfg.local_cipher_suites)
-            {
-                if let Ok(cipher_suite) = cipher_suite_for_id(id) {
-                    log::debug!(
-                        "[handshake:{}] use cipher suite: {}",
-                        srv_cli_str(state.is_client),
-                        cipher_suite.to_string()
-                    );
-                    let mut cs = state.cipher_suite.lock().await;
-                    *cs = Some(cipher_suite);
-                }
-            } else {
-                return Err((
-                    Some(Alert {
-                        alert_level: AlertLevel::Fatal,
-                        alert_description: AlertDescription::InsufficientSecurity,
-                    }),
-                    Some(Error::ErrCipherSuiteNoIntersection),
-                ));
-            }
+            // RFC 5246 section 7.4.1.3: with no acceptable cipher suite,
+            // return a handshake_failure alert.
+            let cipher_suite = select_server_cipher_suite(cfg, &client_hello.cipher_suites)
+                .map_err(|error| {
+                    (
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::HandshakeFailure,
+                        }),
+                        Some(error),
+                    )
+                })?;
+            log::debug!(
+                "[handshake:{}] use cipher suite: {}",
+                srv_cli_str(state.is_client),
+                cipher_suite.to_string()
+            );
+            *state.cipher_suite.lock().await = Some(cipher_suite);
 
             for extension in &client_hello.extensions {
                 match extension {

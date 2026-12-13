@@ -94,6 +94,27 @@ impl Flight for Flight2 {
                 ));
             }
 
+            // Flight 0 chose the cipher suite from the first ClientHello, which
+            // no cookie vouched for. The second must repeat it apart from the
+            // cookie (RFC 6347 section 4.2.1), so it must still offer that suite.
+            let chosen = state
+                .cipher_suite
+                .lock()
+                .await
+                .as_ref()
+                .map(|suite| suite.id());
+            if let Some(chosen) = chosen {
+                if !client_hello.cipher_suites.contains(&chosen) {
+                    return Err((
+                        Some(Alert {
+                            alert_level: AlertLevel::Fatal,
+                            alert_description: AlertDescription::HandshakeFailure,
+                        }),
+                        Some(Error::ErrCipherSuiteNoIntersection),
+                    ));
+                }
+            }
+
             Ok(Box::new(Flight4 {}))
         } else {
             Err((
