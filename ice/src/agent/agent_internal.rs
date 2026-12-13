@@ -991,7 +991,28 @@ impl AgentInternal {
 
         if let Some(rc) = remote_candidate {
             rc.seen(false);
+            self.seen_remote_address(local.network_type(), remote).await;
         }
+    }
+
+    /// Records traffic from `addr` on every remote candidate at that address, and returns
+    /// whether there is one. `find_remote_candidate` credits a signaled candidate over a
+    /// peer-reflexive one at the same address, but a pair using the peer-reflexive one may
+    /// already be selected, and its liveness is judged by its own remote candidate. Both name
+    /// the same transport address, so both are refreshed.
+    async fn seen_remote_address(&self, network_type: NetworkType, addr: SocketAddr) -> bool {
+        let (ip, port) = (addr.ip().to_string(), addr.port());
+        let remote_candidates = self.remote_candidates.lock().await;
+        let mut found = false;
+        if let Some(cands) = remote_candidates.get(&network_type) {
+            for c in cands {
+                if c.address() == ip && c.port() == port {
+                    c.seen(false);
+                    found = true;
+                }
+            }
+        }
+        found
     }
 
     /// Processes non STUN traffic from a remote candidate, and returns true if it is an actual
@@ -1001,12 +1022,7 @@ impl AgentInternal {
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: SocketAddr,
     ) -> bool {
-        self.find_remote_candidate(local.network_type(), remote)
-            .await
-            .is_some_and(|remote_candidate| {
-                remote_candidate.seen(false);
-                true
-            })
+        self.seen_remote_address(local.network_type(), remote).await
     }
 
     /// Sets the credentials of the remote agent.

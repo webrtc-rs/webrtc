@@ -401,6 +401,85 @@ async fn test_signaled_candidate_wins_over_peer_reflexive_at_same_address() -> R
     Ok(())
 }
 
+/// When signaling is slower than `prflx_acceptance_min_wait`, a pair using the peer-reflexive
+/// candidate is selected before the signaled candidate for the same address arrives. Traffic
+/// from that address is then credited to the signaled candidate, but the selected pair must
+/// stay alive: its liveness is judged by its own remote candidate.
+#[tokio::test]
+async fn test_selected_peer_reflexive_pair_stays_alive_after_signaled_candidate() -> Result<()> {
+    let a = Agent::new(AgentConfig {
+        disconnected_timeout: Some(Duration::from_millis(200)),
+        ..Default::default()
+    })
+    .await?;
+    let addr = SocketAddr::from_str("172.17.0.3:999")?;
+    let base_config = |address: &str, port: u16| CandidateBaseConfig {
+        network: "udp".to_owned(),
+        address: address.to_owned(),
+        port,
+        component: 1,
+        ..Default::default()
+    };
+    let local: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: base_config("192.168.0.2", 777),
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    let prflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidatePeerReflexiveConfig {
+            base_config: base_config("172.17.0.3", 999),
+            rel_addr: "".to_owned(),
+            rel_port: 0,
+        }
+        .new_candidate_peer_reflexive()?,
+    );
+    a.internal.add_remote_candidate(&prflx).await;
+    assert!(a.internal.validate_non_stun_traffic(&local, addr).await);
+    a.internal
+        .set_selected_pair(Some(Arc::new(CandidatePair::new(
+            Arc::clone(&local),
+            Arc::clone(&prflx),
+            true,
+        ))))
+        .await;
+
+    let host: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: base_config("172.17.0.3", 999),
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    a.internal.add_remote_candidate(&host).await;
+
+    // Traffic keeps arriving for twice the disconnected timeout.
+    for _ in 0..20 {
+        assert!(a.internal.validate_non_stun_traffic(&local, addr).await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    a.internal.validate_selected_pair().await;
+    assert_eq!(
+        a.internal.connection_state.load(Ordering::SeqCst),
+        ConnectionState::Connected as u8,
+        "the selected pair was declared disconnected while its address kept sending"
+    );
+    for candidate in [&prflx, &host] {
+        let since = SystemTime::now()
+            .duration_since(candidate.last_received())
+            .unwrap_or_default();
+        assert!(
+            since < Duration::from_millis(200),
+            "{} last seen {since:?} ago",
+            candidate.candidate_type()
+        );
+    }
+
+    a.close().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_handle_peer_reflexive_unknown_remote() -> Result<()> {
     let a = Agent::new(AgentConfig::default()).await?;
