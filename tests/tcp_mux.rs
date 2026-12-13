@@ -78,9 +78,8 @@ struct TestPeer {
     dc: Option<Arc<dyn DataChannel>>,
 }
 
-/// Build a peer restricted to ICE-TCP. `mux == Some` rides the shared listener (the server
-/// role, passive candidates only from the mux port); `None` gets a per-connection listener
-/// (the client role, which actively dials the server's passive candidate).
+/// Build an ICE-TCP-only peer with a shared or dedicated listener.
+/// Both configurations can dial a remote passive candidate.
 async fn build_peer(
     mux: Option<&Arc<TCPMuxDefault>>,
     echo: bool,
@@ -621,6 +620,24 @@ fn restart_preserves_the_selected_stream_while_rebinding() {
         server.pc.close().await?;
         client.pc.close().await?;
         mux.close();
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+/// With no per-peer listener on either side, at least one muxed peer must dial.
+#[test]
+fn both_peers_mux_tcp_only() {
+    block_on(async {
+        let server_mux =
+            TCPMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
+        let client_mux =
+            TCPMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
+        let mut server = build_peer(Some(&server_mux), true, false).await?;
+        let mut client = build_peer(Some(&client_mux), false, true).await?;
+        exercise_pair(&mut server, &mut client, server_mux.local_addr()?.port()).await?;
+        server.pc.close().await?;
+        client.pc.close().await?;
         Ok::<(), anyhow::Error>(())
     })
     .unwrap();

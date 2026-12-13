@@ -2414,11 +2414,15 @@ where
         }
     }
 
-    /// Dials a passive address the remote offered, unless that would achieve nothing: without a
-    /// TCP listener there is no local TCP candidate to pair it with, and a second stream to an
-    /// address that has one only makes it ambiguous which of them the packets go out on.
+    /// A shared listener supplies local TCP candidates too. Active checks still
+    /// need an outbound stream to the remote passive candidate (RFC 6544 §7.1).
     fn dial_tcp_passive(&mut self, addr: SocketAddr) {
-        if self.tcp_transport.listener_count() == 0 || self.tcp_transport.has_stream_to(addr) {
+        let has_listener = self.tcp_transport.listener_count() > 0
+            || self
+                .tcp_mux_conn
+                .as_ref()
+                .is_some_and(|(_, conn)| !conn.is_closed());
+        if !has_listener || self.tcp_transport.has_stream_to(addr) {
             trace!("Not dialing {addr}: no TCP listener, or already connected");
             return;
         }
