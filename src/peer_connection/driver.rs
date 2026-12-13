@@ -919,8 +919,12 @@ where
         mux.add_ufrag(handle, &ufrag, &pwd)?;
         let old = self.mux_active_ufrag.replace(ufrag);
         if let Some(old) = old {
-            self.mux_ufrag_expiry
-                .push_back((self.inner.runtime.now() + mux.ufrag_grace(), old));
+            // Custom muxes may choose a different grace period on each restart.
+            let deadline = self.inner.runtime.now() + mux.ufrag_grace();
+            let index = self
+                .mux_ufrag_expiry
+                .partition_point(|(at, _)| *at <= deadline);
+            self.mux_ufrag_expiry.insert(index, (deadline, old));
         }
         Ok(())
     }
@@ -2690,7 +2694,8 @@ where
         let stun_timeout = self.stun_gatherer.poll_timeout();
         let turn_timeout = self.turn_relayer.poll_timeout();
 
-        [core_timeout, stun_timeout, turn_timeout]
+        let mux_timeout = self.mux_ufrag_expiry.front().map(|(at, _)| *at);
+        [core_timeout, stun_timeout, turn_timeout, mux_timeout]
             .into_iter()
             .flatten()
             .min()
@@ -2844,6 +2849,62 @@ mod tests {
     use super::*;
     use crate::data_channel::RTCDataChannelMessage;
     use crate::runtime::channel;
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn mux_ufrag_expiry_schedules_its_own_wakeup() {
+        use crate::peer_connection::{new_test_peer_connection, transport::udp_mux::UDPMuxDefault};
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let (inner, _events) = new_test_peer_connection().await;
+            let provider = rtc::crypto::default_provider().unwrap();
+            let mux = UDPMuxDefault::new(
+                inner.runtime.clone(),
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                provider.clone(),
+            )
+            .unwrap();
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                Some(mux.clone()),
+                None,
+                MulticastDNS::default(),
+                vec![],
+                RTCIceTransportPolicy::All,
+                provider,
+                false,
+                None,
+            );
+            let (handle, socket) = mux.register_conn().unwrap();
+            driver.mux_conn = Some((handle, socket));
+            mux.add_ufrag(handle, "previous", "previousPassword123456")
+                .unwrap();
+            mux.add_ufrag(handle, "current", "currentPassword1234567")
+                .unwrap();
+            driver.mux_active_ufrag = Some("current".into());
+            let unrelated = driver.poll_timeout().await;
+            let deadline = unrelated - Duration::from_millis(1);
+            driver
+                .mux_ufrag_expiry
+                .push_back((deadline, "previous".into()));
+            assert_eq!(driver.poll_timeout().await, deadline);
+            driver.expire_mux_ufrags(deadline - Duration::from_nanos(1));
+            assert!(
+                mux.add_ufrag(handle, "previous", "previousPassword123456")
+                    .is_err()
+            );
+            driver.expire_mux_ufrags(deadline);
+            mux.add_ufrag(handle, "previous", "previousPassword123456")
+                .unwrap();
+            assert!(
+                mux.add_ufrag(handle, "current", "currentPassword1234567")
+                    .is_err()
+            );
+            assert!(driver.poll_timeout().await >= unrelated);
+        }));
+    }
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     #[test]
