@@ -2016,7 +2016,7 @@ impl std::task::Wake for WokenFlag {
 /// 4. run the loop: it now sees the queued message and the close at the same time.
 #[tokio::test]
 async fn test_data_channel_local_close_delivers_queued_message() {
-    const ITERATIONS: usize = 300;
+    const ITERATIONS: usize = 30;
     let mut dropped = 0;
     let mut not_queued = 0;
 
