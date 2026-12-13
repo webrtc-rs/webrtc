@@ -324,3 +324,78 @@ async fn test_read_shutdown_keeps_only_drainable_messages() -> Result<()> {
     assert_eq!(s.get_num_bytes_in_reassembly_queue().await, 0);
     Ok(())
 }
+
+// Poll exactly once while the targeted lock is held, then cancel the shutdown.
+async fn cancel_pending_shutdown(s: &Stream, how: Shutdown) {
+    let mut shutdown = Box::pin(s.shutdown(how));
+    std::future::poll_fn(|cx| {
+        assert!(shutdown.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_retry_shutdown_during_receive_cleanup() -> Result<()> {
+    for how in [Shutdown::Read, Shutdown::Both] {
+        let s = create_test_stream();
+        s.state
+            .store(AssociationState::Established as u8, Ordering::SeqCst);
+        s.handle_data(ChunkPayloadData {
+            ending_fragment: false,
+            ..ordered_chunk(0)
+        })
+        .await;
+
+        let queue = s.reassembly_queue.lock().await;
+        cancel_pending_shutdown(&s, how).await;
+        drop(queue);
+
+        s.shutdown(how).await?;
+        assert_eq!(s.get_num_bytes_in_reassembly_queue().await, 0);
+        assert_eq!(s.pending_queue.len(), usize::from(how == Shutdown::Both));
+        s.shutdown(Shutdown::Both).await?;
+        assert_eq!(s.pending_queue.len(), 1);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_retry_shutdown_during_reset() -> Result<()> {
+    let s = create_test_stream();
+    s.state
+        .store(AssociationState::Established as u8, Ordering::SeqCst);
+    let guard = s.pending_queue.lock_for_test().await;
+    cancel_pending_shutdown(&s, Shutdown::Both).await;
+    assert!(s.pending_queue.is_empty());
+
+    // Force both retries to wait on the queue before either can insert the marker.
+    let (first, second, ()) = tokio::join!(
+        biased;
+        s.shutdown(Shutdown::Both),
+        s.shutdown(Shutdown::Both),
+        async { drop(guard) }
+    );
+    first?;
+    second?;
+    assert_eq!(s.pending_queue.len(), 1);
+    let reset = s.pending_queue.peek().unwrap();
+    assert_eq!(reset.stream_identifier, s.stream_identifier());
+    assert!(reset.user_data.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_retry_shutdown_after_unregister() -> Result<()> {
+    let s = create_test_stream();
+    s.state
+        .store(AssociationState::Established as u8, Ordering::SeqCst);
+    let guard = s.pending_queue.lock_for_test().await;
+    cancel_pending_shutdown(&s, Shutdown::Both).await;
+    s.on_unregister();
+    drop(guard);
+
+    s.shutdown(Shutdown::Both).await?;
+    assert!(s.pending_queue.is_empty());
+    Ok(())
+}

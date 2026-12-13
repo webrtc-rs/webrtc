@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Allow cancelled stream shutdown to be retried without leaking receive capacity or losing the stream reset. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Release receive window space for incomplete and unreachable messages on local read shutdown. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Register for the read wakeup before checking the reassembly queue and `read_shutdown`; a stream reset landing between the check and the wait was missed (`notify_waiters` stores no permit) and the reader waited forever [#991](https://github.com/webrtc-rs/webrtc/pull/991)
 * Read data already in the reassembly queue before honouring an incoming stream reset; `read_sctp` returned EOF early and dropped the last message sent before a data channel close [#991](https://github.com/webrtc-rs/webrtc/pull/991)

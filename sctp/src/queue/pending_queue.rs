@@ -62,6 +62,27 @@ impl PendingQueue {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn lock_for_test(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.semaphore_lock.lock().await
+    }
+
+    /// Queue a zero-byte reset marker in order with writes. Only claim the
+    /// reset after the last await, so cancellation leaves it retryable.
+    pub(crate) async fn push_reset(&self, stream_identifier: u16, handled: &AtomicBool) {
+        let _sem_lock = self.semaphore_lock.lock().await;
+        if handled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.ordered_queue.write().push_back(ChunkPayloadData {
+            stream_identifier,
+            beginning_fragment: true,
+            ending_fragment: true,
+            ..Default::default()
+        });
+        self.queue_len.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Appends a chunk to the back of the pending queue.
     pub(crate) async fn push(&self, c: ChunkPayloadData) {
         let user_data_len = c.user_data.len();

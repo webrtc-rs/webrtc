@@ -423,11 +423,10 @@ impl RTCDataChannel {
     /// Close Closes the DataChannel. It may be called regardless of whether
     /// the DataChannel object was created by this peer or the remote peer.
     pub async fn close(&self) -> Result<()> {
-        if self.ready_state() == RTCDataChannelState::Closed {
-            return Ok(());
-        }
-
-        self.set_ready_state(RTCDataChannelState::Closing);
+        // The read loop can observe EOF before a cancelled close queues the
+        // SCTP reset. Allow a retry to finish it without reopening the channel.
+        self.ready_state
+            .fetch_max(RTCDataChannelState::Closing as u8, Ordering::SeqCst);
 
         let data_channel = self.data_channel.lock().await;
         if let Some(dc) = &*data_channel {

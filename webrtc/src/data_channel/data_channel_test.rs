@@ -2116,6 +2116,8 @@ async fn test_data_channel_local_close_delivers_queued_message() {
             .await
             .expect("on_close did not run");
 
+        rdc.close().await.unwrap();
+        assert_eq!(rdc.ready_state(), RTCDataChannelState::Closed);
         let events = events.lock().unwrap().clone();
         let expected: &[&str] = if include_empty {
             &["text:", "binary:", "binary:last", "close"]

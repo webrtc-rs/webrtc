@@ -74,6 +74,8 @@ pub struct Stream {
     pub(crate) read_notifier: Notify,
     pub(crate) read_shutdown: AtomicBool,
     pub(crate) write_shutdown: AtomicBool,
+    // The reset was queued locally or the association retired this stream.
+    reset_handled: AtomicBool,
     pub(crate) unordered: AtomicBool,
     pub(crate) reliability_type: AtomicU8, //ReliabilityType,
     pub(crate) reliability_value: AtomicU32,
@@ -134,6 +136,7 @@ impl Stream {
             read_notifier: Notify::new(),
             read_shutdown: AtomicBool::new(false),
             write_shutdown: AtomicBool::new(false),
+            reset_handled: AtomicBool::new(false),
             unordered: AtomicBool::new(false),
             reliability_type: AtomicU8::new(0), //ReliabilityType::Reliable,
             reliability_value: AtomicU32::new(0),
@@ -404,33 +407,43 @@ impl Stream {
     /// shut-down read half first return the messages that were already readable, then end of
     /// stream (see [`Stream::read_sctp`]).
     ///
-    /// Resets the stream when both halves of this stream are shutdown.
+    /// Resets the stream when both halves are shut down. If cancelled, calling
+    /// shutdown again with the same argument completes any unfinished work.
     pub async fn shutdown(&self, how: Shutdown) -> Result<()> {
-        if self.read_shutdown.load(Ordering::SeqCst) && self.write_shutdown.load(Ordering::SeqCst) {
+        if self.reset_handled.load(Ordering::SeqCst) {
             return Ok(());
         }
 
-        if how == Shutdown::Write || how == Shutdown::Both {
+        if matches!(how, Shutdown::Read | Shutdown::Both)
+            && !self.read_shutdown.load(Ordering::SeqCst)
+        {
+            // Commit the shutdown and cleanup together, after the cancellable wait.
+            let mut queue = self.reassembly_queue.lock().await;
+            if !self.read_shutdown.swap(true, Ordering::SeqCst) {
+                queue.discard_unreadable();
+                self.read_notifier.notify_waiters();
+            }
+        }
+        if matches!(how, Shutdown::Write | Shutdown::Both) {
             self.write_shutdown.store(true, Ordering::SeqCst);
         }
 
-        if (how == Shutdown::Read || how == Shutdown::Both)
-            && !self.read_shutdown.swap(true, Ordering::SeqCst)
+        if self.read_shutdown.load(Ordering::SeqCst)
+            && self.write_shutdown.load(Ordering::SeqCst)
+            && !self.reset_handled.load(Ordering::SeqCst)
         {
-            self.read_notifier.notify_waiters();
-            self.reassembly_queue.lock().await.discard_unreadable();
+            self.send_reset_request().await?;
         }
-
-        if how == Shutdown::Both
-            || (self.read_shutdown.load(Ordering::SeqCst)
-                && self.write_shutdown.load(Ordering::SeqCst))
-        {
-            // Reset the stream
-            // https://tools.ietf.org/html/rfc6525
-            self.send_reset_request(self.stream_identifier).await?;
-        }
-
         Ok(())
+    }
+
+    pub(crate) fn on_unregister(&self) {
+        // A delayed retry must not reset a new stream reusing this identifier.
+        self.reset_handled.store(true, Ordering::SeqCst);
+        if !self.read_shutdown.swap(true, Ordering::SeqCst) {
+            self.read_notifier.notify_waiters();
+        }
+        self.write_shutdown.store(true, Ordering::SeqCst);
     }
 
     /// buffered_amount returns the number of bytes of data currently queued to be sent over this stream.
@@ -530,24 +543,14 @@ impl Stream {
         Ok(())
     }
 
-    async fn send_reset_request(&self, stream_identifier: u16) -> Result<()> {
-        let state = self.get_state();
-        if state != AssociationState::Established {
+    async fn send_reset_request(&self) -> Result<()> {
+        if self.get_state() != AssociationState::Established {
             return Err(Error::ErrResetPacketInStateNotExist);
         }
 
-        // Create DATA chunk which only contains valid stream identifier with
-        // nil userData and use it as a EOS from the stream.
-        let c = ChunkPayloadData {
-            stream_identifier,
-            beginning_fragment: true,
-            ending_fragment: true,
-            user_data: Bytes::new(),
-            ..Default::default()
-        };
-
-        self.pending_queue.push(c).await;
-
+        self.pending_queue
+            .push_reset(self.stream_identifier, &self.reset_handled)
+            .await;
         self.awake_write_loop();
         Ok(())
     }
