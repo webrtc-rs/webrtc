@@ -596,16 +596,6 @@ impl UDPMux for UDPMuxDefault {
     }
 
     fn register_conn(&self) -> io::Result<(UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>)> {
-        // The closed check must hold the lock: close() sets the flag *before* draining the
-        // table, so a registration that checked the flag unlocked could slip in behind the
-        // drain and sit in a dead mux, never routed to and never hung up.
-        if self.closed.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "udp mux is closed",
-            ));
-        }
-
         let handle = UDPMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = async_channel::bounded(MUXED_CONN_CHANNEL_CAPACITY);
         let conn = Arc::new(UdpMuxedConn {
@@ -627,10 +617,16 @@ impl UDPMux for UDPMuxDefault {
             me: OnceLock::new(),
         });
         let _ = conn.me.set(Arc::downgrade(&conn));
-        self.conns_by_handle
-            .lock()
-            .unwrap()
-            .insert(handle, conn.clone());
+
+        // Serialize the closed check and insertion with the drain in close().
+        let mut table = self.conns_by_handle.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "udp mux is closed",
+            ));
+        }
+        table.insert(handle, conn.clone());
         Ok((handle, conn))
     }
 
@@ -1674,6 +1670,38 @@ mod tests {
             "the address map stays within the per-connection bound"
         );
         assert!(map_len > 0, "routes are still learnt below the bound");
+    }
+
+    #[test]
+    fn close_rejects_registration_waiting_for_the_handle_table() {
+        let mux = mux();
+        std::thread::scope(|scope| {
+            // Block insertion until close has set its flag. Neither thread can
+            // touch the table yet, so the order in which they resume is immaterial.
+            let table = mux.conns_by_handle.lock().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let registration = scope.spawn(|| mux.register_conn());
+            while mux.next_handle.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let started = mux.next_handle.load(Ordering::Relaxed) != 0;
+            scope.spawn(|| mux.close());
+            while !mux.closed.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let closing = mux.closed.load(Ordering::Acquire);
+            drop(table);
+
+            assert!(
+                started && closing,
+                "timed out coordinating registration and close"
+            );
+            assert!(matches!(
+                registration.join().unwrap(),
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe
+            ));
+        });
+        assert!(mux.conns_by_handle.lock().unwrap().is_empty());
     }
 
     #[test]
