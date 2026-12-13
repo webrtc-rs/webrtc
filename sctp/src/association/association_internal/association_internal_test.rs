@@ -638,3 +638,83 @@ async fn test_assoc_max_message_size_explicit() -> Result<()> {
 
     Ok(())
 }
+
+/// `unregister_stream` (a peer's stream reset) wakes readers with `notify_waiters`, which stores
+/// no permit. The hook lands the reset exactly between `read_sctp`'s empty-queue/shutdown check
+/// and its wait. Unless the reader registers for the wakeup before the check, it misses it and
+/// waits forever (bounded here by the timeout).
+#[tokio::test]
+async fn test_stream_reset_between_check_and_wait_wakes_reader() -> Result<()> {
+    const SI: u16 = 1;
+    const ITERATIONS: usize = 300;
+
+    for i in 0..ITERATIONS {
+        let mut a = create_association_internal(Config {
+            net_conn: Arc::new(DumbConn {}),
+            max_receive_buffer_size: 0,
+            max_message_size: 0,
+            mtu: 0,
+            name: "client".to_owned(),
+            local_port: 5000,
+            remote_port: 5000,
+        });
+        let s = a.create_stream(SI, false).expect("create stream");
+        let a = Arc::new(std::sync::Mutex::new(a));
+
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let a = Arc::clone(&a);
+            let fired = Arc::clone(&fired);
+            *s.read_wait_hook.lock().unwrap() = Some(Box::new(move || {
+                if !fired.swap(true, Ordering::SeqCst) {
+                    a.lock().unwrap().unregister_stream(SI);
+                }
+            }));
+        }
+
+        let mut buf = vec![0u8; 64];
+        let res =
+            tokio::time::timeout(std::time::Duration::from_secs(2), s.read_sctp(&mut buf)).await;
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "hook did not run (iteration {i})"
+        );
+        let (n, ppi) =
+            res.unwrap_or_else(|_| panic!("reader missed the reset wakeup (iteration {i})"))?;
+        assert_eq!((n, ppi), (0, PayloadProtocolIdentifier::Unknown));
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_shutdown_releases_receive_window() {
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 1024,
+        max_message_size: 0,
+        mtu: 0,
+        name: "client".to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    });
+    let s = a.create_stream(1, false).unwrap();
+    let original = a.get_my_receiver_window_credit().await;
+    s.handle_data(ChunkPayloadData {
+        stream_identifier: 1,
+        tsn: 1,
+        stream_sequence_number: 0,
+        beginning_fragment: true,
+        ending_fragment: false,
+        user_data: bytes::Bytes::from(vec![1; 1024]),
+        payload_type: PayloadProtocolIdentifier::Binary,
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(a.get_my_receiver_window_credit().await, 0);
+    s.shutdown(std::net::Shutdown::Read).await.unwrap();
+    assert_eq!(a.get_my_receiver_window_credit().await, original);
+    assert_eq!(s.read(&mut [0; 1024]).await.unwrap(), 0);
+    s.handle_forward_tsn_for_ordered(0).await;
+    assert_eq!(a.get_my_receiver_window_credit().await, original);
+}

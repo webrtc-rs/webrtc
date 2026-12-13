@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Add `DataChannel::read_message` to distinguish empty messages from EOF. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Remove builder pattern from `data_channel::Config` [#411](https://github.com/webrtc-rs/webrtc/pull/411).
 
 ## v0.7.0

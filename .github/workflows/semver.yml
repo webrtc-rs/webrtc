@@ -1,0 +1,35 @@
+name: SemVer Check
+
+on:
+  push:
+    branches: [ v0.17.x ]
+  pull_request:
+    branches: [ v0.17.x ]
+
+permissions:
+  contents: read
+
+jobs:
+  semver:
+    name: Check SemVer (${{ matrix.features }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features: [ default-features, all-features ]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # The baseline commit must be available locally.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run cargo-semver-checks
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          # Compare against this maintenance line, even after newer releases.
+          baseline-rev: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # Allow compatible additions, but reject breaking changes even on a version bump.
+          release-type: minor
+          feature-group: ${{ matrix.features }}
