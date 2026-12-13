@@ -200,6 +200,10 @@ fn build_turn_allocate_success(
             ip: relay_addr.ip(),
             port: relay_addr.port(),
         }),
+        Box::new(rtc::stun::xoraddr::XorMappedAddress {
+            ip: "192.0.2.88".parse().unwrap(),
+            port: 47888,
+        }),
         Box::new(Lifetime(Duration::from_secs(600))),
     ])
     .expect("failed to build TURN allocate success response");
@@ -641,6 +645,9 @@ fn test_turn_relay_gathering_with_mock_turn_server() {
             gathered
         );
 
+        let sdp = pc.local_description().await.unwrap().sdp;
+        assert!(sdp.contains("typ relay raddr 0.0.0.0 rport 9"));
+        pc.close().await.unwrap();
         turn_task.abort();
     });
 }
@@ -1008,19 +1015,19 @@ async fn run_mock_tcp_turn_server(
     }
 }
 
-/// A relay-only peer connection given `ice_servers`; returns what it gathered once gathering
-/// completes, or panics if it does not within `wait`.
-async fn gather_relay_only(
+/// Gather candidates and return the signaled SDP as well as the candidate types.
+async fn gather_with_policy(
     ice_servers: Vec<RTCIceServer>,
+    policy: RTCIceTransportPolicy,
     wait: Duration,
-) -> Vec<RTCIceCandidateType> {
+) -> (Vec<RTCIceCandidateType>, String) {
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_default_codecs()
         .expect("Failed to register codecs");
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(ice_servers)
-        .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
+        .with_ice_transport_policy(policy)
         .build();
     let candidates = Arc::new(Mutex::new(Vec::new()));
     let (gathering_tx, mut gathering_rx) = channel(8);
@@ -1045,8 +1052,9 @@ async fn gather_relay_only(
         .await
         .expect("Timed out waiting for relay gathering to complete");
     let gathered = candidates.lock().await.clone();
+    let sdp = pc.local_description().await.unwrap().sdp;
     let _ = pc.close().await;
-    gathered
+    (gathered, sdp)
 }
 
 /// webrtc#848: a relay candidate gathered through a TURN server reached over TCP, with the
@@ -1054,52 +1062,61 @@ async fn gather_relay_only(
 #[test]
 fn test_turn_relay_gathering_over_tcp_with_mock_turn_server() {
     block_on(async {
-        let runtime = runtime();
-        let std_listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind mock TURN server");
-        let turn_addr = std_listener.local_addr().unwrap();
-        let listener = runtime
-            .wrap_tcp_listener(std_listener)
-            .expect("failed to wrap mock TURN listener");
-        let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
-        let (requested_tx, mut requested_rx) = channel(8);
-        let turn_task = runtime.spawn(Box::pin(run_mock_tcp_turn_server(
-            listener,
-            relay_addr,
-            "pass",
-            requested_tx,
-        )));
+        for policy in [RTCIceTransportPolicy::Relay, RTCIceTransportPolicy::All] {
+            let runtime = runtime();
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("failed to bind mock TURN server");
+            let turn_addr = std_listener.local_addr().unwrap();
+            let listener = runtime
+                .wrap_tcp_listener(std_listener)
+                .expect("failed to wrap mock TURN listener");
+            let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
+            let (requested_tx, mut requested_rx) = channel(8);
+            let turn_task = runtime.spawn(Box::pin(run_mock_tcp_turn_server(
+                listener,
+                relay_addr,
+                "pass",
+                requested_tx,
+            )));
 
-        let gathered = gather_relay_only(
-            vec![RTCIceServer {
-                urls: vec![format!("turn:{}?transport=tcp", turn_addr)],
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            }],
-            Duration::from_secs(5),
-        )
-        .await;
+            let (gathered, sdp) = gather_with_policy(
+                vec![RTCIceServer {
+                    urls: vec![format!("turn:{}?transport=tcp", turn_addr)],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }],
+                policy,
+                Duration::from_secs(5),
+            )
+            .await;
 
-        assert!(
-            gathered.contains(&RTCIceCandidateType::Relay),
-            "Expected a relay candidate over TCP, got {:?}",
-            gathered
-        );
-        assert!(
-            !gathered.contains(&RTCIceCandidateType::Host),
-            "Relay-only policy should not publish host candidates: {:?}",
-            gathered
-        );
-        let requested = timeout(Duration::from_secs(1), requested_rx.recv())
-            .await
-            .expect("the server saw an Allocate")
-            .expect("an Allocate");
-        assert_eq!(
-            requested, 17,
-            "over TCP the relay is still UDP (protocol 17)"
-        );
+            assert!(
+                gathered.contains(&RTCIceCandidateType::Relay),
+                "Expected a relay candidate over TCP, got {:?}",
+                gathered
+            );
+            if policy == RTCIceTransportPolicy::Relay {
+                assert!(sdp.contains("typ relay raddr 0.0.0.0 rport 9"));
+                assert!(!sdp.contains("192.0.2.88"));
+                assert!(
+                    !gathered.contains(&RTCIceCandidateType::Host),
+                    "Relay-only policy should not publish host candidates: {:?}",
+                    gathered
+                );
+            } else {
+                assert!(sdp.contains("typ relay raddr 192.0.2.88 rport 47888"));
+            }
+            let requested = timeout(Duration::from_secs(1), requested_rx.recv())
+                .await
+                .expect("the server saw an Allocate")
+                .expect("an Allocate");
+            assert_eq!(
+                requested, 17,
+                "over TCP the relay is still UDP (protocol 17)"
+            );
 
-        turn_task.abort();
+            turn_task.abort();
+        }
     });
 }
 
@@ -1113,12 +1130,13 @@ fn test_turn_over_tcp_to_a_closed_port_completes_gathering_without_a_relay() {
             .local_addr()
             .unwrap();
 
-        let gathered = gather_relay_only(
+        let (gathered, _) = gather_with_policy(
             vec![RTCIceServer {
                 urls: vec![format!("turn:{}?transport=tcp", closed)],
                 username: "user".to_owned(),
                 credential: "pass".to_owned(),
             }],
+            RTCIceTransportPolicy::Relay,
             Duration::from_secs(5),
         )
         .await;

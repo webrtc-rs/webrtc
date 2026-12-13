@@ -71,7 +71,7 @@ struct ManagedTurnClient {
     client: TurnClient,
     url: String,
     allocate_tid: rtc::stun::message::TransactionId,
-    local_addr: SocketAddr,
+    mapped_addr: Option<SocketAddr>,
     relay_addr: Option<SocketAddr>,
 }
 
@@ -307,7 +307,7 @@ impl RTCTurnRelayer {
                 client,
                 url: pending.url,
                 allocate_tid,
-                local_addr: four_tuple.local_addr,
+                mapped_addr: None,
                 relay_addr: None,
             },
         );
@@ -542,7 +542,7 @@ impl RTCTurnRelayer {
                         client,
                         url: url.to_string(),
                         allocate_tid,
-                        local_addr: *local_addr,
+                        mapped_addr: None,
                         relay_addr: None,
                     },
                 );
@@ -580,7 +580,7 @@ impl RTCTurnRelayer {
                     .push_back(RTCTurnRelayEventOut::LocalIceCandidate(
                         Self::build_local_candidate(
                             relay_addr,
-                            managed_client.local_addr,
+                            managed_client.mapped_addr,
                             &managed_client.url,
                         )?,
                     ));
@@ -592,9 +592,18 @@ impl RTCTurnRelayer {
 
     fn build_local_candidate(
         relay_addr: SocketAddr,
-        local_addr: SocketAddr,
+        mapped_addr: Option<SocketAddr>,
         url: &str,
     ) -> Result<RTCIceCandidateInit> {
+        // RFC 8839 §5.1: a relay's related address is the TURN mapping.
+        // Withhold it using the family-specific placeholder when private or unavailable.
+        let related = mapped_addr.unwrap_or_else(|| {
+            if relay_addr.is_ipv4() {
+                SocketAddr::from(([0; 4], 9))
+            } else {
+                SocketAddr::from(([0; 8], 9))
+            }
+        });
         let candidate = CandidateRelayConfig {
             base_config: CandidateConfig {
                 network: "udp".to_owned(),
@@ -603,8 +612,8 @@ impl RTCTurnRelayer {
                 component: 1,
                 ..Default::default()
             },
-            rel_addr: local_addr.ip().to_string(),
-            rel_port: local_addr.port(),
+            rel_addr: related.ip().to_string(),
+            rel_port: related.port(),
             url: Some(url.to_owned()),
         }
         .new_candidate_relay()?;
@@ -842,6 +851,33 @@ impl RTCTurnRelayer {
     }
 }
 
+// rtc-turn's AllocateResponse event carries only the relayed address. Read the
+// mapping from the same response, excluding unsigned attributes (RFC 8489 §14.5).
+fn allocate_mapping(raw: &[u8]) -> Option<(TransactionId, SocketAddr)> {
+    use rtc::stun::attributes::ATTR_MESSAGE_INTEGRITY;
+    use rtc::stun::message::{Getter, METHOD_ALLOCATE};
+    use rtc::stun::xoraddr::XorMappedAddress;
+
+    let mut response = StunMessage::new();
+    response.raw = raw.to_vec();
+    response.decode().ok()?;
+    if response.typ.method != METHOD_ALLOCATE || response.typ.class != CLASS_SUCCESS_RESPONSE {
+        return None;
+    }
+    let integrity = response
+        .attributes
+        .0
+        .iter()
+        .position(|a| a.typ == ATTR_MESSAGE_INTEGRITY)?;
+    response.attributes.0.truncate(integrity);
+    let mut mapped = XorMappedAddress::default();
+    mapped.get_from(&response).ok()?;
+    Some((
+        response.transaction_id,
+        SocketAddr::new(mapped.ip, mapped.port),
+    ))
+}
+
 impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRelayer {
     type Rout = TaggedBytesMut;
     type Wout = TaggedBytesMut;
@@ -853,7 +889,23 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
         if let Some(client_key) = self.matching_client_key(&msg)
             && let Some(managed_client) = self.clients.get_mut(&client_key)
         {
+            let mapping = if self.ice_gather_policy == RTCIceTransportPolicy::All
+                && managed_client.relay_addr.is_none()
+            {
+                allocate_mapping(&msg.message)
+            } else {
+                None
+            };
             managed_client.client.handle_read(msg)?;
+            // rtc-turn silently ignores invalid signatures and keeps the transaction
+            // pending. Only retain a mapping when the matched transaction was consumed.
+            if let Some((tid, addr)) = mapping
+                // Only the authenticated retry has an integrity key.
+                && tid != managed_client.allocate_tid
+                && !managed_client.client.has_transaction(&tid)
+            {
+                managed_client.mapped_addr = Some(addr);
+            }
         }
         Ok(())
     }
@@ -955,7 +1007,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                             self.relay_addrs.insert(relay_addr, key);
                             local_candidate = Some(Self::build_local_candidate(
                                 relay_addr,
-                                managed_client.local_addr,
+                                managed_client.mapped_addr,
                                 &managed_client.url,
                             ));
                             allocation_finished = true;
@@ -1677,6 +1729,45 @@ mod tests {
                 "there is nothing to offer from a server that said nothing"
             );
         });
+    }
+
+    #[test]
+    fn ignore_a_mapping_after_message_integrity() {
+        let mut response = StunMessage::new();
+        response
+            .build(&[
+                Box::new(TransactionId::new()),
+                Box::new(MessageType::new(
+                    rtc::stun::message::METHOD_ALLOCATE,
+                    CLASS_SUCCESS_RESPONSE,
+                )),
+                Box::new(
+                    rtc::stun::integrity::MessageIntegrity::new_long_term_integrity_with_provider(
+                        "user".into(),
+                        "webrtc.rs".into(),
+                        "pass".into(),
+                        rtc::crypto::default_provider().unwrap().crypto(),
+                    )
+                    .unwrap(),
+                ),
+                Box::new(XorMappedAddress {
+                    ip: "192.0.2.88".parse().unwrap(),
+                    port: 47888,
+                }),
+            ])
+            .unwrap();
+        assert!(allocate_mapping(&response.raw).is_none());
+    }
+
+    #[test]
+    fn withheld_ipv6_mapping_uses_the_ipv6_placeholder() {
+        let candidate = RTCTurnRelayer::build_local_candidate(
+            "[2001:db8::1]:50000".parse().unwrap(),
+            None,
+            "turn:[2001:db8::2]:3478",
+        )
+        .unwrap();
+        assert!(candidate.candidate.contains("typ relay raddr :: rport 9"));
     }
 
     fn tcp_relayer(url: &str) -> RTCTurnRelayer {
