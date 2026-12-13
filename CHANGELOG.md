@@ -24,8 +24,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries, at each gathering phase, so an ICE restart rotates the mux's routing ufrag as
   RFC 8445 §9 requires; the previous ufrag stays routable for a grace period (30 s by
   default). Credentials pinned on the `SettingEngine` are registered at `build`, so a duplicate
-  pinned ufrag fails `build`. `tests/udp_mux.rs` runs two connections on one fixed port end to
-  end, including an ICE restart.
+  pinned ufrag fails `build`. `UDPMuxDefault::new_with_crypto_provider` verifies STUN checks
+  with the application's provider, which a build without a built-in provider requires. A
+  connection whose send finds the shared socket's buffer full is woken when another connection
+  completes a send, since tokio's UDP socket wakes only its most recent waiter.
+  `tests/udp_mux.rs` runs two connections on one fixed port end to end, including an ICE
+  restart.
 - **Crypto provider selection** ([webrtc#839](https://github.com/webrtc-rs/webrtc/issues/839),
   [rtc#128](https://github.com/webrtc-rs/rtc/issues/128)). New `crypto-ring` (default) and `crypto-aws-lc-rs`
   Cargo features forward to `rtc`. They are additive: enabling both compiles both providers and

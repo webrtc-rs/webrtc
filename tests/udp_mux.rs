@@ -240,7 +240,11 @@ fn test_udp_mux_two_connections_share_one_fixed_port() {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket)?;
+        // The explicit-provider constructor, which a build without a built-in provider needs;
+        // every STUN check below is verified with the provider handed in here.
+        let crypto_provider = webrtc::peer_connection::crypto::default_provider()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let mux = UDPMuxDefault::new_with_crypto_provider(runtime(), socket, crypto_provider)?;
         let mux_port = mux.local_addr()?.port();
         log::info!("UDP mux listening on port {mux_port}");
 

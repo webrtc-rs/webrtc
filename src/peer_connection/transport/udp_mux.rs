@@ -40,7 +40,12 @@
 //!   learn or move a peer-address route — only when it is a `BINDING_REQUEST` carrying a
 //!   `MESSAGE-INTEGRITY` that verifies against the connection's ICE password. Anything else
 //!   (forged checks, binding responses/indications, unauthenticated garbage) routes, if at
-//!   all, by peer address alone and never mutates the route table.
+//!   all, by peer address alone and never mutates the route table. A peer that holds valid
+//!   credentials for its *own* connection can still send correctly signed checks from a
+//!   spoofed source address and move another connection's peer-address route onto its own,
+//!   diverting that peer's (encrypted) DTLS/SRTP until the victim's next consent check moves
+//!   it back, within a few seconds. Address routing needs that move for NAT rebinding;
+//!   unmuxed connections, which share nothing, are not exposed to it.
 //! * **Credentials rotate on restart.** The driver learns a connection's ICE credentials from
 //!   its *local description* at each gathering phase — the agent's generated pair is only
 //!   visible there after the first `set_local_description`, which is also the earliest moment
@@ -62,7 +67,9 @@
 //!   (`192.168.1.2:8189`, …), so an inbound datagram must carry its real destination IP to be
 //!   matched to a pair. That comes from `IP_PKTINFO`/`RecvMeta::dst_ip`, available on Linux,
 //!   Windows, macOS and the BSDs; where it is missing, bind the mux to a concrete interface
-//!   address instead of `0.0.0.0`.
+//!   address instead of `0.0.0.0`. A wildcard expands to interfaces of its own family only:
+//!   a mux on `[::]` advertises IPv6 host candidates and no IPv4 ones, even on a dual-stack
+//!   socket. Bind `0.0.0.0` for IPv4, or run one mux per family.
 //! * **One peer address, one connection.** The peer-address route table is keyed by the peer's
 //!   `ip:port` alone, so a single remote address cannot serve two connections: STUN checks are
 //!   still separated by ufrag, but DTLS/SRTP/SRTCP (which carry no ufrag) would all route to
@@ -70,12 +77,16 @@
 //!   clients whose connections each use their own socket; do not put *both* ends of a connection
 //!   on muxes at the same address (two muxes talking to each other, or a browser multiplexing
 //!   several peer connections over one UDP socket).
-//! * **smol send back-pressure.** The mux shares one socket across every driver, so many tasks
-//!   poll its `poll_send`. Under tokio that is fine (multiple waiters); under smol the async-io
-//!   socket keeps a single waker per direction and wakes the displaced waiter, so a full send
-//!   buffer makes the drivers re-queue against each other. It is livelock-free but can spin —
-//!   prefer tokio for a high-connection mux, or keep per-connection socket buffers large enough
-//!   that `send` never waits.
+//! * **Send back-pressure.** The mux shares one socket across every driver, so many tasks poll
+//!   its `poll_send`, and a socket keeps one send waker. tokio's remembers only the most recent
+//!   waiter, so a connection that gets `Pending` also parks itself on the mux, and the next
+//!   connection to complete a send wakes every parked one to retry. async-io (smol) instead
+//!   wakes the waiter it displaces, so its drivers take turns re-registering. Either way,
+//!   under a send buffer that stays full the drivers contend for it, so size the socket's send
+//!   buffer for the aggregate rate of every connection it carries.
+//! * **Crypto provider.** STUN checks are verified with the provider given to
+//!   [`UDPMuxDefault::new_with_crypto_provider`]; the shorter constructors use the built-in
+//!   default and fail when the crate is built without one.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -84,7 +95,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use futures::{FutureExt, Stream};
@@ -144,6 +155,51 @@ impl CheckRateLimiter {
         }
         self.checks += 1;
         self.checks <= MAX_CHECKS_PER_SECOND_PER_CONN
+    }
+}
+
+/// Tasks waiting for the shared socket to accept a send.
+///
+/// A runtime's UDP socket keeps **one** send waker. tokio's `poll_send_ready` wakes only "the
+/// `Waker` from the `Context` passed to the most recent call". A per-connection socket has one
+/// sender, so that is enough. A mux socket has one sender per connection: when its send buffer
+/// fills, every driver gets `Pending`, but only the last one to poll is woken once it drains,
+/// and the others would stay parked until something unrelated (an inbound packet, a timer)
+/// happened to wake them. (async-io wakes the waker it displaces instead, so smol does not
+/// lose the wake-up; the extra wakes from here are harmless there.)
+///
+/// So each muxed connection that gets `Pending` also parks its waker here, and whichever
+/// connection next completes a send wakes them all to retry. The chain cannot break: the
+/// socket's one waker always belongs to the most recent connection to see `Pending`, which is
+/// parked here too, and a connection that closes wakes the rest on its way out.
+#[derive(Default)]
+struct SendWaiters {
+    waiters: Mutex<Vec<Waker>>,
+    /// Set while `waiters` may be non-empty, so the send path skips the lock when nobody waits.
+    parked: AtomicBool,
+}
+
+impl SendWaiters {
+    fn park(&self, waker: &Waker) {
+        let mut waiters = self.waiters.lock().unwrap();
+        if !waiters.iter().any(|parked| parked.will_wake(waker)) {
+            waiters.push(waker.clone());
+        }
+        self.parked.store(true, Ordering::Release);
+    }
+
+    fn wake_all(&self) {
+        if !self.parked.load(Ordering::Acquire) {
+            return;
+        }
+        let waiters = {
+            let mut waiters = self.waiters.lock().unwrap();
+            self.parked.store(false, Ordering::Release);
+            std::mem::take(&mut *waiters)
+        };
+        for waker in waiters {
+            waker.wake();
+        }
     }
 }
 
@@ -284,6 +340,8 @@ pub struct UDPMuxDefault {
     address_map: Arc<Mutex<HashMap<SocketAddr, Weak<UdpMuxedConn>>>>,
     /// Datagram buffer pool shared by the reader and every conn.
     pool: Arc<BufPool>,
+    /// Connections waiting for the shared socket to accept a send; see [`SendWaiters`].
+    send_waiters: Arc<SendWaiters>,
     /// Verifies the `MESSAGE-INTEGRITY` of STUN checks before their ufrag is trusted.
     crypto: Arc<dyn crypto::RTCCryptoProvider>,
     /// Wakes the reader out of its parked receive on [`close`](UDPMux::close). The reader
@@ -323,9 +381,26 @@ impl UDPMuxDefault {
     /// The socket should be bound already; it is wrapped with the runtime's usual GSO/GRO
     /// setup. A wildcard bind (`0.0.0.0:port`) serves every interface of that family — see the
     /// module documentation for what that requires of the platform.
+    ///
+    /// STUN checks are verified with the built-in default crypto provider, so this fails when
+    /// the crate is built without one; use
+    /// [`new_with_crypto_provider`](Self::new_with_crypto_provider) to supply it instead.
     pub fn new(runtime: Arc<dyn Runtime>, socket: std::net::UdpSocket) -> io::Result<Arc<Self>> {
+        Self::new_with_crypto_provider(runtime, socket, default_crypto_provider()?)
+    }
+
+    /// [`new`](Self::new) with an explicit crypto provider for verifying STUN checks.
+    ///
+    /// Pass the provider the muxed connections use (the one given to
+    /// `SettingEngine::set_crypto_provider`), so the application runs one provider throughout.
+    /// Required when the crate is built without a built-in provider.
+    pub fn new_with_crypto_provider(
+        runtime: Arc<dyn Runtime>,
+        socket: std::net::UdpSocket,
+        crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
+    ) -> io::Result<Arc<Self>> {
         let wrapped = runtime.wrap_udp_socket(socket)?;
-        Self::from_socket(runtime, wrapped)
+        Self::from_socket_with_crypto_provider(runtime, wrapped, crypto_provider)
     }
 
     /// Creates a mux over an already-wrapped socket. Equivalent to [`new`](Self::new) for
@@ -339,12 +414,17 @@ impl UDPMuxDefault {
         runtime: Arc<dyn Runtime>,
         socket: Arc<dyn AsyncUdpSocket>,
     ) -> io::Result<Arc<Self>> {
+        Self::from_socket_with_crypto_provider(runtime, socket, default_crypto_provider()?)
+    }
+
+    /// [`from_socket`](Self::from_socket) with an explicit crypto provider; see
+    /// [`new_with_crypto_provider`](Self::new_with_crypto_provider).
+    pub fn from_socket_with_crypto_provider(
+        runtime: Arc<dyn Runtime>,
+        socket: Arc<dyn AsyncUdpSocket>,
+        crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
+    ) -> io::Result<Arc<Self>> {
         let local_addr = socket.local_addr()?;
-        let crypto = crypto::default_provider().map_err(|error| {
-            io::Error::other(format!(
-                "udp mux needs a crypto provider to verify STUN checks: {error}"
-            ))
-        })?;
         let mux = Arc::new(Self {
             socket,
             local_addr,
@@ -355,7 +435,8 @@ impl UDPMuxDefault {
             pool: Arc::new(BufPool {
                 free: Mutex::new(Vec::new()),
             }),
-            crypto,
+            send_waiters: Arc::new(SendWaiters::default()),
+            crypto: crypto_provider,
             closed_notify: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
         });
@@ -546,6 +627,7 @@ impl UDPMux for UDPMuxDefault {
             socket: Arc::clone(&self.socket),
             address_map: Arc::clone(&self.address_map),
             pool: Arc::clone(&self.pool),
+            send_waiters: Arc::clone(&self.send_waiters),
             rx: Mutex::new(Box::pin(rx)),
             tx,
             // Empty: the driver adds the connection's ufrag(s) via `add_ufrag` once it knows
@@ -666,6 +748,16 @@ impl UDPMux for UDPMuxDefault {
     }
 }
 
+/// The built-in default provider, or an error naming the constructor to use without one.
+fn default_crypto_provider() -> io::Result<Arc<dyn crypto::RTCCryptoProvider>> {
+    crypto::default_provider().map_err(|error| {
+        io::Error::other(format!(
+            "udp mux needs a crypto provider to verify STUN checks ({error}); \
+             use UDPMuxDefault::new_with_crypto_provider"
+        ))
+    })
+}
+
 /// ICE username fragments must be 4-256 `ice-char`s (RFC 8445 §5.2.2): ALPHA / DIGIT / '+' /
 /// '/'. The mux routes by the first ':'-separated segment of a STUN USERNAME, so a ufrag with
 /// anything outside the charset could never match — reject it at registration instead of
@@ -754,6 +846,7 @@ struct UdpMuxedConn {
     socket: Arc<dyn AsyncUdpSocket>,
     address_map: Arc<Mutex<HashMap<SocketAddr, Weak<UdpMuxedConn>>>>,
     pool: Arc<BufPool>,
+    send_waiters: Arc<SendWaiters>,
     /// `&self` polling needs the receiver behind a lock; async-channel's waker registration
     /// survives the guard's drop, so a `Pending` here still wakes the poller. Boxed and pinned
     /// because `async_channel::Receiver` is `!Unpin`.
@@ -829,6 +922,9 @@ impl UdpMuxedConn {
 
     fn close(&self) {
         self.tx.close();
+        // This connection may hold the shared socket's one send waker. Hand the wake-up on, or
+        // the connections parked behind it would wait for an unrelated event.
+        self.send_waiters.wake_all();
     }
 }
 
@@ -878,7 +974,17 @@ impl AsyncUdpSocket for UdpMuxedConn {
             }
         }
         drop(learned);
-        self.socket.poll_send(cx, transmit)
+        match self.socket.poll_send(cx, transmit) {
+            Poll::Pending => {
+                self.send_waiters.park(cx.waker());
+                Poll::Pending
+            }
+            ready => {
+                // The socket took a datagram, so it has room: let every parked connection retry.
+                self.send_waiters.wake_all();
+                ready
+            }
+        }
     }
 
     fn poll_recv(
@@ -980,7 +1086,10 @@ mod tests {
     }
 
     fn mux() -> Arc<UDPMuxDefault> {
-        let socket: Arc<dyn AsyncUdpSocket> = Arc::new(FakeSocket::default());
+        mux_over(Arc::new(FakeSocket::default()))
+    }
+
+    fn mux_over(socket: Arc<dyn AsyncUdpSocket>) -> Arc<UDPMuxDefault> {
         Arc::new(UDPMuxDefault {
             local_addr: socket.local_addr().unwrap(),
             socket,
@@ -991,6 +1100,7 @@ mod tests {
             pool: Arc::new(BufPool {
                 free: Mutex::new(Vec::new()),
             }),
+            send_waiters: Arc::new(SendWaiters::default()),
             crypto: crypto::default_provider().unwrap(),
             closed_notify: Arc::new(Notify::new()),
             closed: AtomicBool::new(false),
@@ -1227,6 +1337,126 @@ mod tests {
 
     /// Dropping the last mux handle is an implicit close: every conn's queue hangs up, so a
     /// parked `poll_recv` reports the socket gone instead of waiting forever.
+    /// A socket that, like tokio's and async-io's, remembers only the most recent waker of a
+    /// `poll_send` that returned `Pending`.
+    #[derive(Debug, Default)]
+    struct OneWakerSocket {
+        writable: AtomicBool,
+        waker: Mutex<Option<Waker>>,
+    }
+
+    impl OneWakerSocket {
+        fn make_writable(&self) {
+            self.writable.store(true, Ordering::SeqCst);
+            if let Some(waker) = self.waker.lock().unwrap().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    impl AsyncUdpSocket for OneWakerSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 8189)))
+        }
+
+        fn poll_send(
+            &self,
+            cx: &mut Context<'_>,
+            transmit: &Transmit<'_>,
+        ) -> Poll<io::Result<usize>> {
+            if self.writable.load(Ordering::SeqCst) {
+                return Poll::Ready(Ok(transmit.contents.len()));
+            }
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+    }
+
+    #[derive(Default)]
+    struct WakeCount(AtomicU64);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn poll_send_with(conn: &Arc<dyn AsyncUdpSocket>, wakes: &Arc<WakeCount>) -> bool {
+        let waker = Waker::from(Arc::clone(wakes));
+        let mut cx = Context::from_waker(&waker);
+        let transmit = Transmit {
+            destination: peer(),
+            ecn: None,
+            contents: b"media",
+            segment_size: None,
+            src_ip: None,
+        };
+        conn.poll_send(&mut cx, &transmit).is_ready()
+    }
+
+    /// Two connections blocked on a full shared socket: the socket wakes only the last one, and
+    /// its completed send must wake the other, or that connection stalls until something
+    /// unrelated wakes its driver.
+    #[test]
+    fn a_completed_send_wakes_connections_parked_behind_it() {
+        let socket = Arc::new(OneWakerSocket::default());
+        let mux = mux_over(socket.clone());
+        let (_, conn_a) = mux.register_conn().unwrap();
+        let (_, conn_b) = mux.register_conn().unwrap();
+        let (wakes_a, wakes_b) = (
+            Arc::new(WakeCount::default()),
+            Arc::new(WakeCount::default()),
+        );
+
+        assert!(!poll_send_with(&conn_a, &wakes_a));
+        assert!(!poll_send_with(&conn_b, &wakes_b));
+
+        socket.make_writable();
+        assert_eq!(
+            wakes_a.0.load(Ordering::SeqCst),
+            0,
+            "the socket only wakes B"
+        );
+        assert_eq!(wakes_b.0.load(Ordering::SeqCst), 1);
+
+        assert!(poll_send_with(&conn_b, &wakes_b));
+        assert_eq!(
+            wakes_a.0.load(Ordering::SeqCst),
+            1,
+            "B's completed send wakes A to retry"
+        );
+        assert!(poll_send_with(&conn_a, &wakes_a));
+    }
+
+    /// The connection holding the socket's one waker closes before it is woken: the others must
+    /// not depend on it any more.
+    #[test]
+    fn a_closing_connection_hands_off_the_send_wakeup() {
+        let socket = Arc::new(OneWakerSocket::default());
+        let mux = mux_over(socket.clone());
+        let (_, conn_a) = mux.register_conn().unwrap();
+        let (handle_b, conn_b) = mux.register_conn().unwrap();
+        let (wakes_a, wakes_b) = (
+            Arc::new(WakeCount::default()),
+            Arc::new(WakeCount::default()),
+        );
+
+        assert!(!poll_send_with(&conn_a, &wakes_a));
+        assert!(!poll_send_with(&conn_b, &wakes_b));
+
+        mux.remove_conn(handle_b);
+        assert!(wakes_a.0.load(Ordering::SeqCst) >= 1, "B's close wakes A");
+    }
+
     #[test]
     fn dropping_the_mux_hangs_up_its_conns() {
         let mux = mux();
