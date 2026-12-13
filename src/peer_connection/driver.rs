@@ -728,23 +728,19 @@ where
         }
 
         if self.mdns_mode != MulticastDnsMode::Disabled {
+            // Sorted so the fallback order does not depend on `HashMap` iteration order.
+            // `bind_mdns_socket_with` drops unusable and repeated addresses.
             let mut fallback_ipv4s: Vec<Ipv4Addr> = self
                 .udp_sockets
                 .keys()
                 .filter_map(|addr| match addr.ip() {
-                    IpAddr::V4(ip) if !ip.is_unspecified() && !ip.is_loopback() => Some(ip),
-                    _ => None,
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
                 })
                 .collect();
             fallback_ipv4s.sort_unstable();
-            fallback_ipv4s.dedup();
             self.mdns_socket = bind_mdns_socket_with(&fallback_ipv4s, |iface| {
-                let builder = match iface {
-                    Some(ipv4) => MulticastSocket::new().with_interface(ipv4),
-                    None => MulticastSocket::new(),
-                };
-                let std_socket = builder.into_std()?;
-                runtime.wrap_udp_socket(std_socket)
+                runtime.wrap_udp_socket(open_mdns_socket(iface)?)
             });
         }
 
@@ -2383,14 +2379,15 @@ fn bind_mdns_socket_with<S, F>(
 where
     F: FnMut(Option<Ipv4Addr>) -> std::io::Result<S>,
 {
-    match open_on_interface(None) {
+    // Not a warning yet: on a host where the default interface cannot join the group this
+    // happens on every bind and ICE restart, and a fallback below usually succeeds.
+    let default_err = match open_on_interface(None) {
         Ok(socket) => return Some(socket),
         Err(err) => {
-            warn!(
-                "Failed to initialize mDNS socket on default interface: {err}; trying fallback IPv4 interfaces"
-            );
+            debug!("Failed to open mDNS socket on the default interface: {err}");
+            err
         }
-    }
+    };
 
     let mut tried = Vec::new();
     for &iface in fallback_interfaces {
@@ -2409,8 +2406,31 @@ where
         }
     }
 
-    warn!("Continuing without mDNS socket; IP-based ICE transports remain available");
+    warn!(
+        "Continuing without mDNS socket (default interface: {default_err}; {} fallback \
+         interface(s) also failed); IP-based ICE transports remain available",
+        tried.len()
+    );
     None
+}
+
+/// Open the mDNS multicast socket, joined on `interface` (`None` = the default interface).
+///
+/// Joining the group on an interface (`IP_ADD_MEMBERSHIP`) only decides where the socket
+/// *receives*. Queries and answers leave through `IP_MULTICAST_IF`, which still points at the
+/// OS default unless set, so a socket that joined on a fallback interface would keep sending
+/// through the default one, the interface that just failed. It is set here to the same
+/// interface, which also keeps an answer's addresses valid on the link it is sent on
+/// (RFC 6762 §14).
+fn open_mdns_socket(interface: Option<Ipv4Addr>) -> std::io::Result<std::net::UdpSocket> {
+    let Some(interface) = interface else {
+        return MulticastSocket::new().into_std();
+    };
+    let socket = MulticastSocket::new()
+        .with_interface(interface)
+        .into_std()?;
+    socket2::SockRef::from(&socket).set_multicast_if_v4(&interface)?;
+    Ok(socket)
 }
 
 #[cfg(test)]
@@ -2886,5 +2906,35 @@ mod tests {
 
         assert!(socket.is_none());
         assert_eq!(attempted, vec![None, Some(Ipv4Addr::new(192, 168, 1, 25))]);
+    }
+
+    /// A fallback socket must also *send* on the interface it joined on: joining alone leaves
+    /// `IP_MULTICAST_IF` at the OS default, the interface whose join just failed.
+    #[test]
+    fn mdns_fallback_socket_sends_on_the_interface_it_joined() {
+        let Some(interface) = ifaces()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|interface| interface.addr)
+            .find_map(|addr| match addr.ip() {
+                IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => Some(ip),
+                _ => None,
+            })
+        else {
+            eprintln!("skipped: no non-loopback IPv4 interface");
+            return;
+        };
+        let socket = match open_mdns_socket(Some(interface)) {
+            Ok(socket) => socket,
+            Err(err) => {
+                eprintln!("skipped: cannot join the mDNS group on {interface}: {err}");
+                return;
+            }
+        };
+
+        assert_eq!(
+            socket2::SockRef::from(&socket).multicast_if_v4().unwrap(),
+            interface
+        );
     }
 }
