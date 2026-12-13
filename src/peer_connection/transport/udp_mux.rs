@@ -68,7 +68,10 @@
 //!   Application-pinned credentials
 //!   ([`SettingEngineBuilder::with_ice_credentials`](rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_ice_credentials))
 //!   are registered eagerly at `build` instead — they are known before any SDP exists — so a
-//!   duplicate pinned ufrag fails `build` the way a failed bind does.
+//!   duplicate pinned ufrag fails `build` the way a failed bind does. If just one credential
+//!   is pinned, the complete pair becomes available at the first gathering. In either case
+//!   the core would reuse at least one credential, so the mux rejects ICE restarts. Leave
+//!   both credentials unset for restart support (RFC 8445 §9).
 //! * **Host candidates only.** Server-reflexive and relayed gathering send STUN/TURN traffic
 //!   to a small set of server addresses, and two connections behind one mux addressing the
 //!   same STUN server would collide in the address table. A muxed connection therefore

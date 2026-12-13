@@ -7,7 +7,7 @@ use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtc::peer_connection::configuration::{RTCOfferOptions, setting_engine::SettingEngineBuilder};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle, UDPMuxDefault};
 use webrtc::peer_connection::{
@@ -442,6 +442,12 @@ fn run_mux_ice_restart(discard_local_candidates: bool) {
         let mut answerer = build_peer(None, true, false, None).await?;
 
         let offer = offerer.create_offer(None).await?;
+        let pwd_before = offer
+            .sdp
+            .lines()
+            .find(|l| l.starts_with("a=ice-pwd:"))
+            .unwrap()
+            .to_owned();
         let ufrag_before = offer
             .sdp
             .lines()
@@ -485,6 +491,15 @@ fn run_mux_ice_restart(discard_local_candidates: bool) {
         // Restart on the muxed side.
         offerer.restart_ice().await?;
         let restart_offer = offerer.create_offer(None).await?;
+        let pwd_after = restart_offer
+            .sdp
+            .lines()
+            .find(|l| l.starts_with("a=ice-pwd:"))
+            .unwrap();
+        assert!(
+            pwd_before != pwd_after,
+            "ICE restart must rotate the password"
+        );
         let ufrag_after = restart_offer
             .sdp
             .lines()
@@ -783,4 +798,72 @@ fn custom_mux_can_allocate_registration_handles() {
         Some("first")
     );
     assert_eq!(registrations.len(), 1);
+}
+
+#[test]
+fn mux_rejects_local_restarts_with_either_credential_pinned() {
+    block_on(async {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        for (ufrag, pwd) in [
+            ("pinnedufrag", ""),
+            ("", "pinnedPasswordForTestingOnly"),
+            ("pinnedufrag", "pinnedPasswordForTestingOnly"),
+        ] {
+            let engine = SettingEngineBuilder::new()
+                .with_ice_credentials(ufrag.into(), pwd.into())
+                .build();
+            let peer = build_peer(Some(&mux), false, true, Some(engine)).await?;
+            assert!(peer.pc.restart_ice().await.is_err());
+            assert!(
+                peer.pc
+                    .create_offer(Some(RTCOfferOptions { ice_restart: true }))
+                    .await
+                    .is_err()
+            );
+            // Neither rejection should leave a restart staged or prevent the initial offer.
+            let offer = peer.pc.create_offer(None).await?;
+            if !ufrag.is_empty() {
+                assert!(offer.sdp.contains(&format!("a=ice-ufrag:{ufrag}")));
+            }
+            peer.pc.close().await?;
+        }
+        mux.close();
+        Ok::<_, anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn mux_rejects_remote_restart_before_mutating_a_partially_pinned_session() {
+    block_on(async {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let engine = SettingEngineBuilder::new()
+            .with_ice_credentials("pinnedufrag".into(), String::new())
+            .build();
+        let mut server = build_peer(Some(&mux), true, false, Some(engine)).await?;
+        let mut client = build_peer(None, false, true, None).await?;
+        exercise_pair(&mut server, &mut client, mux.local_addr()?.port()).await?;
+        let original = server.pc.remote_description().await.unwrap();
+        let restart = client
+            .pc
+            .create_offer(Some(RTCOfferOptions { ice_restart: true }))
+            .await?;
+        let err = server.pc.set_remote_description(restart).await.unwrap_err();
+        assert!(err.to_string().contains("unpinned"));
+        assert!(server.pc.remote_description().await.unwrap().sdp == original.sdp);
+        client.dc.as_ref().unwrap().send_text(TEST_MESSAGE).await?;
+        assert_eq!(
+            timeout(Duration::from_secs(5), server.msg_rx.recv())
+                .await?
+                .as_deref(),
+            Some(TEST_MESSAGE)
+        );
+        server.pc.close().await?;
+        client.pc.close().await?;
+        mux.close();
+        Ok::<_, anyhow::Error>(())
+    })
+    .unwrap();
 }

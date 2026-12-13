@@ -576,11 +576,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// binding `udp_addrs` per connection; see
     /// [`udp_mux`](crate::peer_connection::transport::udp_mux).
     udp_mux: Option<Arc<dyn UDPMux>>,
-    /// ICE credentials the application pinned on the setting engine, when both halves are set.
-    /// Known before any SDP exists, so they are registered with the mux eagerly at first bind —
-    /// a duplicate pinned ufrag then fails `build` the way a failed bind does. Agent-generated
-    /// credentials are registered later, from the local description (see
-    /// [`sync_mux_credentials`](Self::sync_mux_credentials)).
+    /// Register a complete pinned pair at first bind so a duplicate ufrag fails
+    /// `build`. When either value is generated, [`Self::sync_mux_credentials`]
+    /// registers the completed pair from the local description instead.
     mux_pinned_credentials: Option<(String, String)>,
     /// The connection's registration in `udp_mux`, registered once at first bind. On an ICE
     /// restart the same registration gains the new ufrag via `add_ufrag` — its queue and
@@ -588,8 +586,8 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// every advertised interface address for the write path, while the receive loop wants
     /// exactly one entry for it.
     mux_conn: Option<(UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>)>,
-    /// The connection's current ICE ufrag on the mux.
-    mux_active_ufrag: Option<String>,
+    /// The exact credential pair used by the mux to verify this generation.
+    mux_active_credentials: Option<(String, String)>,
     /// ufrags a restart rotated away from, still routable until their grace ends.
     mux_ufrag_expiry: VecDeque<(Instant, String)>,
     mdns: MulticastDNS,
@@ -659,7 +657,7 @@ where
             udp_mux,
             mux_pinned_credentials,
             mux_conn: None,
-            mux_active_ufrag: None,
+            mux_active_credentials: None,
             mux_ufrag_expiry: VecDeque::new(),
             mdns,
             ice_servers,
@@ -833,14 +831,17 @@ where
                 // the way a failed bind does. Agent-generated credentials are only visible in
                 // the local description; `sync_mux_credentials` picks them up at the first
                 // gathering phase, before any inbound check can name the connection.
-                if let Some((ufrag, pwd)) = self.mux_pinned_credentials.clone() {
+                if let Some((ufrag, pwd)) = self.mux_pinned_credentials.take()
+                    && !ufrag.is_empty()
+                    && !pwd.is_empty()
+                {
                     if let Err(err) = mux.add_ufrag(handle, &ufrag, &pwd) {
                         // Do not leave the registration behind on failure: `Drop` keys off
                         // `mux_conn`, which is only set below.
                         mux.remove_conn(handle);
                         return Err(err.into());
                     }
-                    self.mux_active_ufrag = Some(ufrag);
+                    self.mux_active_credentials = Some((ufrag, pwd));
                 }
                 self.mux_conn = Some((handle, conn.clone()));
                 conn
@@ -913,12 +914,20 @@ where
         let Some((ufrag, pwd)) = credentials else {
             return Ok(());
         };
-        if self.mux_active_ufrag.as_deref() == Some(ufrag.as_str()) {
-            return Ok(());
+        if let Some((active_ufrag, active_pwd)) = &self.mux_active_credentials {
+            if active_ufrag == &ufrag && active_pwd == &pwd {
+                return Ok(());
+            }
+            // Never retain an old verification key for a new password, or
+            // install a partial rotation if the core's restart policy changes.
+            if active_ufrag == &ufrag || active_pwd == &pwd {
+                return Err(Error::Other(
+                    "incomplete ICE credential rotation on UDP mux".into(),
+                ));
+            }
         }
         mux.add_ufrag(handle, &ufrag, &pwd)?;
-        let old = self.mux_active_ufrag.replace(ufrag);
-        if let Some(old) = old {
+        if let Some((old, _)) = self.mux_active_credentials.replace((ufrag, pwd)) {
             // Custom muxes may choose a different grace period on each restart.
             let deadline = self.inner.runtime.now() + mux.ufrag_grace();
             let index = self
@@ -2721,7 +2730,11 @@ where
             .is_some_and(|(t, _)| *t <= now)
         {
             let (_, ufrag) = self.mux_ufrag_expiry.pop_front().unwrap();
-            if self.mux_active_ufrag.as_deref() != Some(ufrag.as_str()) {
+            if self
+                .mux_active_credentials
+                .as_ref()
+                .is_none_or(|(active, _)| active != &ufrag)
+            {
                 mux.remove_ufrag(&ufrag);
             }
         }
@@ -2883,7 +2896,8 @@ mod tests {
                 .unwrap();
             mux.add_ufrag(handle, "current", "currentPassword1234567")
                 .unwrap();
-            driver.mux_active_ufrag = Some("current".into());
+            driver.mux_active_credentials =
+                Some(("current".into(), "currentPassword1234567".into()));
             let unrelated = driver.poll_timeout().await;
             let deadline = unrelated - Duration::from_millis(1);
             driver
@@ -2924,6 +2938,7 @@ mod tests {
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
                 is_muxed: false,
+                mux_has_pinned_credentials: false,
             };
             let mut driver = PeerConnectionDriver::<SocketAddr>::new(
                 inner.clone(),

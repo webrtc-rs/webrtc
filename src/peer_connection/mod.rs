@@ -303,6 +303,9 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// socket, so there is nothing left for a per-connection bind. ICE credentials are not
     /// pinned by the mux — the driver registers the pair the local description carries at
     /// each gathering phase, and re-registers under the rotated pair on an ICE restart.
+    /// Leave both ICE credentials unset to support restarts. When either value is pinned,
+    /// the core reuses it, so muxed connections reject local and remote ICE restarts
+    /// before changing the active session (RFC 8445 §9).
     pub fn with_udp_mux(mut self, udp_mux: Arc<dyn udp_mux::UDPMux>) -> Self {
         self.udp_mux = Some(udp_mux);
         self
@@ -394,12 +397,12 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         // restart rotates the mux's routing key per RFC 8445. Credentials the application
         // pinned on the setting engine are known before any SDP exists, so they are handed to
         // the driver here and registered eagerly at the first bind — a duplicate pinned ufrag
-        // then fails this `build` the way a failed bind does. A half-pinned pair is treated as
-        // unpinned: the agent fills the empty half with a random value and the full pair is
-        // picked up from the local description like generated credentials.
+        // then fails this `build` the way a failed bind does.
+        // A partial pair is completed by the agent and registered from SDP. Remember
+        // either pinned value because it would be reused on an ICE restart.
         let mux_pinned_credentials = if self.udp_mux.is_some() {
             let (ufrag, pwd) = self.setting_engine.ice_credentials();
-            if !ufrag.is_empty() && !pwd.is_empty() {
+            if !ufrag.is_empty() || !pwd.is_empty() {
                 Some((ufrag.to_owned(), pwd.to_owned()))
             } else {
                 None
@@ -808,6 +811,7 @@ pub(crate) struct PeerConnectionImpl {
     /// relay-only ICE policy is rejected at `set_configuration` instead of silently gathering
     /// nothing.
     is_muxed: bool,
+    mux_has_pinned_credentials: bool,
 }
 
 pub(crate) struct PeerConnectionRef {
@@ -1071,6 +1075,15 @@ impl PeerConnectionRef {
 }
 
 impl PeerConnectionImpl {
+    fn check_mux_restart(&self) -> Result<()> {
+        if self.mux_has_pinned_credentials {
+            return Err(Error::Other(
+                "a UDP mux ICE restart requires both ICE credentials to rotate (RFC 8445 §9). Leave both credentials unpinned".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new peer connection with a custom runtime
     #[allow(clippy::too_many_arguments)] // private constructor fanned out from the builder
     async fn new<A: ToSocketAddrs + Send + 'static>(
@@ -1118,6 +1131,7 @@ impl PeerConnectionImpl {
             driver_stopped: Mutex::new(None),
             dedicated_reactor: dedicated_reactor_pool_size > 0,
             is_muxed: udp_mux.is_some(),
+            mux_has_pinned_credentials: mux_pinned_credentials.is_some(),
         };
 
         // Init-result oneshot. `new()` awaits this so that socket wrapping and
@@ -1291,6 +1305,7 @@ impl PeerConnection for PeerConnectionImpl {
         // An application can restart either way — `restart_ice()` or the offer option — and both
         // have to reach the socket rebind.
         if options.as_ref().is_some_and(|options| options.ice_restart) {
+            self.check_mux_restart()?;
             self.inner.mark_ice_restart_rebind_pending();
         }
         let mut core = self.inner.core.lock().await;
@@ -1350,9 +1365,11 @@ impl PeerConnection for PeerConnectionImpl {
             // carrying new ICE credentials, and the core restarts implicitly while applying it.
             // Arm before applying, because the core updates the remote credentials as it goes —
             // afterwards there is nothing left to compare against.
-            if self.inner.discard_local_candidates_during_ice_restart
+            if (self.mux_has_pinned_credentials
+                || self.inner.discard_local_candidates_during_ice_restart)
                 && will_restart_ice(&core, &desc)
             {
+                self.check_mux_restart()?;
                 self.inner.mark_ice_restart_rebind_pending();
             }
 
@@ -1437,6 +1454,7 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn restart_ice(&self) -> Result<()> {
+        self.check_mux_restart()?;
         {
             let mut core = self.inner.core.lock().await;
             core.restart_ice();
@@ -1837,6 +1855,7 @@ mod tests {
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
                 is_muxed: false,
+                mux_has_pinned_credentials: false,
             };
 
             let _dc = pc.create_data_channel("test", None).await.unwrap();
@@ -1862,6 +1881,7 @@ mod tests {
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
                 is_muxed: false,
+                mux_has_pinned_credentials: false,
             };
             let registration = inner.data_channel_events_tx.lock().await;
             let mut creating = Box::pin(connection.create_data_channel("cancelled", None));
