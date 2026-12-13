@@ -171,6 +171,9 @@ impl Runtime for TokioRuntime {
     ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn AsyncTcpStream>>> + Send + 'a>> {
         Box::pin(async move {
             let stream = ::tokio::net::TcpStream::connect(remote_addr).await?;
+            // Each packet is its own small write on this stream, so Nagle would hold one
+            // back until the last was acknowledged.
+            stream.set_nodelay(true)?;
             let local_addr = stream.local_addr()?;
             let peer_addr = stream.peer_addr()?;
             let (read_half, write_half) = stream.into_split();
@@ -341,6 +344,12 @@ impl AsyncTcpListener for TcpListener {
     {
         Box::pin(async move {
             let (stream, addr) = self.io.accept().await?;
+            // Every ICE-TCP packet is its own small write; Nagle would hold each one back
+            // until the previous one is acknowledged. Best effort: a peer that has already
+            // reset the connection can make this fail, and that is no reason to fail accept.
+            if let Err(err) = stream.set_nodelay(true) {
+                log::debug!("failed to set TCP_NODELAY on a stream from {addr}: {err}");
+            }
             let local_addr = stream.local_addr()?;
             let peer_addr = stream.peer_addr()?;
             let (read_half, write_half) = stream.into_split();
@@ -370,6 +379,11 @@ struct TcpStream {
 }
 
 impl AsyncTcpStream for TcpStream {
+    #[cfg(test)]
+    fn tcp_nodelay(&self) -> io::Result<bool> {
+        self.read_half.as_ref().nodelay()
+    }
+
     fn read<'a, 'b>(
         &'a self,
         buf: &'b mut [u8],
