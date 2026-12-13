@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rtc::ice::network_type::NetworkType;
+use rtc::peer_connection::configuration::RTCOfferOptions;
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
-    RTCIceGatheringState, RTCPeerConnectionState,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    RTCPeerConnectionState,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -84,6 +86,18 @@ async fn build_peer(
     echo: bool,
     create_dc: bool,
 ) -> Result<TestPeer> {
+    build_peer_with(mux, None, &[NetworkType::Tcp4], echo, create_dc).await
+}
+
+/// [`build_peer`] with a choice of muxes and network types. Without a mux for a transport the
+/// peer binds a per-connection one on loopback.
+async fn build_peer_with(
+    tcp_mux: Option<&Arc<TCPMuxDefault>>,
+    udp_mux: Option<&Arc<UDPMuxDefault>>,
+    network_types: &[NetworkType],
+    echo: bool,
+    create_dc: bool,
+) -> Result<TestPeer> {
     let runtime = runtime();
     let (gather_complete_tx, gather_rx) = channel::<()>(1);
     let (connected_tx, connected_rx) = channel::<()>(1);
@@ -101,18 +115,18 @@ async fn build_peer(
         .with_runtime(runtime.clone())
         .with_setting_engine(
             SettingEngineBuilder::new()
-                .with_network_types(vec![NetworkType::Tcp4])
+                .with_network_types(network_types.to_vec())
                 .build(),
         );
-    let pc = match mux {
-        Some(mux) => builder.with_tcp_mux(mux.clone()).build().await?,
-        None => {
-            builder
-                .with_tcp_addrs(vec!["127.0.0.1:0".to_string()])
-                .build()
-                .await?
-        }
+    let builder = match tcp_mux {
+        Some(mux) => builder.with_tcp_mux(mux.clone()),
+        None => builder.with_tcp_addrs(vec!["127.0.0.1:0".to_string()]),
     };
+    let builder = match udp_mux {
+        Some(mux) => builder.with_udp_mux(mux.clone()),
+        None => builder.with_udp_addrs(vec!["127.0.0.1:0".to_string()]),
+    };
+    let pc = builder.build().await?;
     let pc: Arc<dyn PeerConnection> = Arc::new(pc);
 
     let dc = if create_dc {
@@ -179,24 +193,8 @@ async fn exercise_pair(server: &mut TestPeer, client: &mut TestPeer, mux_port: u
         answer_sdp.sdp
     );
 
-    client.pc.set_remote_description(answer_sdp.clone()).await?;
-
-    // The facade only dials remote passive TCP candidates when they arrive via
-    // `add_ice_candidate` (trickle), not from SDP-embedded candidates — trickle the server's
-    // passive candidate the way a WHIP client would.
-    for line in answer_sdp.sdp.lines() {
-        if let Some(candidate) = line.strip_prefix("a=candidate:")
-            && candidate.contains(" tcptype passive")
-        {
-            client
-                .pc
-                .add_ice_candidate(RTCIceCandidateInit {
-                    candidate: candidate.to_owned(),
-                    ..Default::default()
-                })
-                .await?;
-        }
-    }
+    // The client dials the passive candidate straight from the answer's SDP.
+    client.pc.set_remote_description(answer_sdp).await?;
 
     timeout(Duration::from_secs(15), client.connected_rx.recv())
         .await
@@ -363,6 +361,107 @@ fn test_tcp_mux_pinned_credentials_are_unique_and_freed_on_close() {
         third.close().await?;
         mux.close();
 
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+fn ice_ufrag(sdp: &str) -> String {
+    sdp.lines()
+        .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
+        .expect("an ice-ufrag line")
+        .to_owned()
+}
+
+/// The client restarts ICE: the muxed server answers with rotated credentials, which its mux
+/// must route, and the data channel keeps working.
+async fn restart_and_exchange(server: &mut TestPeer, client: &mut TestPeer) -> Result<()> {
+    let before = ice_ufrag(&server.pc.local_description().await.expect("answer").sdp);
+    let offer = client
+        .pc
+        .create_offer(Some(RTCOfferOptions { ice_restart: true }))
+        .await?;
+    client.pc.set_local_description(offer).await?;
+    timeout(Duration::from_secs(5), client.gather_rx.recv()).await?;
+    let offer = client.pc.local_description().await.expect("restart offer");
+
+    server.pc.set_remote_description(offer).await?;
+    let answer = server.pc.create_answer(None).await?;
+    server.pc.set_local_description(answer).await?;
+    timeout(Duration::from_secs(5), server.gather_rx.recv()).await?;
+    let answer = server.pc.local_description().await.expect("restart answer");
+    assert_ne!(
+        ice_ufrag(&answer.sdp),
+        before,
+        "an ICE restart rotates the server's ufrag (RFC 8445 §9)"
+    );
+    client.pc.set_remote_description(answer).await?;
+
+    client
+        .dc
+        .as_ref()
+        .expect("client data channel")
+        .send_text(TEST_MESSAGE)
+        .await?;
+    let received = timeout(Duration::from_secs(10), server.msg_rx.recv())
+        .await?
+        .expect("server message after the restart");
+    assert_eq!(received, TEST_MESSAGE);
+    Ok(())
+}
+
+/// An ICE restart on a TCP-muxed connection: the rotated ufrag is registered on the mux and
+/// the connection keeps carrying data.
+#[test]
+fn test_tcp_mux_ice_restart() {
+    block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mux = TCPMuxDefault::new(runtime(), listener)?;
+        let mux_port = mux.local_addr()?.port();
+
+        let mut server = build_peer(Some(&mux), true, false).await?;
+        let mut client = build_peer(None, false, true).await?;
+        exercise_pair(&mut server, &mut client, mux_port).await?;
+        restart_and_exchange(&mut server, &mut client).await?;
+
+        server.pc.close().await?;
+        client.pc.close().await?;
+        mux.close();
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+/// One connection on both muxes: the credential pair is registered on each, so a TCP-only
+/// client reaches it through the TCP mux and a UDP-only client through the UDP mux, including
+/// after an ICE restart rotates the pair on both.
+#[test]
+fn test_one_connection_on_both_muxes() {
+    block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let tcp_mux = TCPMuxDefault::new(runtime(), listener)?;
+        let tcp_port = tcp_mux.local_addr()?.port();
+        let crypto_provider = webrtc::peer_connection::crypto::default_provider()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        let udp_mux = UDPMuxDefault::new(
+            runtime(),
+            std::net::UdpSocket::bind("127.0.0.1:0")?,
+            crypto_provider,
+        )?;
+        let both = [NetworkType::Tcp4, NetworkType::Udp4];
+
+        for client_network in [NetworkType::Tcp4, NetworkType::Udp4] {
+            let mut server =
+                build_peer_with(Some(&tcp_mux), Some(&udp_mux), &both, true, false).await?;
+            let mut client = build_peer_with(None, None, &[client_network], false, true).await?;
+            exercise_pair(&mut server, &mut client, tcp_port).await?;
+            restart_and_exchange(&mut server, &mut client).await?;
+            server.pc.close().await?;
+            client.pc.close().await?;
+        }
+
+        tcp_mux.close();
+        udp_mux.close();
         Ok::<(), anyhow::Error>(())
     })
     .unwrap();

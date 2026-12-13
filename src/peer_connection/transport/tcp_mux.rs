@@ -28,11 +28,15 @@
 //! # #[async_trait::async_trait]
 //! # impl PeerConnectionEventHandler for MyHandler {}
 //! # async fn example() -> webrtc::error::Result<()> {
+//! // The mux takes its runtime from the application, like the connections it serves.
+//! let runtime = webrtc::runtime::default_runtime()
+//!     .ok_or_else(|| std::io::Error::other("no async runtime"))?;
 //! let listener = std::net::TcpListener::bind("0.0.0.0:8443")?;
-//! let mux = TCPMuxDefault::new_default_runtime(listener)?;
+//! let mux = TCPMuxDefault::new(runtime.clone(), listener)?;
 //!
 //! let pc = PeerConnectionBuilder::<&'static str>::new()
 //!     .with_handler(Arc::new(MyHandler))
+//!     .with_runtime(runtime)
 //!     .with_tcp_mux(mux.clone())
 //!     .build()
 //!     .await?;
@@ -44,7 +48,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -60,6 +64,18 @@ use crate::runtime::{AsyncTcpListener, AsyncTcpStream, Notify, Runtime, timeout}
 /// stream itself is held open meanwhile, so some bound is needed against idle connectors.
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Accepted streams that may wait for their first frame at once. Each holds a file descriptor
+/// for up to [`FIRST_FRAME_TIMEOUT`] before anyone knows whose it is, so without a bound a client
+/// opening connections and sending nothing could exhaust the process's descriptors. Streams
+/// accepted beyond it are closed at once; a real peer's ICE agent dials again.
+const MAX_PENDING_DISPATCHES: usize = 1024;
+
+/// Delay before retrying after `accept()` fails, doubling per consecutive failure up to
+/// [`ACCEPT_BACKOFF_MAX`]. A failing accept (typically `EMFILE`/`ENFILE` when descriptors run
+/// out) returns at once, so retrying immediately would spin a core and flood the log.
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(5);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
 /// Inbound streams queued per connection. Accepts arrive in bursts at connect time; the
 /// queue rides out the gap between the mux's dispatch and the driver's next select pass.
 const MUXED_CONN_CHANNEL_CAPACITY: usize = 64;
@@ -72,6 +88,16 @@ const MUXED_CONN_CHANNEL_CAPACITY: usize = 64;
 /// the ufrag has been reused by a newer connection on the same mux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TCPMuxConnHandle(u64);
+
+impl TCPMuxConnHandle {
+    /// Create an opaque registration token for a custom [`TCPMux`].
+    ///
+    /// The mux must allocate a distinct id for each registration, including when a later
+    /// connection reuses an earlier connection's ICE ufrag.
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
 
 /// A TCP listener shared by many peer connections, dispatching accepted streams by the ICE
 /// ufrag in their first STUN frame.
@@ -133,7 +159,10 @@ pub struct TCPMuxDefault {
     /// during an ICE-restart grace period.
     ufrags: Mutex<HashMap<String, TCPMuxConnHandle>>,
     /// Registration handle → the connection's dispatched-stream channel.
-    conns: Mutex<HashMap<TCPMuxConnHandle, async_channel::Sender<Arc<dyn AsyncTcpStream>>>>,
+    conns: Mutex<HashMap<TCPMuxConnHandle, TcpMuxedConnSender>>,
+    /// Accepted streams still waiting for their first frame; bounded by
+    /// [`MAX_PENDING_DISPATCHES`].
+    pending_dispatches: Arc<AtomicUsize>,
     /// Monotonic source of [`TCPMuxConnHandle`] tokens.
     next_handle: AtomicU64,
     /// Kept to spawn the per-stream dispatch tasks off the accept loop.
@@ -187,6 +216,7 @@ impl TCPMuxDefault {
             local_addr,
             ufrags: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
+            pending_dispatches: Arc::new(AtomicUsize::new(0)),
             next_handle: AtomicU64::new(0),
             runtime: runtime.clone(),
             closed_notify: Arc::new(Notify::new()),
@@ -195,14 +225,6 @@ impl TCPMuxDefault {
         // The accept loop holds the mux weakly, so dropping the last handle ends the task.
         runtime.spawn(Box::pin(Self::accept_loop(Arc::downgrade(&mux), listener)));
         Ok(mux)
-    }
-
-    /// [`new`](Self::new) on the compiled-in default runtime.
-    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
-    pub fn new_default_runtime(listener: std::net::TcpListener) -> io::Result<Arc<Self>> {
-        let runtime = crate::runtime::default_runtime()
-            .ok_or_else(|| io::Error::other("no async runtime found"))?;
-        Self::new(runtime, listener)
     }
 
     /// Accept streams until the mux goes away; each accepted stream gets its own dispatch task,
@@ -218,6 +240,7 @@ impl TCPMuxDefault {
         }
         drop(this);
 
+        let mut backoff: Option<Duration> = None;
         loop {
             let accept = futures::select! {
                 accept = listener.accept().fuse() => accept,
@@ -226,12 +249,33 @@ impl TCPMuxDefault {
             };
             let Some(this) = mux.upgrade() else { return };
             match accept {
-                Ok((stream, _peer_addr)) => {
-                    let runtime = Arc::clone(&this.runtime);
-                    runtime.spawn(Box::pin(Self::dispatch(mux.clone(), stream)));
+                Ok((stream, peer_addr)) => {
+                    backoff = None;
+                    let Some(permit) = DispatchPermit::acquire(&this.pending_dispatches) else {
+                        // Dropping the stream closes it.
+                        trace!(
+                            "tcp_mux: {MAX_PENDING_DISPATCHES} streams already await a first \
+                             frame; closing the one from {peer_addr}"
+                        );
+                        continue;
+                    };
+                    let mux = mux.clone();
+                    this.runtime.spawn(Box::pin(async move {
+                        let _permit = permit;
+                        Self::dispatch(mux, stream).await;
+                    }));
                 }
                 Err(err) => {
-                    warn!("tcp_mux: accept failed: {err}");
+                    let delay =
+                        backoff.map_or(ACCEPT_BACKOFF_MIN, |d| (d * 2).min(ACCEPT_BACKOFF_MAX));
+                    backoff = Some(delay);
+                    warn!("tcp_mux: accept failed: {err}; retrying in {delay:?}");
+                    let pause = this.runtime.sleep(delay);
+                    drop(this);
+                    futures::select! {
+                        _ = pause.fuse() => {}
+                        _ = closed.as_mut() => return,
+                    }
                 }
             }
         }
@@ -321,6 +365,26 @@ impl TCPMuxDefault {
     }
 }
 
+/// A slot among the [`MAX_PENDING_DISPATCHES`] streams allowed to await their first frame;
+/// released when the dispatch task ends, however it ends.
+struct DispatchPermit(Arc<AtomicUsize>);
+
+impl DispatchPermit {
+    fn acquire(pending: &Arc<AtomicUsize>) -> Option<Self> {
+        if pending.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING_DISPATCHES {
+            pending.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(Arc::clone(pending)))
+    }
+}
+
+impl Drop for DispatchPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A STUN message is at least a bare header and never close to the 16-bit frame ceiling.
 fn is_stun_message_len(len: usize) -> bool {
     (20..=u16::MAX as usize - 2).contains(&len)
@@ -360,10 +424,10 @@ impl TCPMux for TCPMuxDefault {
             ));
         }
 
-        let handle = TCPMuxConnHandle(self.next_handle.fetch_add(1, Ordering::Relaxed));
-        let (tx, rx) = async_channel::bounded(MUXED_CONN_CHANNEL_CAPACITY);
+        let handle = TCPMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
+        let (tx, conn) = TcpMuxedConn::channel(MUXED_CONN_CHANNEL_CAPACITY);
         conns.insert(handle, tx);
-        Ok((handle, TcpMuxedConn { rx }))
+        Ok((handle, conn))
     }
 
     fn add_ufrag(&self, handle: TCPMuxConnHandle, ufrag: &str) -> io::Result<()> {
@@ -417,7 +481,13 @@ impl TCPMux for TCPMuxDefault {
 /// its ufrag, each already carrying its peeked first frame for replay.
 ///
 /// Received streams arrive in accept order and end (`None`) when the connection is
-/// deregistered or the mux is closed.
+/// deregistered or the mux is closed — that is, when every [`TcpMuxedConnSender`] for it has
+/// been dropped.
+///
+/// A custom [`TCPMux`] creates one with [`TcpMuxedConn::channel`]. Every stream it sends must
+/// read from the stream's first byte: if the mux consumed the first frame to find the ufrag, it
+/// must replay that frame, or the connection loses the peer's first connectivity check (STUN
+/// over TCP is not retransmitted).
 pub struct TcpMuxedConn {
     // The raw async-channel receiver, not `runtime::Receiver`: that wrapper keeps `&mut self`
     // receivers, and the driver's select loop needs to poll this shared-immutably.
@@ -430,7 +500,35 @@ impl fmt::Debug for TcpMuxedConn {
     }
 }
 
+/// The sending half of a [`TcpMuxedConn`], kept by the mux to hand the connection its streams.
+/// Dropping every clone ends the connection's stream of streams.
+#[derive(Clone)]
+pub struct TcpMuxedConnSender {
+    tx: async_channel::Sender<Arc<dyn AsyncTcpStream>>,
+}
+
+impl fmt::Debug for TcpMuxedConnSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TcpMuxedConnSender").finish_non_exhaustive()
+    }
+}
+
+impl TcpMuxedConnSender {
+    /// Hand `stream` to the connection without waiting. Gives the stream back when the
+    /// connection's queue is full or it is gone.
+    pub fn try_send(&self, stream: Arc<dyn AsyncTcpStream>) -> Result<(), Arc<dyn AsyncTcpStream>> {
+        self.tx.try_send(stream).map_err(|err| err.into_inner())
+    }
+}
+
 impl TcpMuxedConn {
+    /// A connection's stream channel, holding up to `capacity` undelivered streams, for a
+    /// custom [`TCPMux`] to return from [`register_conn`](TCPMux::register_conn).
+    pub fn channel(capacity: usize) -> (TcpMuxedConnSender, TcpMuxedConn) {
+        let (tx, rx) = async_channel::bounded(capacity);
+        (TcpMuxedConnSender { tx }, TcpMuxedConn { rx })
+    }
+
     /// The next inbound stream routed to this connection, or `None` once the registration is
     /// gone for good.
     pub async fn recv(&self) -> Option<Arc<dyn AsyncTcpStream>> {
@@ -586,6 +684,7 @@ mod tests {
             local_addr: SocketAddr::from(([127, 0, 0, 1], 8443)),
             ufrags: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
+            pending_dispatches: Arc::new(AtomicUsize::new(0)),
             next_handle: AtomicU64::new(0),
             runtime: Arc::new(crate::runtime::TokioRuntime),
             closed_notify: Arc::new(Notify::new()),
@@ -753,6 +852,81 @@ mod tests {
         assert!(
             mux.register_conn().is_err(),
             "a closed mux refuses registrations"
+        );
+    }
+
+    /// A listener whose `accept` fails at once, as it does when descriptors run out.
+    #[derive(Debug, Default)]
+    struct FailingListener {
+        accepts: AtomicUsize,
+    }
+
+    impl AsyncTcpListener for FailingListener {
+        fn accept<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = io::Result<(Arc<dyn AsyncTcpStream>, SocketAddr)>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.accepts.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err(io::Error::other("too many open files")) })
+        }
+
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 8443)))
+        }
+    }
+
+    /// A failing accept backs off instead of retrying in a hot loop, and close still ends the
+    /// loop while it waits.
+    #[test]
+    fn a_failing_accept_backs_off() {
+        crate::runtime::TokioRuntime.block_on(Box::pin(async {
+            let listener = Arc::new(FailingListener::default());
+            let mux = TCPMuxDefault::from_listener(
+                Arc::new(crate::runtime::TokioRuntime),
+                listener.clone(),
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let accepts = listener.accepts.load(Ordering::Relaxed);
+            // 5 + 10 + 20 + 40 + 80 ms: about six attempts fit in 200 ms.
+            assert!(
+                (2..=10).contains(&accepts),
+                "{accepts} accept attempts in 200 ms"
+            );
+            mux.close();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let after_close = listener.accepts.load(Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(
+                listener.accepts.load(Ordering::Relaxed),
+                after_close,
+                "the loop ended on close"
+            );
+        }));
+    }
+
+    /// Only `MAX_PENDING_DISPATCHES` streams may await a first frame; a slot comes back when
+    /// its dispatch ends.
+    #[test]
+    fn pending_dispatches_are_bounded() {
+        let pending = Arc::new(AtomicUsize::new(0));
+        let permits: Vec<_> = (0..MAX_PENDING_DISPATCHES)
+            .map(|_| DispatchPermit::acquire(&pending).expect("below the bound"))
+            .collect();
+        assert!(
+            DispatchPermit::acquire(&pending).is_none(),
+            "the bound holds"
+        );
+        drop(permits);
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(
+            DispatchPermit::acquire(&pending).is_some(),
+            "slots come back"
         );
     }
 }
