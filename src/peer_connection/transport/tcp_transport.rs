@@ -9,6 +9,7 @@ use log::{debug, error, trace};
 use rtc::ice::candidate::Candidate;
 use rtc::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
+    RTCIceCandidatePair, RTCIceProtocol,
 };
 use rtc::shared::FourTuple;
 use rtc::shared::error::Result;
@@ -29,38 +30,88 @@ pub(crate) type TcpAcceptResult = (
     io::Result<(Arc<dyn AsyncTcpStream>, SocketAddr)>,
 );
 
+/// Keep the tuple alongside the pinned read so retiring one connection never
+/// cancels a read (possibly partway through a frame) on a surviving stream.
+pub(crate) struct TcpRead {
+    tuple: FourTuple,
+    future: BoxFuture<'static, TcpReadResult>,
+}
+
+impl Future for TcpRead {
+    type Output = TcpReadResult;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        self.future.as_mut().poll(cx)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct RTCTcpTransport {
     listeners: HashMap<SocketAddr, Arc<dyn AsyncTcpListener>>,
     streams: HashMap<FourTuple, Arc<dyn AsyncTcpStream>>,
     decoders: HashMap<FourTuple, TcpFrameDecoder>,
     pub(crate) accept_futures: FuturesUnordered<BoxFuture<'static, TcpAcceptResult>>,
-    pub(crate) read_futures: FuturesUnordered<BoxFuture<'static, TcpReadResult>>,
+    pub(crate) read_futures: FuturesUnordered<TcpRead>,
+    previous_streams: HashSet<FourTuple>,
 }
 
 impl RTCTcpTransport {
-    pub(crate) fn new(tcp_listeners: HashMap<SocketAddr, Arc<dyn AsyncTcpListener>>) -> Self {
-        let accept_futures = FuturesUnordered::new();
-        for (local_addr, listener) in &tcp_listeners {
-            let local_addr = *local_addr;
-            let listener = listener.clone();
-            accept_futures.push(
-                async move {
-                    match listener.accept().await {
-                        Ok((stream, peer_addr)) => (local_addr, Ok((stream, peer_addr))),
-                        Err(err) => (local_addr, Err(err)),
-                    }
-                }
-                .boxed(),
-            );
-        }
+    pub(crate) fn begin_rebind(&mut self) {
+        // RFC 6544 §9.2: release listener ports, but leave established streams,
+        // framing state and in-flight reads intact until ICE selects a pair.
+        self.accept_futures.clear();
+        self.listeners.clear();
+        self.previous_streams = self.streams.keys().copied().collect();
+    }
 
-        Self {
-            listeners: tcp_listeners,
-            streams: HashMap::new(),
-            decoders: HashMap::new(),
-            accept_futures,
-            read_futures: FuturesUnordered::new(),
+    pub(crate) fn install_listeners(
+        &mut self,
+        listeners: HashMap<SocketAddr, Arc<dyn AsyncTcpListener>>,
+    ) {
+        for (addr, listener) in listeners {
+            self.listeners.insert(addr, listener);
+            self.arm_accept(addr);
         }
+    }
+
+    pub(crate) fn awaiting_selection(&self) -> bool {
+        !self.previous_streams.is_empty()
+    }
+
+    pub(crate) fn finish_rebind(&mut self, pair: &RTCIceCandidatePair) {
+        // Use the same peer-address fallback as find_stream: active candidates
+        // advertise port 9 instead of the actual ephemeral source port.
+        let selected = match pair.local().protocol {
+            RTCIceProtocol::Udp => None,
+            RTCIceProtocol::Tcp => {
+                let remote = pair.remote();
+                let Ok(ip) = remote.address.parse() else {
+                    return;
+                };
+                let peer = SocketAddr::new(ip, remote.port);
+                if !self.has_stream_to(peer) {
+                    // An unresolved mapping is not evidence that a stream is obsolete.
+                    return;
+                }
+                Some(peer)
+            }
+            _ => return,
+        };
+        let mut retired = std::mem::take(&mut self.previous_streams);
+        retired.retain(|tuple| Some(tuple.peer_addr) != selected);
+        if retired.is_empty() {
+            return;
+        }
+        for tuple in &retired {
+            self.remove_stream(tuple);
+        }
+        self.read_futures = std::mem::take(&mut self.read_futures)
+            .into_iter()
+            .filter(|read| !retired.contains(&read.tuple))
+            .collect();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -96,6 +147,7 @@ impl RTCTcpTransport {
     }
 
     fn remove_stream(&mut self, four_tuple: &FourTuple) {
+        self.previous_streams.remove(four_tuple);
         self.streams.remove(four_tuple);
         self.decoders.remove(four_tuple);
     }
@@ -133,8 +185,9 @@ impl RTCTcpTransport {
     }
 
     fn arm_read(&mut self, four_tuple: FourTuple, stream: Arc<dyn AsyncTcpStream>) {
-        self.read_futures.push(
-            async move {
+        self.read_futures.push(TcpRead {
+            tuple: four_tuple,
+            future: async move {
                 let mut buf = vec![0u8; TCP_READ_BUF_LEN];
                 match stream.read(&mut buf).await {
                     Ok(n) => TcpReadResult::Packet { four_tuple, n, buf },
@@ -146,7 +199,7 @@ impl RTCTcpTransport {
                 }
             }
             .boxed(),
-        );
+        });
     }
 
     pub(crate) fn register_stream(
@@ -154,6 +207,7 @@ impl RTCTcpTransport {
         four_tuple: FourTuple,
         stream: Arc<dyn AsyncTcpStream>,
     ) {
+        self.previous_streams.remove(&four_tuple);
         self.streams.insert(four_tuple, stream.clone());
         self.decoders.insert(four_tuple, TcpFrameDecoder::new());
         self.arm_read(four_tuple, stream);
@@ -405,6 +459,50 @@ mod tests {
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+    #[test]
+    fn restart_retires_only_superseded_reads() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.clone().block_on(Box::pin(async move {
+            let listener = runtime
+                .wrap_tcp_listener(std::net::TcpListener::bind(addr(0)).unwrap())
+                .unwrap();
+            let local_addr = listener.local_addr().unwrap();
+            let mut transport = RTCTcpTransport::default();
+            let mut clients = Vec::new();
+            let mut peers = Vec::new();
+            for _ in 0..2 {
+                clients.push(std::net::TcpStream::connect(local_addr).unwrap());
+                let (stream, peer_addr) = listener.accept().await.unwrap();
+                peers.push((peer_addr, Arc::downgrade(&stream)));
+                transport.register_stream(
+                    FourTuple {
+                        local_addr,
+                        peer_addr,
+                    },
+                    stream,
+                );
+            }
+            transport.begin_rebind();
+            assert_eq!(transport.read_futures.len(), 2);
+            let local = RTCIceCandidate::from(&tcp_passive("127.0.0.1", local_addr.port()));
+            let remote = RTCIceCandidate::from(&tcp_passive("127.0.0.1", peers[0].0.port()));
+            transport.finish_rebind(&RTCIceCandidatePair::new(local, remote));
+            assert_eq!(transport.read_futures.len(), 1);
+            assert!(peers[0].1.upgrade().is_some());
+            assert!(peers[1].1.upgrade().is_none());
+
+            transport.begin_rebind();
+            let udp = RTCIceCandidate {
+                protocol: RTCIceProtocol::Udp,
+                ..Default::default()
+            };
+            transport.finish_rebind(&RTCIceCandidatePair::new(udp.clone(), udp));
+            assert!(transport.read_futures.is_empty());
+            assert!(peers[0].1.upgrade().is_none());
+        }));
     }
 
     #[test]

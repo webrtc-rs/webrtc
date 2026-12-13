@@ -98,6 +98,17 @@ async fn build_peer_with(
     echo: bool,
     create_dc: bool,
 ) -> Result<TestPeer> {
+    build_peer_with_rebind(tcp_mux, udp_mux, network_types, echo, create_dc, false).await
+}
+
+async fn build_peer_with_rebind(
+    tcp_mux: Option<&Arc<TCPMuxDefault>>,
+    udp_mux: Option<&Arc<UDPMuxDefault>>,
+    network_types: &[NetworkType],
+    echo: bool,
+    create_dc: bool,
+    rebind: bool,
+) -> Result<TestPeer> {
     let runtime = runtime();
     let (gather_complete_tx, gather_rx) = channel::<()>(1);
     let (connected_tx, connected_rx) = channel::<()>(1);
@@ -116,6 +127,7 @@ async fn build_peer_with(
         .with_setting_engine(
             SettingEngineBuilder::new()
                 .with_network_types(network_types.to_vec())
+                .with_discard_local_candidates_during_ice_restart(rebind)
                 .build(),
         );
     let builder = match tcp_mux {
@@ -376,6 +388,14 @@ fn ice_ufrag(sdp: &str) -> String {
 /// The client restarts ICE: the muxed server answers with rotated credentials, which its mux
 /// must route, and the data channel keeps working.
 async fn restart_and_exchange(server: &mut TestPeer, client: &mut TestPeer) -> Result<()> {
+    restart_with_check(server, client, || {}).await
+}
+
+async fn restart_with_check(
+    server: &mut TestPeer,
+    client: &mut TestPeer,
+    before_answer: impl FnOnce(),
+) -> Result<()> {
     let before = ice_ufrag(&server.pc.local_description().await.expect("answer").sdp);
     let offer = client
         .pc
@@ -395,6 +415,7 @@ async fn restart_and_exchange(server: &mut TestPeer, client: &mut TestPeer) -> R
         before,
         "an ICE restart rotates the server's ufrag (RFC 8445 §9)"
     );
+    before_answer();
     client.pc.set_remote_description(answer).await?;
 
     client
@@ -540,6 +561,66 @@ fn closing_the_only_tcp_mux_stops_the_driver() {
         })
         .await?;
         pc.close().await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn restart_preserves_the_selected_stream_while_rebinding() {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::sync::{Mutex, Weak};
+    use webrtc::runtime::{AsyncTcpListener, AsyncTcpStream};
+
+    #[derive(Debug)]
+    struct RecordingListener {
+        inner: Arc<dyn AsyncTcpListener>,
+        accepted: Mutex<Vec<Weak<dyn AsyncTcpStream>>>,
+    }
+    impl AsyncTcpListener for RecordingListener {
+        fn accept(
+            &self,
+        ) -> futures::future::BoxFuture<'_, io::Result<(Arc<dyn AsyncTcpStream>, SocketAddr)>>
+        {
+            Box::pin(async {
+                let (stream, addr) = self.inner.accept().await?;
+                self.accepted.lock().unwrap().push(Arc::downgrade(&stream));
+                Ok((stream, addr))
+            })
+        }
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.local_addr()
+        }
+    }
+
+    block_on(async {
+        let listener = Arc::new(RecordingListener {
+            inner: runtime().wrap_tcp_listener(std::net::TcpListener::bind("127.0.0.1:0")?)?,
+            accepted: Mutex::new(Vec::new()),
+        });
+        let mux = TCPMuxDefault::from_listener(runtime(), listener.clone())?;
+        let mut server =
+            build_peer_with_rebind(Some(&mux), None, &[NetworkType::Tcp4], true, false, true)
+                .await?;
+        let mut client = build_peer(None, false, true).await?;
+        exercise_pair(&mut server, &mut client, mux.local_addr()?.port()).await?;
+        let original = {
+            let streams = listener.accepted.lock().unwrap();
+            assert_eq!(streams.len(), 1);
+            streams[0].clone()
+        };
+        restart_with_check(&mut server, &mut client, || {
+            // The client has not yet received the answer.
+            assert!(
+                original.upgrade().is_some(),
+                "rebind dropped the selected TCP stream"
+            );
+        })
+        .await?;
+        server.pc.close().await?;
+        client.pc.close().await?;
+        mux.close();
         Ok::<(), anyhow::Error>(())
     })
     .unwrap();

@@ -414,6 +414,22 @@ pub(crate) enum DtlsRoute {
     Receiver(RTCRtpReceiverId),
 }
 
+/// The core bundles media and data over one ICE transport. Walk whichever
+/// negotiated route is available, including calls without an SCTP association.
+pub(super) fn selected_pair(core: &mut RTCPeerConnection) -> Option<RTCIceCandidatePair> {
+    let routes: Vec<_> = std::iter::once(DtlsRoute::Sctp)
+        .chain(core.get_senders().map(DtlsRoute::Sender))
+        .chain(core.get_receivers().map(DtlsRoute::Receiver))
+        .collect();
+    routes.into_iter().find_map(|route| {
+        route
+            .with_dtls(core, |dtls| {
+                dtls.ice_transport().get_selected_candidate_pair()
+            })
+            .flatten()
+    })
+}
+
 impl DtlsRoute {
     /// Walks to the core's DTLS view and copies out `f`'s result, so nothing borrowed escapes the
     /// lock.

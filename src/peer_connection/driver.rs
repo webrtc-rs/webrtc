@@ -39,7 +39,7 @@ use rtc::peer_connection::configuration::setting_engine::MulticastDNS;
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
 use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::{RTCMessage, TaggedRTCMessage};
-use rtc::peer_connection::state::RTCIceGatheringState;
+use rtc::peer_connection::state::{RTCIceConnectionState, RTCIceGatheringState};
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtc::sansio::Protocol;
@@ -539,8 +539,7 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     stun_gatherer: RTCStunGatherer,
     turn_relayer: RTCTurnRelayer,
     tcp_transport: RTCTcpTransport,
-    /// The remote's passive ICE-TCP addresses. Outlives `tcp_transport`, which every rebind
-    /// replaces.
+    /// The remote's passive ICE-TCP addresses, retained across listener rebinds.
     tcp_passive: TcpPassiveDialer,
     mdns_socket: Option<MdnsSocket<Arc<dyn AsyncUdpSocket>>>,
     udp_sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
@@ -656,7 +655,7 @@ where
             mdns_socket: None,
             udp_sockets: HashMap::new(),
             gso_scratch: Vec::new(),
-            tcp_transport: RTCTcpTransport::new(HashMap::new()),
+            tcp_transport: RTCTcpTransport::default(),
             tcp_passive: TcpPassiveDialer::default(),
             ice_gathering_active: false,
             stun_gathering_complete: false,
@@ -681,7 +680,7 @@ where
         }
     }
 
-    /// Builds every transport the driver owns, replacing whatever it had.
+    /// Bind listeners and sockets and rebuild the ICE gatherers.
     ///
     /// The one place sockets, listeners and gatherers come into existence — called once at the
     /// top of [`event_loop`](Self::event_loop) and again whenever an ICE restart replaces the
@@ -691,12 +690,9 @@ where
     /// Binding happens here rather than at `build()` time because a runtime's I/O resource must
     /// be created on the reactor that will poll it, and this runs inside the driver's own future.
     ///
-    /// **Old transports are dropped first.** Binding the new ones while the old are still open
-    /// fails with `EADDRINUSE` for any fixed port, which would silently reduce the rebind to a
-    /// no-op for exactly the deployments that pin their ports. The cost is that a failure here
-    /// leaves the connection with no transport — acceptable, because the only caller that hits
-    /// the failure path is a restart whose premise is that the current transport is already
-    /// unusable.
+    /// Release old listeners and UDP sockets before rebinding to reclaim fixed ports.
+    /// Established TCP streams survive the rebind until ICE selects a replacement
+    /// (RFC 6544 §9.2).
     ///
     /// **One address failing to bind is not a failure.** An address is skipped and logged, and
     /// only binding *nothing at all* is an error, because that is the only outcome the connection
@@ -749,10 +745,7 @@ where
         }
 
         // ── TCP: muxed shared listener, or per-connection binds ──
-        // The previous generation's listeners go first either way, or a rebind could not
-        // reclaim a pinned port. (Drops every accepted stream of the generation too — correct:
-        // they belong to the transport being replaced.)
-        self.tcp_transport = RTCTcpTransport::new(HashMap::new());
+        self.tcp_transport.begin_rebind();
         self.tcp_passive.forget_dials();
         if let Some(mux) = self.tcp_mux.clone() {
             self.bind_muxed_tcp(&mux)?;
@@ -1059,7 +1052,7 @@ where
             let local_addr = listener.local_addr()?;
             tcp_listeners.insert(local_addr, runtime.wrap_tcp_listener(listener)?);
         }
-        self.tcp_transport = RTCTcpTransport::new(tcp_listeners);
+        self.tcp_transport.install_listeners(tcp_listeners);
         Ok(())
     }
 
@@ -1091,11 +1084,8 @@ where
         });
     }
 
-    /// Dial again the remote's passive ICE-TCP addresses after `tcp_transport` was replaced.
-    ///
-    /// The streams dialed for the previous generation went with it. An answerer has usually
-    /// heard the restarted remote's candidates by now — they came with the offer, and this
-    /// runs for the answer — so nothing else is going to ask for them again.
+    /// Retry outstanding dials after replacing listeners. Existing streams
+    /// suppress duplicate connects to the same peer address.
     fn redial_tcp_passive(&mut self) {
         for addr in self.tcp_passive.known() {
             self.dial_tcp_passive(addr);
@@ -1824,6 +1814,17 @@ where
                 self.inner.handler.on_signaling_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(state) => {
+                if self.tcp_transport.awaiting_selection()
+                    && matches!(
+                        state,
+                        RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+                    )
+                {
+                    let mut core = self.inner.core.lock().await;
+                    if let Some(pair) = super::transport::selected_pair(&mut core) {
+                        self.tcp_transport.finish_rebind(&pair);
+                    }
+                }
                 self.inner
                     .handler
                     .on_ice_connection_state_change(state)
