@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Credit traffic from an address to the signaled remote candidate rather than a peer-reflexive one learned at the same address first. With trickle ICE, a peer's checks often beat its candidates, so the host pairs never succeeded and nomination waited `prflx_acceptance_min_wait` (one second by default) for the peer-reflexive pair. Traffic from an address now refreshes every remote candidate at it, so a peer-reflexive pair selected before the signaled candidate arrived isn't declared disconnected [#978](https://github.com/webrtc-rs/webrtc/pull/978)
+
 ### Breaking changes
 
 * remove non used `MulticastDnsMode::Unspecified` variant [#404](https://github.com/webrtc-rs/webrtc/pull/404):
