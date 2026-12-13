@@ -18,15 +18,28 @@
 //! # use std::sync::Arc;
 //! # use webrtc::peer_connection::transport::udp_mux::UDPMuxDefault;
 //! # use webrtc::peer_connection::{PeerConnectionBuilder, PeerConnectionEventHandler};
+//! # use webrtc::peer_connection::SettingEngineBuilder;
 //! # struct MyHandler;
 //! # #[async_trait::async_trait]
 //! # impl PeerConnectionEventHandler for MyHandler {}
 //! # async fn example() -> webrtc::error::Result<()> {
+//! // The mux takes its runtime and crypto provider from the application, like the
+//! // connections it serves.
+//! let runtime = webrtc::runtime::default_runtime()
+//!     .ok_or_else(|| std::io::Error::other("no async runtime"))?;
+//! let crypto_provider = webrtc::peer_connection::crypto::default_provider()
+//!     .map_err(|err| std::io::Error::other(err.to_string()))?;
 //! let socket = std::net::UdpSocket::bind("0.0.0.0:8189")?;
-//! let mux = UDPMuxDefault::new_default_runtime(socket)?;
+//! let mux = UDPMuxDefault::new(runtime.clone(), socket, crypto_provider.clone())?;
 //!
 //! let pc = PeerConnectionBuilder::<&'static str>::new()
 //!     .with_handler(Arc::new(MyHandler))
+//!     .with_runtime(runtime)
+//!     .with_setting_engine(
+//!         SettingEngineBuilder::new()
+//!             .with_crypto_provider(crypto_provider)
+//!             .build(),
+//!     )
 //!     .with_udp_mux(mux.clone())
 //!     .build()
 //!     .await?;
@@ -84,9 +97,8 @@
 //!   wakes the waiter it displaces, so its drivers take turns re-registering. Either way,
 //!   under a send buffer that stays full the drivers contend for it, so size the socket's send
 //!   buffer for the aggregate rate of every connection it carries.
-//! * **Crypto provider.** STUN checks are verified with the provider given to
-//!   [`UDPMuxDefault::new_with_crypto_provider`]; the shorter constructors use the built-in
-//!   default and fail when the crate is built without one.
+//! * **Crypto provider.** STUN checks are verified with the provider the application passes
+//!   to [`UDPMuxDefault::new`]; give it the same one the muxed connections use.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -106,8 +118,6 @@ use rtc::stun::message::{BINDING_REQUEST, Message as StunMessage, is_stun_messag
 
 use super::{gro_recv_buf_len, is_retryable_socket_recv_error};
 use crate::peer_connection::crypto;
-#[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
-use crate::runtime::default_runtime;
 use crate::runtime::{AsyncUdpSocket, Notify, RecvMeta, Runtime, Transmit};
 
 /// Inbound datagrams queued per connection. Media has no flow control to absorb a stalled
@@ -382,25 +392,16 @@ impl UDPMuxDefault {
     /// setup. A wildcard bind (`0.0.0.0:port`) serves every interface of that family — see the
     /// module documentation for what that requires of the platform.
     ///
-    /// STUN checks are verified with the built-in default crypto provider, so this fails when
-    /// the crate is built without one; use
-    /// [`new_with_crypto_provider`](Self::new_with_crypto_provider) to supply it instead.
-    pub fn new(runtime: Arc<dyn Runtime>, socket: std::net::UdpSocket) -> io::Result<Arc<Self>> {
-        Self::new_with_crypto_provider(runtime, socket, default_crypto_provider()?)
-    }
-
-    /// [`new`](Self::new) with an explicit crypto provider for verifying STUN checks.
-    ///
-    /// Pass the provider the muxed connections use (the one given to
+    /// `crypto_provider` verifies the `MESSAGE-INTEGRITY` of inbound STUN checks before their
+    /// ufrag is trusted. Pass the provider the muxed connections use (the one given to
     /// `SettingEngine::set_crypto_provider`), so the application runs one provider throughout.
-    /// Required when the crate is built without a built-in provider.
-    pub fn new_with_crypto_provider(
+    pub fn new(
         runtime: Arc<dyn Runtime>,
         socket: std::net::UdpSocket,
         crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
     ) -> io::Result<Arc<Self>> {
         let wrapped = runtime.wrap_udp_socket(socket)?;
-        Self::from_socket_with_crypto_provider(runtime, wrapped, crypto_provider)
+        Self::from_socket(runtime, wrapped, crypto_provider)
     }
 
     /// Creates a mux over an already-wrapped socket. Equivalent to [`new`](Self::new) for
@@ -411,15 +412,6 @@ impl UDPMuxDefault {
     /// or their equivalents), or inbound datagrams cannot be attributed to the interface they
     /// arrived on and will not match a host candidate. [`new`](Self::new) sets these up.
     pub fn from_socket(
-        runtime: Arc<dyn Runtime>,
-        socket: Arc<dyn AsyncUdpSocket>,
-    ) -> io::Result<Arc<Self>> {
-        Self::from_socket_with_crypto_provider(runtime, socket, default_crypto_provider()?)
-    }
-
-    /// [`from_socket`](Self::from_socket) with an explicit crypto provider; see
-    /// [`new_with_crypto_provider`](Self::new_with_crypto_provider).
-    pub fn from_socket_with_crypto_provider(
         runtime: Arc<dyn Runtime>,
         socket: Arc<dyn AsyncUdpSocket>,
         crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
@@ -444,15 +436,6 @@ impl UDPMuxDefault {
         // `close()` is an explicit shutdown, not a leak plug.
         runtime.spawn(Box::pin(Self::read_loop(Arc::downgrade(&mux))));
         Ok(mux)
-    }
-
-    /// [`new`](Self::new) on the compiled-in default runtime. Convenience for the common case;
-    /// applications that select a runtime explicitly should call `new` with it.
-    #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
-    pub fn new_default_runtime(socket: std::net::UdpSocket) -> io::Result<Arc<Self>> {
-        let runtime =
-            default_runtime().ok_or_else(|| io::Error::other("no async runtime found"))?;
-        Self::new(runtime, socket)
     }
 
     /// The reader: pull datagrams off the shared socket and route each to its connection.
@@ -746,16 +729,6 @@ impl UDPMux for UDPMuxDefault {
             .get(&handle)
             .map_or(0, |conn| conn.dropped.load(Ordering::Relaxed))
     }
-}
-
-/// The built-in default provider, or an error naming the constructor to use without one.
-fn default_crypto_provider() -> io::Result<Arc<dyn crypto::RTCCryptoProvider>> {
-    crypto::default_provider().map_err(|error| {
-        io::Error::other(format!(
-            "udp mux needs a crypto provider to verify STUN checks ({error}); \
-             use UDPMuxDefault::new_with_crypto_provider"
-        ))
-    })
 }
 
 /// ICE username fragments must be 4-256 `ice-char`s (RFC 8445 §5.2.2): ALPHA / DIGIT / '+' /
@@ -1795,7 +1768,12 @@ mod tokio_tests {
         crate::runtime::TokioRuntime.block_on(Box::pin(async {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let port = socket.local_addr().unwrap().port();
-            let mux = UDPMuxDefault::new(Arc::new(crate::runtime::TokioRuntime), socket).unwrap();
+            let mux = UDPMuxDefault::new(
+                Arc::new(crate::runtime::TokioRuntime),
+                socket,
+                crypto::default_provider().unwrap(),
+            )
+            .unwrap();
             drop(mux);
 
             for _ in 0..200 {
@@ -1816,7 +1794,12 @@ mod tokio_tests {
         crate::runtime::TokioRuntime.block_on(Box::pin(async {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let port = socket.local_addr().unwrap().port();
-            let mux = UDPMuxDefault::new(Arc::new(crate::runtime::TokioRuntime), socket).unwrap();
+            let mux = UDPMuxDefault::new(
+                Arc::new(crate::runtime::TokioRuntime),
+                socket,
+                crypto::default_provider().unwrap(),
+            )
+            .unwrap();
             mux.close();
             drop(mux);
 

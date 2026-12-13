@@ -19,6 +19,12 @@ use webrtc::runtime::{Runtime, Sender, channel};
 mod common;
 use common::{block_on, runtime, sleep, timeout};
 
+/// The provider every mux in these tests verifies STUN checks with — the same built-in one the
+/// connections default to.
+fn crypto_provider() -> Result<Arc<dyn webrtc::peer_connection::crypto::RTCCryptoProvider>> {
+    webrtc::peer_connection::crypto::default_provider().map_err(|err| anyhow::anyhow!("{err}"))
+}
+
 const TEST_MESSAGE: &str = "Hello over the shared port!";
 const ECHO_MESSAGE: &str = "Echo over the shared port!";
 
@@ -240,11 +246,7 @@ fn test_udp_mux_two_connections_share_one_fixed_port() {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        // The explicit-provider constructor, which a build without a built-in provider needs;
-        // every STUN check below is verified with the provider handed in here.
-        let crypto_provider = webrtc::peer_connection::crypto::default_provider()
-            .map_err(|err| anyhow::anyhow!("{err}"))?;
-        let mux = UDPMuxDefault::new_with_crypto_provider(runtime(), socket, crypto_provider)?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
         log::info!("UDP mux listening on port {mux_port}");
 
@@ -290,7 +292,7 @@ fn test_udp_mux_two_connections_share_one_fixed_port() {
 fn test_udp_mux_conflicts_with_udp_addrs() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket)?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
 
         struct NoopHandler;
         #[async_trait::async_trait]
@@ -322,7 +324,7 @@ fn test_udp_mux_pinned_credentials_are_unique_and_freed_on_close() {
         impl PeerConnectionEventHandler for NoopHandler {}
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket)?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
 
         let pinned_engine = || {
             SettingEngineBuilder::new()
@@ -399,7 +401,7 @@ fn run_mux_ice_restart(discard_local_candidates: bool) {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket)?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
 
         // The muxed peer offers (full ICE — ICE Lite agents cannot initiate a restart). The
@@ -556,7 +558,7 @@ fn test_udp_mux_failed_duplicate_build_keeps_the_live_connection() {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket)?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
 
         let pinned = || {
@@ -646,7 +648,7 @@ fn test_udp_mux_wildcard_listen_and_dst_ip_attribution() {
         log::info!("wildcard test over interface {nic}");
 
         let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket)?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
 
         let mut server = build_peer(Some(&mux), true, false, None).await?;

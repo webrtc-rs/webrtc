@@ -184,7 +184,10 @@ async fn async_main() -> Result<()> {
 
     // The one socket every session shares. Open or forward exactly this UDP port.
     let mux_socket = std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], MUX_UDP_PORT)))?;
-    let mux = UDPMuxDefault::new(runtime.clone(), mux_socket)?;
+    // The mux verifies STUN checks with the same provider the sessions use: the built-in default.
+    let crypto_provider = webrtc::peer_connection::crypto::default_provider()
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+    let mux = UDPMuxDefault::new(runtime.clone(), mux_socket, crypto_provider)?;
     info!("UDP mux: all sessions share {}", mux.local_addr()?);
 
     let (offer_tx, mut offer_rx) = channel::<OfferJob>(8);
