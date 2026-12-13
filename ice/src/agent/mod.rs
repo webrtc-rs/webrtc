@@ -454,7 +454,6 @@ impl Agent {
         Ok(())
     }
 
-    /// Initiates the trickle based gathering process.
     /// Replaces the STUN and TURN servers that the next gathering uses, such as the one after
     /// [`Agent::restart`]: how `setConfiguration`'s new `iceServers` take effect at the next ICE restart
     /// (<https://www.w3.org/TR/webrtc/#set-the-configuration>), for example TURN credentials renewed before
@@ -473,6 +472,7 @@ impl Agent {
         Ok(())
     }
 
+    /// Initiates the trickle based gathering process.
     pub fn gather_candidates(&self) -> Result<()> {
         if self.gathering_state.load(Ordering::SeqCst) != GatheringState::New as u8 {
             return Err(Error::ErrMultipleGatherAttempted);

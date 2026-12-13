@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* `set_configuration`'s ICE servers now take effect at the next gathering, such as an ICE restart's, so TURN credentials renewed before the ones in use expire are the ones the restart allocates with; they were stored but never used. `set_configuration` also checks everything before it changes anything, so a configuration that fails a check leaves the old one whole (W3C "set the configuration") [#975](https://github.com/webrtc-rs/webrtc/pull/975)
 * Gather relay candidates through `turn:…?transport=tcp` and `turns:` ICE servers, and IPv6-only TURN servers over UDP. `SettingEngine::set_turn_tls_config` sets the TLS client configuration for `turns:`; without one, `turns:` servers are skipped. Adds a `rustls` dependency [#976](https://github.com/webrtc-rs/webrtc/pull/976)
 * Answer an offer without a BUNDLE group by keeping its first media section on the single ICE/DTLS transport, instead of rejecting every section with port 0. This works for an audio or video section with `a=rtcp-mux`, or a data channel section. Other sections are rejected, and the answer has no BUNDLE group (RFC 9429 section 5.3.1, RFC 9143 section 7.3). The accepted section stays accepted when the peer renegotiates. Answers also no longer read another group type, such as `a=group:LS`, as the BUNDLE group [#981](https://github.com/webrtc-rs/webrtc/pull/981)
 * Deliver empty text and binary messages to `on_message` without closing the channel. [#993](https://github.com/webrtc-rs/webrtc/pull/993)

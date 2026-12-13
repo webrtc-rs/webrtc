@@ -291,17 +291,20 @@ impl RTCIceGatherer {
     }
 
     /// Replaces the servers the next gathering uses: the agent's, once it exists, and the ones it will be
-    /// created with. The agent's lock is held throughout, so an agent created meanwhile can't miss them.
-    pub(crate) async fn set_servers(&self, validated_servers: Vec<Url>) -> Result<()> {
+    /// created with. The agent's lock is held throughout, so an agent created meanwhile can't miss them. An
+    /// agent that gathers only host candidates (ICE lite) has no use for servers: it keeps none, and the new
+    /// ones are only stored, as before, since W3C's setConfiguration has no error for this.
+    pub(crate) async fn set_servers(&self, validated_servers: Vec<Url>) {
         let agent = self.agent.lock().await;
         if let Some(agent) = &*agent {
-            agent.set_urls(validated_servers.clone())?;
+            if let Err(err) = agent.set_urls(validated_servers.clone()) {
+                log::debug!("ICE servers not given to the agent: {err}");
+            }
         }
         *self
             .validated_servers
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = validated_servers;
-        Ok(())
     }
 
     pub(crate) async fn get_agent(&self) -> Option<Arc<Agent>> {
