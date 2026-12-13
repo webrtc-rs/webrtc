@@ -73,9 +73,9 @@ use driver::{
 
 use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtc::ice::candidate::Candidate;
-use rtc::ice::mdns::MulticastDnsMode;
 use rtc::ice::tcp_type::TcpType;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
+use rtc::peer_connection::configuration::setting_engine::MulticastDNS;
 use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
@@ -367,7 +367,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         };
         self.setting_engine
             .set_crypto_provider(crypto_provider.clone());
-        let mdns_mode = self.setting_engine.multicast_dns().mode;
+        let mdns = self.setting_engine.multicast_dns().clone();
         let turn_allocation_refresh_interval_cap =
             self.setting_engine.turn_allocation_refresh_interval_cap();
         // One switch, two halves (webrtc#868). The core reads this to drop the previous
@@ -398,7 +398,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             runtime,
             self.handler
                 .ok_or_else(|| std::io::Error::other("no event handler found"))?,
-            mdns_mode,
+            mdns,
             discard_local_candidates_during_ice_restart,
             self.udp_addrs,
             self.tcp_addrs,
@@ -1018,7 +1018,7 @@ impl PeerConnectionImpl {
         core: RTCPeerConnection,
         runtime: Arc<dyn Runtime>,
         handler: Arc<dyn PeerConnectionEventHandler>,
-        mdns_mode: MulticastDnsMode,
+        mdns: MulticastDNS,
         discard_local_candidates_during_ice_restart: bool,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
@@ -1080,7 +1080,7 @@ impl PeerConnectionImpl {
                 inner,
                 udp_addrs,
                 tcp_addrs,
-                mdns_mode,
+                mdns,
                 ice_servers,
                 ice_gather_policy,
                 crypto_provider,

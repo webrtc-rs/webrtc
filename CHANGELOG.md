@@ -87,6 +87,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are dialed again when an ICE restart replaces the transports. A connection without a TCP listener,
   which has no TCP candidate of its own to pair them with, dials none of them, trickled ones
   included, and at most 64 are kept.
+- A failure to open the mDNS socket no longer fails `PeerConnectionBuilder::build()` or an ICE
+  restart ([webrtc#989](https://github.com/webrtc-rs/webrtc/issues/989)). Joining `224.0.0.251`
+  on the default interface can fail, for example with `WSAEHOSTUNREACH` (10065) on Windows hosts
+  with no usable default multicast interface, and the error used to abort the bind before any
+  UDP or TCP socket existed. The UDP and TCP sockets are now bound first. In `QueryAndGather`
+  mode, mDNS tries the configured local IPv4 address first and answers only on that interface
+  (RFC 6762 §14). Queries can fall back to the default interface and then other bound IPv4
+  addresses. If every attempt fails, the connection continues without
+  mDNS, as `rtc-ice` already does, and still offers its `.local` candidates
+  (draft-ietf-mmusic-mdns-ice-candidates §3.1).
 
 ### Security
 
