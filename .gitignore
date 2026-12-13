@@ -10,3 +10,6 @@
 
 # Editor configs
 .vscode
+
+# Submodule checkout left behind when switching from master
+/rtc/
