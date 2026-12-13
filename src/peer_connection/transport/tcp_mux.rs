@@ -287,7 +287,17 @@ impl TCPMuxDefault {
     /// there is no connection it could belong to.
     async fn dispatch(mux: Weak<Self>, stream: Arc<dyn AsyncTcpStream>) {
         let Some(this) = mux.upgrade() else { return };
-        let peeked = timeout(&*this.runtime, FIRST_FRAME_TIMEOUT, Self::peek(&stream)).await;
+        // A silent peer must not keep the shared listener alive after its owners leave.
+        let runtime = this.runtime.clone();
+        let closed = this.closed_notify.listen();
+        if this.closed.load(Ordering::Acquire) {
+            return;
+        }
+        drop(this);
+        let peeked = futures::select! {
+            result = timeout(&*runtime, FIRST_FRAME_TIMEOUT, Self::peek(&stream)).fuse() => result,
+            _ = closed.fuse() => return,
+        };
         let (frame, ufrag) = match peeked {
             Ok(Ok(first)) => first,
             Ok(Err(err)) => {
@@ -302,6 +312,7 @@ impl TCPMuxDefault {
             }
         };
 
+        let Some(this) = mux.upgrade() else { return };
         let conn = this
             .ufrags
             .lock()
@@ -907,6 +918,25 @@ mod tests {
                 after_close,
                 "the loop ended on close"
             );
+        }));
+    }
+
+    #[test]
+    fn pending_first_read_does_not_keep_the_mux_alive() {
+        crate::runtime::TokioRuntime.block_on(Box::pin(async {
+            let mux = mux();
+            let weak = Arc::downgrade(&mux);
+            let listener = mux
+                .runtime
+                .wrap_tcp_listener(std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+                .unwrap();
+            let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut dispatch = Box::pin(TCPMuxDefault::dispatch(weak.clone(), stream));
+            assert!(futures::poll!(&mut dispatch).is_pending());
+            drop(mux);
+            assert!(weak.upgrade().is_none(), "an idle stream retained the mux");
+            assert!(futures::poll!(&mut dispatch).is_ready());
         }));
     }
 
