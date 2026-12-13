@@ -176,7 +176,7 @@ impl Stream {
     ///
     /// Returns `Error::ErrShortBuffer` if `p` is too short.
     /// After the reading half of this stream is shut down or the stream was reset, messages that
-    /// were already queued are returned first; then it returns `0` (end of stream).
+    /// were already readable are returned first; then it returns `0` (end of stream).
     pub async fn read(&self, p: &mut [u8]) -> Result<usize> {
         let (n, _) = self.read_sctp(p).await?;
         Ok(n)
@@ -186,7 +186,7 @@ impl Stream {
     ///
     /// Returns `Error::ErrShortBuffer` if `p` is too short.
     /// After the reading half of this stream is shut down or the stream was reset, messages that
-    /// were already queued are returned first; then it returns
+    /// were already readable are returned first; then it returns
     /// `(0, PayloadProtocolIdentifier::Unknown)` (end of stream).
     pub async fn read_sctp(&self, p: &mut [u8]) -> Result<(usize, PayloadProtocolIdentifier)> {
         loop {
@@ -198,22 +198,22 @@ impl Stream {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
-            // Read the queue before checking `read_shutdown`: a stream reset is only
-            // processed once all of the stream's data has arrived, so the queue may still
-            // hold messages. EOF only when the read side is shut down and the queue is empty.
-            let result = {
-                let mut reassembly_queue = self.reassembly_queue.lock().await;
-                reassembly_queue.read(p)
+            // Observe the queue and shutdown under the same lock. Otherwise DATA
+            // followed by a reset could arrive after an empty read but before the
+            // shutdown check, causing us to return EOF with a message still queued.
+            let (result, read_shutdown) = {
+                let mut queue = self.reassembly_queue.lock().await;
+                (queue.read(p), self.read_shutdown.load(Ordering::SeqCst))
             };
 
             match result {
                 Ok(_) | Err(Error::ErrShortBuffer { .. }) => return result,
-                Err(_) if self.read_shutdown.load(Ordering::SeqCst) => {
-                    return Ok((0, PayloadProtocolIdentifier::Unknown));
-                }
                 Err(_) => {
                     #[cfg(test)]
                     self.run_read_wait_hook();
+                    if read_shutdown {
+                        return Ok((0, PayloadProtocolIdentifier::Unknown));
+                    }
                     // wait for the next chunk to become available
                     notified.await;
                 }
@@ -224,6 +224,9 @@ impl Stream {
     pub(crate) async fn handle_data(&self, pd: ChunkPayloadData) {
         let readable = {
             let mut reassembly_queue = self.reassembly_queue.lock().await;
+            if self.read_shutdown.load(Ordering::SeqCst) {
+                return;
+            }
             if reassembly_queue.push(pd) {
                 let readable = reassembly_queue.is_readable();
                 log::debug!("[{}] reassemblyQueue readable={}", self.name, readable);
@@ -249,6 +252,9 @@ impl Stream {
         // the reassembly_queue.
         let readable = {
             let mut reassembly_queue = self.reassembly_queue.lock().await;
+            if self.read_shutdown.load(Ordering::SeqCst) {
+                return;
+            }
             reassembly_queue.forward_tsn_for_ordered(ssn);
             reassembly_queue.is_readable()
         };
@@ -395,7 +401,7 @@ impl Stream {
     /// Shuts down the read, write, or both halves of this stream.
     ///
     /// Pending and future writes on a shut-down write half fail. Pending and future reads on a
-    /// shut-down read half first return the messages that were already queued, then end of
+    /// shut-down read half first return the messages that were already readable, then end of
     /// stream (see [`Stream::read_sctp`]).
     ///
     /// Resets the stream when both halves of this stream are shutdown.

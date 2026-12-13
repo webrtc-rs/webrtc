@@ -228,3 +228,68 @@ async fn test_poll_stream() -> std::result::Result<(), io::Error> {
 
     Ok(())
 }
+
+fn ordered_chunk(ssn: u16) -> ChunkPayloadData {
+    ChunkPayloadData {
+        stream_sequence_number: ssn,
+        tsn: u32::from(ssn),
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from_static(b"last"),
+        payload_type: PayloadProtocolIdentifier::Binary,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn test_read_shutdown_between_empty_read_and_wait() -> Result<()> {
+    let s = Arc::new(create_test_stream());
+    let weak = Arc::downgrade(&s);
+    *s.read_wait_hook.lock().unwrap() = Some(Box::new(move || {
+        let s = weak.upgrade().unwrap();
+        // Simulate DATA followed by a reset as soon as the reader releases the queue.
+        s.reassembly_queue
+            .try_lock()
+            .unwrap()
+            .push(ordered_chunk(0));
+        s.read_notifier.notify_one();
+        s.read_shutdown.store(true, Ordering::SeqCst);
+        s.read_notifier.notify_waiters();
+    }));
+
+    let mut buf = [0; 4];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut buf))
+        .await
+        .expect("reader missed shutdown")?;
+    assert_eq!(&buf[..n], b"last");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_shutdown_drains_only_pre_shutdown_data() -> Result<()> {
+    let s = create_test_stream();
+    s.handle_data(ordered_chunk(0)).await;
+    s.shutdown(Shutdown::Read).await?;
+    s.handle_data(ordered_chunk(1)).await;
+
+    let mut buf = [0; 4];
+    assert_eq!(s.read(&mut buf).await?, 4);
+    assert_eq!(s.read(&mut buf).await?, 0);
+    s.handle_data(ordered_chunk(2)).await;
+    assert_eq!(s.read(&mut buf).await?, 0);
+    assert_eq!(s.get_num_bytes_in_reassembly_queue().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_read_shutdown_ignores_late_forward_tsn() -> Result<()> {
+    let s = create_test_stream();
+    s.handle_data(ordered_chunk(1)).await;
+    s.shutdown(Shutdown::Read).await?;
+
+    let mut buf = [0; 4];
+    assert_eq!(s.read(&mut buf).await?, 0);
+    s.handle_forward_tsn_for_ordered(0).await;
+    assert_eq!(s.read(&mut buf).await?, 0);
+    Ok(())
+}
