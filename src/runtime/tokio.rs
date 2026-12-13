@@ -379,6 +379,11 @@ struct TcpStream {
 }
 
 impl AsyncTcpStream for TcpStream {
+    #[cfg(test)]
+    fn tcp_nodelay(&self) -> io::Result<bool> {
+        self.read_half.as_ref().nodelay()
+    }
+
     fn read<'a, 'b>(
         &'a self,
         buf: &'b mut [u8],

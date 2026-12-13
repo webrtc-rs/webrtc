@@ -443,6 +443,12 @@ pub trait AsyncTcpListener: Send + Sync + Debug + 'static {
 
 /// Abstract implementation of a TCP stream for runtime independence.
 pub trait AsyncTcpStream: Send + Sync + Debug + 'static {
+    /// Inspect the owned socket directly in runtime conformance tests.
+    #[cfg(test)]
+    fn tcp_nodelay(&self) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Read bytes from the stream.
     fn read<'a, 'b>(
         &'a self,
@@ -647,42 +653,16 @@ mod default_impl_tests {
 /// Nagle has to be off on every stream a runtime makes, connected or accepted: ICE-TCP and
 /// TURN-over-TCP put each packet in its own small write, and Nagle would hold one back until the
 /// previous one is acknowledged.
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(feature = "runtime-smol", feature = "runtime-tokio")))]
 mod nodelay_tests {
     use super::*;
-
-    /// TCP_NODELAY as the kernel reports it for this process's socket with exactly these
-    /// local and peer addresses, or `None` if there is no such socket. Read from the socket
-    /// itself rather than from the code that was supposed to set it. The peer is part of the
-    /// key because an accepted stream shares its local address with the listener.
-    fn nodelay_of(local_addr: SocketAddr, peer_addr: SocketAddr) -> Option<bool> {
-        use std::os::fd::{BorrowedFd, RawFd};
-
-        // `/dev/fd` lists this process's open descriptors on both Linux and macOS.
-        for entry in std::fs::read_dir("/dev/fd").expect("/dev/fd is readable") {
-            let Ok(entry) = entry else { continue };
-            let Ok(fd) = entry.file_name().to_string_lossy().parse::<RawFd>() else {
-                continue;
-            };
-            // SAFETY: borrowed for this check only; nothing here closes or consumes it.
-            let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-            let socket = socket2::SockRef::from(&borrowed);
-            let (Ok(local), Ok(peer)) = (socket.local_addr(), socket.peer_addr()) else {
-                continue;
-            };
-            if local.as_socket() == Some(local_addr) && peer.as_socket() == Some(peer_addr) {
-                return socket.tcp_nodelay().ok();
-            }
-        }
-        None
-    }
 
     /// Nagle on the stream `runtime.connect_tcp` opens.
     async fn connected_nodelay(runtime: &dyn Runtime) -> Option<bool> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
         let addr = listener.local_addr().expect("its address");
         let stream = runtime.connect_tcp(addr).await.expect("the connection");
-        nodelay_of(stream.local_addr().unwrap(), stream.peer_addr().unwrap())
+        stream.tcp_nodelay().ok()
     }
 
     /// Nagle on the stream a listener wrapped by `runtime` accepts.
@@ -696,7 +676,7 @@ mod nodelay_tests {
         let client = std::net::TcpStream::connect(listen_addr).expect("a connection");
         let (stream, from) = listener.accept().await.expect("the accepted stream");
         assert_eq!(from, client.local_addr().unwrap());
-        nodelay_of(stream.local_addr().unwrap(), stream.peer_addr().unwrap())
+        stream.tcp_nodelay().ok()
     }
 
     #[cfg(feature = "runtime-tokio")]
