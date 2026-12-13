@@ -32,6 +32,7 @@ use rtc::ice::candidate::Candidate;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::mdns::{MDNS_PORT, MulticastSocket};
 use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::setting_engine::MulticastDNS;
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
 use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
 use rtc::peer_connection::message::{RTCMessage, TaggedRTCMessage};
@@ -536,7 +537,7 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// The remote's passive ICE-TCP addresses. Outlives `tcp_transport`, which every rebind
     /// replaces.
     tcp_passive: TcpPassiveDialer,
-    mdns_socket: Option<Arc<dyn AsyncUdpSocket>>,
+    mdns_socket: Option<MdnsSocket<Arc<dyn AsyncUdpSocket>>>,
     udp_sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
     /// Reused scratch buffer for concatenating a run of same-destination datagrams
     /// into one UDP GSO send (see [`flush_writes`](Self::flush_writes)).
@@ -567,7 +568,7 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// than the ones that existed when the connection was built.
     udp_addrs: Vec<A>,
     tcp_addrs: Vec<A>,
-    mdns_mode: MulticastDnsMode,
+    mdns: MulticastDNS,
     ice_servers: Vec<RTCIceServer>,
     ice_gather_policy: RTCIceTransportPolicy,
     crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
@@ -592,7 +593,7 @@ where
         inner: Arc<PeerConnectionRef>,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
-        mdns_mode: MulticastDnsMode,
+        mdns: MulticastDNS,
         ice_servers: Vec<RTCIceServer>,
         ice_gather_policy: RTCIceTransportPolicy,
         crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
@@ -629,7 +630,7 @@ where
             pending_data_channel_events: HashMap::new(),
             udp_addrs,
             tcp_addrs,
-            mdns_mode,
+            mdns,
             ice_servers,
             ice_gather_policy,
             crypto_provider,
@@ -661,10 +662,8 @@ where
     /// behind (webrtc#874), and taking the whole connection down for it would throw away every
     /// interface that is still there — the ones the restart exists to move onto.
     ///
-    /// **mDNS socket setup is opportunistic.** Matching `rtc-ice`, failing to open or wrap the
-    /// mDNS multicast socket on the default interface (e.g. Windows `WSAEHOSTUNREACH` / 10065
-    /// when joining `224.0.0.251`) falls back to bound non-loopback IPv4 interfaces and, if none
-    /// succeed, logs a warning and continues without mDNS so IP-based ICE paths remain available.
+    /// mDNS setup is opportunistic. Recheck the advertised address against the bound
+    /// interfaces on every restart. Losing that interface must not disable IP-based ICE.
     async fn bind_transports(&mut self) -> Result<()> {
         let runtime = Arc::clone(&self.inner.runtime);
 
@@ -727,7 +726,7 @@ where
             ));
         }
 
-        if self.mdns_mode != MulticastDnsMode::Disabled {
+        if self.mdns.mode != MulticastDnsMode::Disabled {
             // Sorted so the fallback order does not depend on `HashMap` iteration order.
             // `bind_mdns_socket_with` drops unusable and repeated addresses.
             let mut fallback_ipv4s: Vec<Ipv4Addr> = self
@@ -739,7 +738,7 @@ where
                 })
                 .collect();
             fallback_ipv4s.sort_unstable();
-            self.mdns_socket = bind_mdns_socket_with(&fallback_ipv4s, |iface| {
+            self.mdns_socket = bind_mdns_socket_with(&self.mdns, &fallback_ipv4s, |iface| {
                 runtime.wrap_udp_socket(open_mdns_socket(iface)?)
             });
         }
@@ -810,7 +809,8 @@ where
             .udp_sockets
             .iter()
             .map(|(addr, sock)| (*addr, sock.clone()))
-            .chain(self.mdns_socket.iter().filter_map(|socket| {
+            .chain(self.mdns_socket.iter().filter_map(|binding| {
+                let socket = &binding.socket;
                 socket
                     .local_addr()
                     .ok()
@@ -1062,7 +1062,8 @@ where
                                     // that no longer exist.
                                     udp_socket_list = new_sockets
                                         .into_iter()
-                                        .chain(self.mdns_socket.iter().filter_map(|socket| {
+                                        .chain(self.mdns_socket.iter().filter_map(|binding| {
+                                            let socket = &binding.socket;
                                             socket
                                                 .local_addr()
                                                 .ok()
@@ -1205,8 +1206,13 @@ where
         if msg.transport.transport_protocol == TransportProtocol::TCP {
             self.tcp_transport.write(&msg).await
         } else if msg.transport.peer_addr.port() == MDNS_PORT {
-            if let Some(socket) = &self.mdns_socket {
-                Ok(socket
+            if let Some(binding) = &self.mdns_socket {
+                if !binding.can_send(msg.transport.local_addr.ip()) {
+                    trace!("Suppressing mDNS answer for an unavailable interface");
+                    return Ok(0);
+                }
+                Ok(binding
+                    .socket
                     .send_to(&msg.message, msg.transport.peer_addr)
                     .await?)
             } else {
@@ -2366,30 +2372,64 @@ where
     }
 }
 
-/// Opportunistically open and wrap the mDNS multicast socket.
-///
-/// Tries the default IPv4 interface (`None` -> `0.0.0.0`) first, then each
-/// unique non-unspecified, non-loopback IPv4 interface in `fallback_interfaces`.
-/// Returns `None` if every attempt fails so callers can keep IP-based ICE
-/// transports operational.
+struct MdnsSocket<S> {
+    socket: S,
+    // Only a socket explicitly joined and sending on this address may advertise it.
+    answer_ip: Option<Ipv4Addr>,
+}
+
+impl<S> MdnsSocket<S> {
+    fn can_send(&self, local_ip: IpAddr) -> bool {
+        // rtc-mdns uses an unspecified source for queries and the A record's
+        // address for answers. A fallback socket can still resolve remote names.
+        local_ip.is_unspecified() || self.answer_ip.map(IpAddr::V4) == Some(local_ip)
+    }
+}
+
+/// RFC 6762 §14 requires the advertised address to be valid on the sending link.
+/// Try that interface first, including explicitly configured loopback. Otherwise
+/// use the default and then other bound interfaces for queries only.
 fn bind_mdns_socket_with<S, F>(
+    mdns: &MulticastDNS,
     fallback_interfaces: &[Ipv4Addr],
     mut open_on_interface: F,
-) -> Option<S>
+) -> Option<MdnsSocket<S>>
 where
     F: FnMut(Option<Ipv4Addr>) -> std::io::Result<S>,
 {
+    let mut tried = Vec::new();
+    if mdns.mode == MulticastDnsMode::QueryAndGather
+        && let Some(IpAddr::V4(ip)) = mdns.local_ip
+        && !ip.is_unspecified()
+        && fallback_interfaces.contains(&ip)
+    {
+        tried.push(ip);
+        match open_on_interface(Some(ip)) {
+            Ok(socket) => {
+                return Some(MdnsSocket {
+                    socket,
+                    answer_ip: Some(ip),
+                });
+            }
+            Err(err) => debug!("Cannot answer mDNS on configured interface {ip}: {err}"),
+        }
+    }
+
     // Not a warning yet: on a host where the default interface cannot join the group this
     // happens on every bind and ICE restart, and a fallback below usually succeeds.
     let default_err = match open_on_interface(None) {
-        Ok(socket) => return Some(socket),
+        Ok(socket) => {
+            return Some(MdnsSocket {
+                socket,
+                answer_ip: None,
+            });
+        }
         Err(err) => {
             debug!("Failed to open mDNS socket on the default interface: {err}");
             err
         }
     };
 
-    let mut tried = Vec::new();
     for &iface in fallback_interfaces {
         if iface.is_unspecified() || iface.is_loopback() || tried.contains(&iface) {
             continue;
@@ -2398,7 +2438,10 @@ where
         match open_on_interface(Some(iface)) {
             Ok(socket) => {
                 debug!("Initialized mDNS socket on fallback IPv4 interface {iface}");
-                return Some(socket);
+                return Some(MdnsSocket {
+                    socket,
+                    answer_ip: None,
+                });
             }
             Err(err) => {
                 debug!("Skipping mDNS socket on IPv4 interface {iface}: {err}");
@@ -2420,8 +2463,7 @@ where
 /// *receives*. Queries and answers leave through `IP_MULTICAST_IF`, which still points at the
 /// OS default unless set, so a socket that joined on a fallback interface would keep sending
 /// through the default one, the interface that just failed. It is set here to the same
-/// interface, which also keeps an answer's addresses valid on the link it is sent on
-/// (RFC 6762 §14).
+/// interface. The binding separately checks the address inside each answer.
 fn open_mdns_socket(interface: Option<Ipv4Addr>) -> std::io::Result<std::net::UdpSocket> {
     let Some(interface) = interface else {
         return MulticastSocket::new().into_std();
@@ -2461,7 +2503,10 @@ mod tests {
                 inner.clone(),
                 vec![],
                 vec![],
-                MulticastDnsMode::Disabled,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
                 vec![],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
@@ -2857,14 +2902,88 @@ mod tests {
     }
 
     #[test]
+    fn mdns_gather_uses_the_advertised_interface_and_rechecks_it_on_restart() {
+        use rtc::mdns::{Mdns, MdnsConfig};
+
+        let lan = Ipv4Addr::new(10, 0, 0, 2);
+        let wifi = Ipv4Addr::new(192, 168, 1, 25);
+        let settings = MulticastDNS {
+            mode: MulticastDnsMode::QueryAndGather,
+            local_ip: Some(wifi.into()),
+            ..Default::default()
+        };
+        // Both links work, but only Wi-Fi can advertise the configured A record.
+        let binding = bind_mdns_socket_with(&settings, &[lan, wifi], Ok).unwrap();
+        assert_eq!(binding.socket, Some(wifi));
+
+        let now = Instant::now();
+        let mut client = Mdns::new(now, MdnsConfig::default());
+        let mut responder = Mdns::new(
+            now,
+            MdnsConfig::default()
+                .with_local_names(vec!["host.local".to_owned()])
+                .with_local_ip(wifi.into()),
+        );
+        client.query_now(now, "host.local");
+        let mut query = client.poll_write().unwrap();
+        let query_ip = query.transport.local_addr.ip();
+        query.transport.peer_addr = "192.168.1.30:5353".parse().unwrap();
+        query.transport.local_addr = SocketAddr::new(wifi.into(), MDNS_PORT);
+        responder.handle_read(query).unwrap();
+        let answer = responder.poll_write().unwrap();
+        let answer_ip = answer.transport.local_addr.ip();
+        assert_eq!(answer_ip, IpAddr::V4(wifi));
+        assert!(binding.can_send(answer_ip));
+        assert!(binding.can_send(query_ip));
+
+        // After a handover the default route is usable but Wi-Fi is gone.
+        let rebound = bind_mdns_socket_with(&settings, &[lan], Ok).unwrap();
+        assert_eq!(rebound.socket, None);
+        assert!(rebound.can_send(query_ip));
+        assert!(!rebound.can_send(answer_ip));
+    }
+
+    #[test]
+    fn mdns_failed_advertised_interface_keeps_fallback_query_only() {
+        let lan = Ipv4Addr::new(10, 0, 0, 2);
+        let wifi = Ipv4Addr::new(192, 168, 1, 25);
+        let settings = MulticastDNS {
+            mode: MulticastDnsMode::QueryAndGather,
+            local_ip: Some(wifi.into()),
+            ..Default::default()
+        };
+        let mut attempted = Vec::new();
+        let binding = bind_mdns_socket_with(&settings, &[lan, wifi], |iface| {
+            attempted.push(iface);
+            if iface == Some(lan) {
+                Ok(lan)
+            } else {
+                Err(std::io::Error::from_raw_os_error(10065))
+            }
+        })
+        .unwrap();
+        assert_eq!(attempted, [Some(wifi), None, Some(lan)]);
+        assert!(binding.can_send(Ipv4Addr::UNSPECIFIED.into()));
+        assert!(!binding.can_send(wifi.into()));
+    }
+
+    #[test]
     fn mdns_bind_uses_default_interface_when_available() {
         let mut attempted = Vec::new();
-        let socket = bind_mdns_socket_with(&[Ipv4Addr::new(192, 168, 1, 25)], |iface| {
-            attempted.push(iface);
-            Ok("default-mdns")
-        });
+        let socket = bind_mdns_socket_with(
+            &MulticastDNS {
+                mode: MulticastDnsMode::QueryOnly,
+                local_ip: Some(Ipv4Addr::new(192, 168, 1, 25).into()),
+                ..Default::default()
+            },
+            &[Ipv4Addr::new(192, 168, 1, 25)],
+            |iface| {
+                attempted.push(iface);
+                Ok("default-mdns")
+            },
+        );
 
-        assert_eq!(socket, Some("default-mdns"));
+        assert_eq!(socket.unwrap().socket, "default-mdns");
         assert_eq!(attempted, vec![None]);
     }
 
@@ -2874,6 +2993,7 @@ mod tests {
         let other = Ipv4Addr::new(10, 0, 0, 2);
         let mut attempted = Vec::new();
         let socket = bind_mdns_socket_with(
+            &MulticastDNS::default(),
             &[
                 Ipv4Addr::UNSPECIFIED,
                 Ipv4Addr::LOCALHOST,
@@ -2891,18 +3011,21 @@ mod tests {
             },
         );
 
-        assert_eq!(socket, Some(wlan));
+        assert_eq!(socket.unwrap().socket, wlan);
         assert_eq!(attempted, vec![None, Some(other), Some(wlan)]);
     }
 
     #[test]
     fn mdns_bind_returns_none_when_all_interfaces_fail() {
         let mut attempted = Vec::new();
-        let socket: Option<()> =
-            bind_mdns_socket_with(&[Ipv4Addr::new(192, 168, 1, 25)], |iface| {
+        let socket: Option<MdnsSocket<()>> = bind_mdns_socket_with(
+            &MulticastDNS::default(),
+            &[Ipv4Addr::new(192, 168, 1, 25)],
+            |iface| {
                 attempted.push(iface);
                 Err(std::io::Error::from_raw_os_error(10065))
-            });
+            },
+        );
 
         assert!(socket.is_none());
         assert_eq!(attempted, vec![None, Some(Ipv4Addr::new(192, 168, 1, 25))]);
