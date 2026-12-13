@@ -280,3 +280,9 @@ bench = false
 name = "udp-mux"
 path = "examples/udp-mux/udp-mux.rs"
 bench = false
+
+[[example]]
+name = "tcp-mux"
+path = "examples/tcp-mux/tcp-mux.rs"
+bench = false
+required-features = ["runtime-tokio"]

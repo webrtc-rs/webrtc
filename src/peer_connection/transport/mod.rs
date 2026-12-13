@@ -55,6 +55,7 @@ pub(crate) mod stun_gatherer;
 pub(crate) mod tcp_transport;
 pub(crate) mod turn_relayer;
 
+pub mod tcp_mux;
 pub mod udp_mux;
 
 /// Plain single-datagram UDP receive buffer size (no GRO coalescing).
@@ -411,6 +412,22 @@ pub(crate) enum DtlsRoute {
     Sender(RTCRtpSenderId),
     /// Reached through a receiver's `transport()`.
     Receiver(RTCRtpReceiverId),
+}
+
+/// The core bundles media and data over one ICE transport. Walk whichever
+/// negotiated route is available, including calls without an SCTP association.
+pub(super) fn selected_pair(core: &mut RTCPeerConnection) -> Option<RTCIceCandidatePair> {
+    let routes: Vec<_> = std::iter::once(DtlsRoute::Sctp)
+        .chain(core.get_senders().map(DtlsRoute::Sender))
+        .chain(core.get_receivers().map(DtlsRoute::Receiver))
+        .collect();
+    routes.into_iter().find_map(|route| {
+        route
+            .with_dtls(core, |dtls| {
+                dtls.ice_transport().get_selected_candidate_pair()
+            })
+            .flatten()
+    })
 }
 
 impl DtlsRoute {
