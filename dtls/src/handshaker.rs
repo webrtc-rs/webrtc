@@ -101,6 +101,22 @@ pub(crate) struct HandshakeConfig {
     //mu sync.Mutex
 }
 
+/// The crypto provider the certificate verifiers use: the process-wide default if one is installed, as rustls's
+/// deprecated `WebPki*Verifier::builder()` chose, otherwise ring, which this crate enables. Unlike `builder()`, it
+/// doesn't install a process-wide default, and it doesn't panic when the dependency graph enables more than one of
+/// rustls's providers.
+pub(crate) fn verifier_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| {
+            // rustls 0.23.48 deprecates ring's provider for its lack of post-quantum key exchange. Only its
+            // signature verification algorithms are used here, to check certificates; DTLS's key exchange isn't
+            // rustls's. rustls falls back to it the same way.
+            #[allow(deprecated)]
+            Arc::new(rustls::crypto::ring::default_provider())
+        })
+}
+
 pub fn gen_self_signed_root_cert() -> rustls::RootCertStore {
     let mut certs = rustls::RootCertStore::empty();
     certs
@@ -131,9 +147,10 @@ impl Default for HandshakeConfig {
             insecure_skip_verify: false,
             insecure_verification: false,
             verify_peer_certificate: None,
-            server_cert_verifier: rustls::client::WebPkiServerVerifier::builder(Arc::new(
-                gen_self_signed_root_cert(),
-            ))
+            server_cert_verifier: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(gen_self_signed_root_cert()),
+                verifier_crypto_provider(),
+            )
             .build()
             .unwrap(),
             client_cert_verifier: None,

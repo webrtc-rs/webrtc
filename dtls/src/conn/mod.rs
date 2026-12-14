@@ -257,28 +257,34 @@ impl DTLSConn {
                 >= ClientAuthType::VerifyClientCertIfGiven as u8
             {
                 Some(
-                    rustls::server::WebPkiClientVerifier::builder(Arc::new(config.client_cas))
+                    rustls::server::WebPkiClientVerifier::builder_with_provider(
+                        Arc::new(config.client_cas),
+                        verifier_crypto_provider(),
+                    )
+                    .allow_unauthenticated()
+                    .build()
+                    .unwrap_or(
+                        rustls::server::WebPkiClientVerifier::builder_with_provider(
+                            Arc::new(gen_self_signed_root_cert()),
+                            verifier_crypto_provider(),
+                        )
                         .allow_unauthenticated()
                         .build()
-                        .unwrap_or(
-                            rustls::server::WebPkiClientVerifier::builder(Arc::new(
-                                gen_self_signed_root_cert(),
-                            ))
-                            .allow_unauthenticated()
-                            .build()
-                            .unwrap(),
-                        ),
+                        .unwrap(),
+                    ),
                 )
             } else {
                 None
             },
-            server_cert_verifier: rustls::client::WebPkiServerVerifier::builder(Arc::new(
-                config.roots_cas,
-            ))
+            server_cert_verifier: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(config.roots_cas),
+                verifier_crypto_provider(),
+            )
             .build()
             .unwrap_or(
-                rustls::client::WebPkiServerVerifier::builder(
+                rustls::client::WebPkiServerVerifier::builder_with_provider(
                     Arc::new(gen_self_signed_root_cert()),
+                    verifier_crypto_provider(),
                 )
                 .build()
                 .unwrap(),
