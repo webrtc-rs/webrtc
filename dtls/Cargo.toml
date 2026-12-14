@@ -13,7 +13,6 @@ repository = "https://github.com/webrtc-rs/webrtc/tree/master/dtls"
 util = { workspace = true, default-features = false, features = ["conn"] }
 
 byteorder = "1"
-rand_core = "0.6"
 p256 = { version = "0.14", features = ["default", "ecdh", "ecdsa", "getrandom"] }
 p384 = { version = "0.14", features = ["ecdh", "getrandom"] }
 rand = "0.9"
@@ -38,7 +37,7 @@ tokio = { version = "1.32.0", features = [
     "time",
 ] }
 async-trait = "0.1"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
 x509-parser = "0.16"
 der-parser = "9.0"
 rcgen = "0.13"
