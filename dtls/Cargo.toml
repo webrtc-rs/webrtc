@@ -37,7 +37,7 @@ tokio = { version = "1.32.0", features = [
     "time",
 ] }
 async-trait = "0.1"
-x25519-dalek = { version = "3", features = ["getrandom", "static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 x509-parser = "0.16"
 der-parser = "9.0"
 rcgen = "0.13"
