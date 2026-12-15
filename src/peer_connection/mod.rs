@@ -115,17 +115,24 @@ pub use rtc::peer_connection::{
         setting_engine::{SettingEngine, SettingEngineBuilder},
     },
     event::{
-        RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent,
-        RTCPeerConnectionIceEvent, RTCTrackEvent,
+        RTCDataChannelEvent, RTCIceCandidateErrorCause, RTCPeerConnectionEvent,
+        RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent, RTCTrackEvent,
     },
     sdp::{RTCSdpType, RTCSessionDescription},
     state::{
         RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState,
     },
     transport::{
-        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters, RTCIceProtocol,
+        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters,
+        RTCIceProtocol, RTCIceServerTransportProtocol,
     },
 };
+/// The TURN over TLS configuration types `SettingEngineBuilder::with_turn_tls` takes, and the
+/// `rustls` that names a `TurnTlsTrust`'s root store or verifier.
+#[cfg(feature = "turn-tls")]
+pub mod turn_tls {
+    pub use rtc::turn::tls::{TurnTlsConfig, TurnTlsConfigError, TurnTlsTrust, rustls};
+}
 
 /// Trait for handling peer connection events asynchronously
 ///
@@ -449,6 +456,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         let mdns = self.setting_engine.multicast_dns().clone();
         let turn_allocation_refresh_interval_cap =
             self.setting_engine.turn_allocation_refresh_interval_cap();
+        let turn_tls = transport::turn_stream::turn_tls_setting(&self.setting_engine);
         // One switch, two halves (webrtc#868). The core reads this to drop the previous
         // generation's local candidates on restart; this layer reads the same flag to replace the
         // sockets those candidates named. Exposing a second builder knob here would let the two
@@ -487,6 +495,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             self.dedicated_reactor_pool_size,
             data_channel_send_buffer_limit,
             turn_allocation_refresh_interval_cap,
+            turn_tls,
             crypto_provider,
         )
         .await
@@ -1124,6 +1133,7 @@ impl PeerConnectionImpl {
         dedicated_reactor_pool_size: usize,
         data_channel_send_buffer_limit: usize,
         turn_allocation_refresh_interval_cap: Option<Duration>,
+        turn_tls: transport::turn_stream::TurnTlsSetting,
         crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
     ) -> Result<Self> {
         let configuration = core.get_configuration();
@@ -1190,6 +1200,7 @@ impl PeerConnectionImpl {
                 crypto_provider,
                 discard_local_candidates_during_ice_restart,
                 turn_allocation_refresh_interval_cap,
+                turn_tls,
             );
 
             if let Err(e) = driver.event_loop(driver_event_rx, init_tx).await {
@@ -1754,7 +1765,7 @@ impl PeerConnection for PeerConnectionImpl {
 }
 
 #[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
-pub(crate) use tests::new_test_peer_connection;
+pub(crate) use tests::{new_test_peer_connection, new_test_peer_connection_with_handler};
 
 // A built-in provider is required: these construct real peer connections, and construction
 // resolves a provider. The no-built-in configuration is exercised by the provider tests in
@@ -1788,11 +1799,34 @@ mod tests {
         Arc<PeerConnectionRef>,
         crate::runtime::Receiver<PeerConnectionDriverEvent>,
     ) {
+        build_test_peer_connection(
+            Arc::new(DummyHandler),
+            discard_local_candidates_during_ice_restart,
+        )
+    }
+
+    /// A test connection whose events go to `handler`.
+    pub(crate) async fn new_test_peer_connection_with_handler(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+    ) -> (
+        Arc<PeerConnectionRef>,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
+        build_test_peer_connection(handler, false)
+    }
+
+    /// A test connection whose events go to `handler`, with the ICE-restart rebind setting given.
+    fn build_test_peer_connection(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+        discard_local_candidates_during_ice_restart: bool,
+    ) -> (
+        Arc<PeerConnectionRef>,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
         let core = RTCPeerConnectionBuilder::new()
             .build(Instant::now())
             .unwrap();
         let runtime = default_runtime().expect("test requires a runtime feature");
-        let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(DummyHandler);
         let (driver_event_tx, driver_event_rx) = channel::<PeerConnectionDriverEvent>(1);
 
         let inner = Arc::new(PeerConnectionRef {

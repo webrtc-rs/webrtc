@@ -106,6 +106,23 @@ default body, or accept the major bump.
 enums exhaustively is normal, correct user code and we do not want to break it for a variant
 we have no plan to add.
 
+## Decisions — re-exported items
+
+Items defined in `rtc` and re-exported here carry the decision recorded in
+`rtc/docs/semver.md`; re-exporting one ties this crate's semver to it.
+
+| Item | Path in `webrtc` | Decision |
+|---|---|---|
+| `RTCIceCandidateErrorCause` | `peer_connection` | `#[non_exhaustive]`: an error taxonomy that grows as transports and server types are added. |
+| `TurnTlsConfig` | `peer_connection::turn_tls` (feature `turn-tls`) | Struct with private fields, built with `TurnTlsConfig::new`. |
+| `TurnTlsTrust` | `peer_connection::turn_tls` (feature `turn-tls`) | `#[non_exhaustive]`: trust sources can be added. |
+| `TurnTlsConfigError` | `peer_connection::turn_tls` (feature `turn-tls`) | `#[non_exhaustive]`: an error taxonomy. |
+| `rustls` | `peer_connection::turn_tls::rustls` (feature `turn-tls`) | The rustls crate the TURN client uses; a rustls major bump is a breaking change here. |
+
+The `turn_tls` module re-exports only what `SettingEngineBuilder::with_turn_tls` takes. The
+TLS session, server-name and test-support types of `rtc::turn::tls` are not published through
+`webrtc`, because no `webrtc` API accepts or returns them.
+
 ## When adding a new public item
 
 - **New public enum**: decide exhaustive-or-not *at the point of introduction* and record it
