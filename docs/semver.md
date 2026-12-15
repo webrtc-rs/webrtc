@@ -106,6 +106,15 @@ default body, or accept the major bump.
 enums exhaustively is normal, correct user code and we do not want to break it for a variant
 we have no plan to add.
 
+## Decisions — re-exported items
+
+Items defined in `rtc` and re-exported here carry the decision recorded in
+`rtc/docs/semver.md`; re-exporting one ties this crate's semver to it.
+
+| Item | Path in `webrtc` | Decision |
+|---|---|---|
+| `RTCIceCandidateErrorCause` | `peer_connection` | `#[non_exhaustive]`: an error taxonomy that grows as transports and server types are added. |
+
 ## When adding a new public item
 
 - **New public enum**: decide exhaustive-or-not *at the point of introduction* and record it
