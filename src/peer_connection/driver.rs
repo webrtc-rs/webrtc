@@ -2646,10 +2646,17 @@ where
         messages
     }
 
+    /// First sends what the core has queued while the relayed addresses still route, so the
+    /// SCTP ABORT and DTLS `close_notify` that `close()` queues reach a peer over the relay
+    /// instead of being dropped, which would leave that peer to time out.
+    ///
     /// Releases every TURN allocation (Refresh with LIFETIME=0) and sends the releases before
     /// the driver stops, so the server frees them now rather than when their lifetime expires
     /// (webrtc#903). The sockets are about to go, so this is the last chance to send them.
     async fn release_turn_allocations(&mut self) {
+        if let Err(err) = self.poll_writes().await {
+            error!("Failed to send the closing packets: {}", err);
+        }
         if let Err(err) = self.turn_relayer.close() {
             error!("Failed to close turn_relayer: {}", err);
         }

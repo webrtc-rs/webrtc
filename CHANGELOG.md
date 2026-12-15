@@ -128,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   addresses. If every attempt fails, the connection continues without
   mDNS, as `rtc-ice` already does, and still offers its `.local` candidates
   (draft-ietf-mmusic-mdns-ice-candidates §3.1).
+- `close()` on a connection whose selected pair is relayed through TURN, UDP relays included,
+  now sends its SCTP ABORT and DTLS `close_notify` before releasing the allocations. They used
+  to be dropped, because the release removes the relayed addresses first, so the remote
+  noticed the close only through ICE consent: in the mock reproduction its data channel had
+  still not closed 60 s after `close()`. The remote now receives the ABORT and `close_notify`
+  at once, so its data channels close immediately, and the TURN Refresh with lifetime 0
+  follows. The remote's ICE connection state still changes only when consent expires.
 
 ### Security
 
