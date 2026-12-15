@@ -1754,7 +1754,7 @@ impl PeerConnection for PeerConnectionImpl {
 }
 
 #[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
-pub(crate) use tests::new_test_peer_connection;
+pub(crate) use tests::{new_test_peer_connection, new_test_peer_connection_with_handler};
 
 // A built-in provider is required: these construct real peer connections, and construction
 // resolves a provider. The no-built-in configuration is exercised by the provider tests in
@@ -1788,11 +1788,34 @@ mod tests {
         Arc<PeerConnectionRef>,
         crate::runtime::Receiver<PeerConnectionDriverEvent>,
     ) {
+        build_test_peer_connection(
+            Arc::new(DummyHandler),
+            discard_local_candidates_during_ice_restart,
+        )
+    }
+
+    /// A test connection whose events go to `handler`.
+    pub(crate) async fn new_test_peer_connection_with_handler(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+    ) -> (
+        Arc<PeerConnectionRef>,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
+        build_test_peer_connection(handler, false)
+    }
+
+    /// A test connection whose events go to `handler`, with the ICE-restart rebind setting given.
+    fn build_test_peer_connection(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+        discard_local_candidates_during_ice_restart: bool,
+    ) -> (
+        Arc<PeerConnectionRef>,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
         let core = RTCPeerConnectionBuilder::new()
             .build(Instant::now())
             .unwrap();
         let runtime = default_runtime().expect("test requires a runtime feature");
-        let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(DummyHandler);
         let (driver_event_tx, driver_event_rx) = channel::<PeerConnectionDriverEvent>(1);
 
         let inner = Arc::new(PeerConnectionRef {
