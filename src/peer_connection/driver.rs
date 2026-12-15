@@ -2928,13 +2928,13 @@ where
         // of gives its connection back. Before the relayer's events, so what follows is handled
         // in this pass.
         for four_tuple in self.tcp_transport.take_closed_turn_streams() {
-            if let Err(err) =
-                self.turn_relayer
-                    .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(FiveTuple {
-                        local_addr: four_tuple.local_addr,
-                        peer_addr: four_tuple.peer_addr,
-                        transport_protocol: TransportProtocol::TCP,
-                    }))
+            if let Err(err) = self
+                .turn_relayer
+                .handle_event(RTCTurnRelayEventIn::StreamClosed(FiveTuple {
+                    local_addr: four_tuple.local_addr,
+                    peer_addr: four_tuple.peer_addr,
+                    transport_protocol: TransportProtocol::TCP,
+                }))
             {
                 error!("TURN relayer could not drop {:?}: {}", four_tuple, err);
             }
