@@ -123,7 +123,8 @@ pub use rtc::peer_connection::{
         RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState,
     },
     transport::{
-        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters, RTCIceProtocol,
+        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters,
+        RTCIceProtocol, RTCIceServerTransportProtocol,
     },
 };
 
