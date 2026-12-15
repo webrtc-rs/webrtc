@@ -1124,6 +1124,12 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                             }
                         }
                         TurnEvent::BindingResponse(_, _) | TurnEvent::BindingError(_, _) => {}
+                        TurnEvent::AllocateResponse(tid, _) | TurnEvent::AllocateError(tid, _) => {
+                            warn!(
+                                "Ignoring a late Allocate response {:?} from {}: no allocation is pending on it",
+                                tid, key.peer_addr
+                            );
+                        }
                         _ => {
                             warn!("Ignoring unknown TurnEvent variant");
                         }
