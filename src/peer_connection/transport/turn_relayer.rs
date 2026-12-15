@@ -1,5 +1,8 @@
 //! TURN relayer for async peer connections.
 
+use super::turn_stream::{
+    PendingServer, RelayServerTransport, TurnStreamConnectId, TurnStreamProtection,
+};
 use super::{Resolution, ResolutionRequest};
 use crate::runtime::Runtime;
 use log::{debug, error, trace, warn};
@@ -28,14 +31,6 @@ use std::time::{Duration, Instant};
 
 const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
 
-/// A TURN server awaiting resolution: its URL, its `host:port`, and whether it is reached
-/// over TCP.
-type PendingServer = (IceUrl, String, bool);
-
-/// Identifies a TCP connect across relayer instances: an ICE restart builds a new relayer,
-/// and a connect the old one asked for must not be mistaken for one the new one did.
-static NEXT_TCP_CONNECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 /// A TCP connection the host has been asked to open, and what to do once it is.
 #[derive(Debug)]
 struct PendingTcpConnect {
@@ -53,11 +48,12 @@ pub(crate) enum RTCTurnRelayEventIn {
 pub(crate) enum RTCTurnRelayEventOut {
     LocalIceCandidate(RTCIceCandidateInit),
     TurnGatheringComplete,
-    /// Open a TCP connection to a TURN server and report it with
-    /// [`on_tcp_connected`](RTCTurnRelayer::on_tcp_connected) under `id`.
+    /// Open a stream to a TURN server, secure it as `protection` says, and report it
+    /// with [`on_tcp_connected`](RTCTurnRelayer::on_tcp_connected) under `id`.
     ConnectTcp {
-        id: u64,
+        id: TurnStreamConnectId,
         server: SocketAddr,
+        protection: TurnStreamProtection,
     },
 }
 
@@ -97,7 +93,7 @@ pub(crate) struct RTCTurnRelayer {
     /// allocation, so they are kept apart and sent first.
     retirement_wouts: VecDeque<TaggedBytesMut>,
     /// TCP connects the host is working on, by id.
-    pending_tcp: HashMap<u64, PendingTcpConnect>,
+    pending_tcp: HashMap<TurnStreamConnectId, PendingTcpConnect>,
     /// TCP connections whose client is gone, for the host to close.
     released_tcp: Vec<FourTuple>,
     wouts: VecDeque<TaggedBytesMut>,
@@ -225,7 +221,7 @@ impl RTCTurnRelayer {
     /// four-tuple to register as a TURN stream, or `None` when there is nothing to keep.
     pub(crate) fn on_tcp_connected(
         &mut self,
-        id: u64,
+        id: TurnStreamConnectId,
         result: std::io::Result<FourTuple>,
     ) -> Result<Option<FourTuple>> {
         let Some(pending) = self.pending_tcp.remove(&id) else {
@@ -347,6 +343,30 @@ impl RTCTurnRelayer {
         self.relay_addrs.contains_key(&local_addr)
     }
 
+    /// Returns how to reach the server `url` names, or `None` (logged) when this relayer cannot.
+    fn relay_server_transport(&self, url: &IceUrl) -> Option<RelayServerTransport> {
+        if url.is_secure() {
+            return self.secure_relay_server_transport(url);
+        }
+        match url.proto.to_string().as_str() {
+            "udp" => Some(RelayServerTransport::Udp),
+            "tcp" => Some(RelayServerTransport::Tcp(TurnStreamProtection::Plain)),
+            other => {
+                warn!(
+                    "Skipping TURN url {} with unsupported transport {}",
+                    url, other
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns `None` (logged): this build has no TURN over TLS.
+    fn secure_relay_server_transport(&self, url: &IceUrl) -> Option<RelayServerTransport> {
+        warn!("Skipping unsupported secure TURN url {}", url);
+        None
+    }
+
     /// Start gathering and return the TURN servers that must be resolved before any
     /// allocation can start, if there are any.
     ///
@@ -391,25 +411,16 @@ impl RTCTurnRelayer {
                     continue;
                 }
 
-                if url.is_secure() {
-                    warn!("Skipping unsupported secure TURN url {}", url);
+                let Some(transport) = self.relay_server_transport(&url) else {
                     continue;
-                }
-
-                let over_tcp = match url.proto.to_string().as_str() {
-                    "udp" => false,
-                    "tcp" => true,
-                    other => {
-                        warn!(
-                            "Skipping TURN url {} with unsupported transport {}",
-                            url, other
-                        );
-                        continue;
-                    }
                 };
 
                 let server_addr = format!("{}:{}", url.host, url.port);
-                servers.push((url, server_addr, over_tcp));
+                servers.push(PendingServer {
+                    url,
+                    address: server_addr,
+                    transport,
+                });
             }
         }
 
@@ -417,8 +428,12 @@ impl RTCTurnRelayer {
             self.complete_if_idle();
             return Ok(None);
         }
-        let request =
-            ResolutionRequest::new(servers.iter().map(|(_, addr, _)| addr.clone()).collect());
+        let request = ResolutionRequest::new(
+            servers
+                .iter()
+                .map(|server| server.address.clone())
+                .collect(),
+        );
         self.pending_resolution = Some((request.id, servers));
         Ok(Some(request))
     }
@@ -436,7 +451,15 @@ impl RTCTurnRelayer {
             }
         };
 
-        for ((url, turn_server_addr, over_tcp), resolution) in servers.iter().zip(resolutions) {
+        for (
+            PendingServer {
+                url,
+                address: turn_server_addr,
+                transport,
+            },
+            resolution,
+        ) in servers.iter().zip(resolutions)
+        {
             let resolved_addrs = match resolution {
                 Resolution::Resolved(addrs) => addrs,
                 Resolution::Failed(err) => {
@@ -456,7 +479,7 @@ impl RTCTurnRelayer {
                 }
             };
 
-            if *over_tcp {
+            if let RelayServerTransport::Tcp(protection) = transport {
                 // One connection per server and address family: its source address is
                 // the kernel's choice and has nothing to do with the UDP sockets. They
                 // still say which families this host has, so dial those — unless there
@@ -477,7 +500,7 @@ impl RTCTurnRelayer {
                     else {
                         continue;
                     };
-                    let id = NEXT_TCP_CONNECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let id = TurnStreamConnectId::next();
                     self.pending_tcp.insert(
                         id,
                         PendingTcpConnect {
@@ -486,8 +509,11 @@ impl RTCTurnRelayer {
                             password: url.password.clone(),
                         },
                     );
-                    self.events
-                        .push_back(RTCTurnRelayEventOut::ConnectTcp { id, server });
+                    self.events.push_back(RTCTurnRelayEventOut::ConnectTcp {
+                        id,
+                        server,
+                        protection: protection.clone(),
+                    });
                 }
                 continue;
             }
@@ -1802,6 +1828,48 @@ mod tests {
         std::iter::from_fn(|| relayer.poll_event()).collect()
     }
 
+    /// A plain `turn:` URL is reached over UDP, and `?transport=tcp` over TCP.
+    #[test]
+    fn relay_transport_is_derived_once_from_the_url() {
+        let mut relayer = RTCTurnRelayer::new(
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)],
+            vec![RTCIceServer {
+                urls: vec![
+                    "turn:h:3478".to_owned(),
+                    "turn:h:3478?transport=tcp".to_owned(),
+                ],
+                username: "user".to_owned(),
+                credential: "pass".to_owned(),
+            }],
+            RTCIceTransportPolicy::Relay,
+            None,
+            crate::runtime::default_runtime().expect("test requires a runtime feature"),
+            rtc::crypto::default_provider().expect("a built-in crypto provider for tests"),
+        );
+        relayer
+            .begin_gather()
+            .expect("begin gathering")
+            .expect("the server's host must be resolved");
+        let (_, servers) = relayer
+            .pending_resolution
+            .as_ref()
+            .expect("a pending resolution");
+        assert!(
+            matches!(
+                servers
+                    .iter()
+                    .map(|server| &server.transport)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [
+                    RelayServerTransport::Udp,
+                    RelayServerTransport::Tcp(TurnStreamProtection::Plain)
+                ]
+            ),
+            "a turn: URL is reached over UDP and ?transport=tcp over plain TCP"
+        );
+    }
+
     /// `turn:…?transport=tcp` is no longer skipped: gathering asks the host for a connection
     /// and stays open until it hears back.
     #[test]
@@ -1828,7 +1896,7 @@ mod tests {
         });
     }
 
-    fn connect_id(relayer: &mut RTCTurnRelayer) -> u64 {
+    fn connect_id(relayer: &mut RTCTurnRelayer) -> TurnStreamConnectId {
         events(relayer)
             .into_iter()
             .find_map(|e| match e {

@@ -6,6 +6,7 @@ use super::transport::stun_gatherer::{
     RTCStunGatherEventIn, RTCStunGatherEventOut, RTCStunGatherer,
 };
 use super::transport::turn_relayer::{RTCTurnRelayEventIn, RTCTurnRelayEventOut, RTCTurnRelayer};
+use super::transport::turn_stream::{TurnStreamConnectId, TurnStreamProtection};
 use super::transport::{Resolution, ResolutionRequest, resolve_ice_servers};
 use crate::data_channel::{DataChannelEvent, DataChannelImpl, RTCDataChannelId};
 use crate::media_stream::track_local::TrackLocalEvent;
@@ -519,8 +520,11 @@ pub(crate) enum PeerConnectionDriverEvent {
         id: u64,
         resolutions: Vec<Resolution>,
     },
-    /// The outcome of a TCP connect the TURN relayer asked for.
-    TurnTcpConnected(u64, io::Result<(FourTuple, Arc<dyn AsyncTcpStream>)>),
+    /// The outcome of a stream connect the TURN relayer asked for.
+    TurnTcpConnected(
+        TurnStreamConnectId,
+        io::Result<(FourTuple, Arc<dyn AsyncTcpStream>)>,
+    ),
     WriteNotify,
     UpdateIceConfiguration {
         ice_servers: Vec<RTCIceServer>,
@@ -1788,7 +1792,11 @@ where
                 self.turn_gathering_complete = true;
                 self.finish_gathering_if_ready().await;
             }
-            RTCTurnRelayEventOut::ConnectTcp { id, server } => {
+            RTCTurnRelayEventOut::ConnectTcp {
+                id,
+                server,
+                protection: TurnStreamProtection::Plain,
+            } => {
                 // Connect off the driver: a server that drops the SYN would otherwise hold
                 // every peer connection event for as long as the attempt lasts.
                 let runtime = self.inner.runtime.clone();
