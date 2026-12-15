@@ -1444,7 +1444,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
 // resolves a provider. The no-built-in configuration is exercised by the provider tests in
 // `tests/`, which supply their own.
 #[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bytes::BytesMut;
     use rtc::peer_connection::configuration::RTCIceServer;
@@ -2932,6 +2932,20 @@ mod tests {
             .on_tcp_connected(id, Ok(tcp_tuple()))
             .expect("a client over the connection");
         relayer
+    }
+
+    /// A TCP relayer whose allocation over the returned connection is up.
+    pub(crate) fn tcp_relayer_with_allocation() -> (RTCTurnRelayer, FourTuple) {
+        let mut relayer = connected_tcp_relayer();
+        let retry = pass_the_challenge(&mut relayer, tcp_transport());
+        let relayed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 49999);
+        let success = allocate_success(retry.transaction_id, Some(relayed));
+        relayer
+            .handle_read(reply_on(tcp_transport(), &success.raw))
+            .expect("the relayer takes the Allocate success");
+        let _ = events(&mut relayer);
+        assert!(relayer.contains_local_addr(relayed), "the allocation is up");
+        (relayer, tcp_tuple())
     }
 
     fn invalid_url_events() -> Vec<RTCTurnRelayEventOut> {

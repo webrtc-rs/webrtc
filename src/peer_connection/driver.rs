@@ -735,10 +735,7 @@ where
             }
             // The relayer is replaced below; hand back its TCP connections first, or nothing
             // ever closes them.
-            for four_tuple in self.turn_relayer.take_released_tcp_streams() {
-                self.tcp_transport.release_turn_stream(&four_tuple);
-            }
-            self.write_tls_outgoing().await;
+            self.release_turn_streams().await;
 
             // Drop before binding — a configured fixed port cannot be reclaimed while its
             // previous socket still holds it.
@@ -1864,6 +1861,15 @@ where
         }
     }
 
+    /// Closes the TCP connections the relayer has let go of and writes their closing TLS
+    /// bytes, so each `close_notify` follows that connection's last TURN message.
+    async fn release_turn_streams(&mut self) {
+        for four_tuple in self.turn_relayer.take_released_tcp_streams() {
+            self.tcp_transport.release_turn_stream(&four_tuple);
+        }
+        self.write_tls_outgoing().await;
+    }
+
     /// Writes the bytes TLS sessions on TURN streams queued, in order: what reading produced, the
     /// alert of a failed session, and the `close_notify` of a released one. A failed write ends
     /// the stream, which the relayer hears as `StreamClosed`.
@@ -2700,6 +2706,8 @@ where
     /// Releases every TURN allocation (Refresh with LIFETIME=0) and sends the releases before
     /// the driver stops, so the server frees them now rather than when their lifetime expires
     /// (webrtc#903). The sockets are about to go, so this is the last chance to send them.
+    /// Each TCP connection to a TURN server is then closed, a TLS one with `close_notify`
+    /// after its release.
     async fn release_turn_allocations(&mut self) {
         if let Err(err) = self.turn_relayer.close() {
             error!("Failed to close turn_relayer: {}", err);
@@ -2707,6 +2715,7 @@ where
         if let Err(err) = self.poll_writes().await {
             error!("Failed to send TURN allocation releases: {}", err);
         }
+        self.release_turn_streams().await;
     }
 
     /// One pass over everything a wakeup can have made ready, in dependency order, so the
@@ -2989,10 +2998,7 @@ where
 
         // Drain after polling: a terminal Allocate failure can release a stream
         // in this pass, with no further I/O or timer to wake the driver.
-        for four_tuple in self.turn_relayer.take_released_tcp_streams() {
-            self.tcp_transport.release_turn_stream(&four_tuple);
-        }
-        self.write_tls_outgoing().await;
+        self.release_turn_streams().await;
     }
 
     async fn poll_turn_reads(&mut self) -> Result<()> {
@@ -3273,6 +3279,68 @@ mod tests {
                     .is_err()
             );
             assert!(driver.poll_timeout().await >= unrelated);
+        }));
+    }
+
+    /// Closing ends each TLS stream to a TURN server with its allocation's release and then a
+    /// clean TLS close, both written before the driver returns.
+    #[cfg(all(
+        feature = "turn-tls-test-support",
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+    ))]
+    #[test]
+    fn closing_releases_the_allocation_then_closes_its_tls_stream() {
+        use crate::peer_connection::new_test_peer_connection;
+        use crate::peer_connection::transport::turn_relayer::tests::tcp_relayer_with_allocation;
+        use crate::peer_connection::transport::turn_stream::TurnStreamSecurity;
+        use crate::peer_connection::transport::turn_stream::test_support::{
+            MemoryStream, established,
+        };
+        use rtc::stun::message::{Getter, METHOD_REFRESH, Message as StunMessage};
+        use rtc::turn::proto::lifetime::Lifetime;
+        use rtc::turn::tls::test_support::{TestCa, TestTlsClientState};
+
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let (inner, _events) = new_test_peer_connection().await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS::default(),
+                vec![],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
+            );
+            let (relayer, four_tuple) = tcp_relayer_with_allocation();
+            driver.turn_relayer = relayer;
+            let (session, mut server) = established(&TestCa::generate());
+            let stream = MemoryStream::silent();
+            driver.tcp_transport.register_turn_stream(
+                four_tuple,
+                stream.clone(),
+                TurnStreamSecurity::Secured(Box::new(session)),
+            );
+
+            driver.release_turn_allocations().await;
+
+            let observed = server.observe(&stream.take_written());
+            assert_eq!(observed.client, TestTlsClientState::ClosedCleanly);
+            let mut refresh = StunMessage::new();
+            refresh.raw = observed.plaintext;
+            refresh.decode().expect("the plaintext is one STUN message");
+            assert_eq!(refresh.typ.method, METHOD_REFRESH);
+            let mut lifetime = Lifetime::default();
+            lifetime.get_from(&refresh).expect("a LIFETIME");
+            assert_eq!(lifetime.0, Duration::ZERO);
         }));
     }
 
