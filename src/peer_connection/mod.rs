@@ -115,8 +115,8 @@ pub use rtc::peer_connection::{
         setting_engine::{SettingEngine, SettingEngineBuilder},
     },
     event::{
-        RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent,
-        RTCPeerConnectionIceEvent, RTCTrackEvent,
+        RTCDataChannelEvent, RTCIceCandidateErrorCause, RTCPeerConnectionEvent,
+        RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent, RTCTrackEvent,
     },
     sdp::{RTCSdpType, RTCSessionDescription},
     state::{
