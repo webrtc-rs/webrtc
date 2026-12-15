@@ -7,7 +7,7 @@ use super::transport::stun_gatherer::{
 };
 use super::transport::turn_relayer::{RTCTurnRelayEventIn, RTCTurnRelayEventOut, RTCTurnRelayer};
 use super::transport::turn_stream::{
-    TurnStreamConnectError, TurnStreamConnectId, TurnStreamProtection,
+    ConnectedTurnStream, TurnStreamConnectError, TurnStreamConnectId, TurnTlsSetting,
 };
 use super::transport::{Resolution, ResolutionRequest, resolve_ice_servers};
 use crate::data_channel::{DataChannelEvent, DataChannelImpl, RTCDataChannelId};
@@ -525,7 +525,7 @@ pub(crate) enum PeerConnectionDriverEvent {
     /// The outcome of a stream connect the TURN relayer asked for.
     TurnTcpConnected(
         TurnStreamConnectId,
-        std::result::Result<(FourTuple, Arc<dyn AsyncTcpStream>), TurnStreamConnectError>,
+        std::result::Result<ConnectedTurnStream, TurnStreamConnectError>,
     ),
     WriteNotify,
     UpdateIceConfiguration {
@@ -619,6 +619,8 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// old candidates and replacing the transports they name are the same decision (webrtc#868).
     discard_local_candidates_during_ice_restart: bool,
     turn_allocation_refresh_interval_cap: Option<Duration>,
+    /// The TLS configuration for `turns:` servers, from the setting engine.
+    turn_tls: TurnTlsSetting,
 }
 
 impl<A> PeerConnectionDriver<A>
@@ -645,6 +647,7 @@ where
         crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
         discard_local_candidates_during_ice_restart: bool,
         turn_allocation_refresh_interval_cap: Option<Duration>,
+        turn_tls: TurnTlsSetting,
     ) -> Self {
         let runtime = Arc::clone(&inner.runtime);
         Self {
@@ -689,6 +692,7 @@ where
             crypto_provider,
             discard_local_candidates_during_ice_restart,
             turn_allocation_refresh_interval_cap,
+            turn_tls,
         }
     }
 
@@ -734,6 +738,7 @@ where
             for four_tuple in self.turn_relayer.take_released_tcp_streams() {
                 self.tcp_transport.release_turn_stream(&four_tuple);
             }
+            self.write_tls_outgoing().await;
 
             // Drop before binding — a configured fixed port cannot be reclaimed while its
             // previous socket still holds it.
@@ -1124,7 +1129,7 @@ where
             self.ice_gather_policy,
             Arc::clone(&runtime),
         );
-        self.turn_relayer = RTCTurnRelayer::new(
+        let turn_relayer = RTCTurnRelayer::new(
             local_addrs,
             ice_servers,
             self.ice_gather_policy,
@@ -1132,6 +1137,9 @@ where
             runtime,
             Arc::clone(&self.crypto_provider),
         );
+        #[cfg(feature = "turn-tls")]
+        let turn_relayer = turn_relayer.with_turn_tls(self.turn_tls.clone());
+        self.turn_relayer = turn_relayer;
     }
 
     /// Mark the connection closing and wake any sender parked in send back-pressure.
@@ -1633,6 +1641,7 @@ where
                 tcp_read_result = tcp_read_future => {
                     if let Some(Some(res) ) = tcp_read_result {
                         let packets = self.tcp_transport.on_read(self.inner.runtime.now(), res);
+                        self.write_tls_outgoing().await;
                         self.ensure_transport()?;
                         for packet in packets {
                             if let Err(err) = self.handle_read(packet).await {
@@ -1662,7 +1671,9 @@ where
 
     async fn handle_write(&mut self, msg: TaggedBytesMut) -> Result<usize> {
         if msg.transport.transport_protocol == TransportProtocol::TCP {
-            self.tcp_transport.write(&msg).await
+            let written = self.tcp_transport.write(&msg).await;
+            self.write_tls_outgoing().await;
+            written
         } else if msg.transport.peer_addr.port() == MDNS_PORT {
             if let Some(binding) = &self.mdns_socket {
                 if !binding.can_send(msg.transport.local_addr.ip()) {
@@ -1800,7 +1811,7 @@ where
             RTCTurnRelayEventOut::ConnectTcp {
                 id,
                 server,
-                protection: TurnStreamProtection::Plain,
+                protection,
             } => {
                 // Connect off the driver: a server that drops the SYN would otherwise hold
                 // every peer connection event for as long as the attempt lasts.
@@ -1809,7 +1820,7 @@ where
                 self.inner.runtime.spawn(Box::pin(async move {
                     // A connected stream that cannot name both of its ends has no
                     // four-tuple to route by; it is a failed connect, not a guess.
-                    let result = TurnStreamConnectError::from_deadline(
+                    let connected = TurnStreamConnectError::from_deadline(
                         crate::runtime::timeout(
                             &*runtime,
                             TURN_TCP_CONNECT_TIMEOUT,
@@ -1832,12 +1843,36 @@ where
                             })
                             .map_err(TurnStreamConnectError::Connect)
                     });
+                    let result = match connected {
+                        Ok((tuple, stream)) => protection
+                            .secure(&*runtime, &stream, tuple.local_addr)
+                            .await
+                            .map(|security| ConnectedTurnStream {
+                                tuple,
+                                stream,
+                                security,
+                            }),
+                        Err(err) => Err(err),
+                    };
                     // overflow: detached — this task's only job is to hand the result
                     // over; a full channel parks it alone.
                     let _ = tx
                         .send(PeerConnectionDriverEvent::TurnTcpConnected(id, result))
                         .await;
                 }));
+            }
+        }
+    }
+
+    /// Writes the bytes TLS sessions on TURN streams queued, in order: what reading produced, the
+    /// alert of a failed session, and the `close_notify` of a released one. A failed write ends
+    /// the stream, which the relayer hears as `StreamClosed`.
+    async fn write_tls_outgoing(&mut self) {
+        for outgoing in self.tcp_transport.take_tls_outgoing() {
+            if let Err(err) = outgoing.stream.write_all(&outgoing.bytes).await {
+                error!("Writing TLS bytes to a TURN server failed: {}", err);
+                self.tcp_transport
+                    .turn_stream_write_failed(&outgoing.four_tuple);
             }
         }
     }
@@ -2418,14 +2453,19 @@ where
             }
             PeerConnectionDriverEvent::TurnTcpConnected(id, result) => {
                 let (connected, stream) = match result {
-                    Ok((four_tuple, stream)) => (Ok(four_tuple), Some(stream)),
+                    Ok(connected) => (Ok(connected.tuple), Some(connected)),
                     Err(err) => (Err(err), None),
                 };
                 match self.turn_relayer.on_tcp_connected(id, connected) {
                     Ok(Some(four_tuple)) => {
-                        if let Some(stream) = stream {
+                        if let Some(connected) = stream {
                             trace!("TURN TCP connection established: {:?}", four_tuple);
-                            self.tcp_transport.register_turn_stream(four_tuple, stream);
+                            self.tcp_transport.register_turn_stream(
+                                four_tuple,
+                                connected.stream,
+                                connected.security,
+                            );
+                            self.write_tls_outgoing().await;
                         }
                     }
                     // Not wanted any more, or failed: an unregistered stream closes on drop.
@@ -2952,6 +2992,7 @@ where
         for four_tuple in self.turn_relayer.take_released_tcp_streams() {
             self.tcp_transport.release_turn_stream(&four_tuple);
         }
+        self.write_tls_outgoing().await;
     }
 
     async fn poll_turn_reads(&mut self) -> Result<()> {
@@ -3201,6 +3242,9 @@ mod tests {
                 provider,
                 false,
                 None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
             );
             let (handle, socket) = mux.register_conn().unwrap();
             driver.mux_conn = Some((handle, socket));
@@ -3278,6 +3322,9 @@ mod tests {
                 rtc::crypto::default_provider().unwrap(),
                 false,
                 None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
             );
 
             assert!(driver.turn_relayer.begin_gather().unwrap().is_none());
@@ -3330,6 +3377,9 @@ mod tests {
                 rtc::crypto::default_provider().unwrap(),
                 false,
                 None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
             );
 
             // Pause registration while another driver task observes the local
