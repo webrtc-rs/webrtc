@@ -36,12 +36,49 @@ use std::time::{Duration, Instant};
 
 const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
 
+/// The RFC 8445 §5.1.2.1 priority of a relay candidate reached over TLS: type preference 0,
+/// local preference 63535 (below the 65535 of a relay reached over UDP or TCP), component 1.
+#[cfg(feature = "turn-tls")]
+const TLS_RELAY_PRIORITY: u32 = (63535 << 8) + 255;
+
+/// Whether a TURN client reaches its server over TLS, which ranks its relay candidate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ServerLink {
+    /// Over UDP or plain TCP.
+    Plain,
+    /// Over TLS on TCP.
+    #[cfg(feature = "turn-tls")]
+    Tls,
+}
+
+impl ServerLink {
+    /// Returns the link a TURN stream with `protection` gives its client.
+    fn of(protection: &TurnStreamProtection) -> Self {
+        match protection {
+            TurnStreamProtection::Plain => Self::Plain,
+            #[cfg(feature = "turn-tls")]
+            TurnStreamProtection::Tls { .. } => Self::Tls,
+        }
+    }
+
+    /// Returns the priority to build a relay candidate with; zero has the candidate compute
+    /// it from its type and local preference.
+    fn candidate_priority(self) -> u32 {
+        match self {
+            Self::Plain => 0,
+            #[cfg(feature = "turn-tls")]
+            Self::Tls => TLS_RELAY_PRIORITY,
+        }
+    }
+}
+
 /// A TCP connection the host has been asked to open, and what to do once it is.
 #[derive(Debug)]
 struct PendingTcpConnect {
     url: String,
     username: String,
     password: String,
+    link: ServerLink,
 }
 
 #[derive(Debug)]
@@ -98,6 +135,7 @@ impl Allocation {
 struct ManagedTurnClient {
     client: TurnClient,
     url: String,
+    link: ServerLink,
     allocation: Allocation,
 }
 
@@ -359,6 +397,7 @@ impl RTCTurnRelayer {
             ManagedTurnClient {
                 client,
                 url: pending.url,
+                link: pending.link,
                 allocation: Allocation::Pending {
                     allocate_tid,
                     mapped: None,
@@ -645,6 +684,7 @@ impl RTCTurnRelayer {
                             url: url_text.clone(),
                             username: url.username.clone(),
                             password: url.password.clone(),
+                            link: ServerLink::of(protection),
                         },
                     );
                     self.events.push_back(RTCTurnRelayEventOut::ConnectTcp {
@@ -755,6 +795,7 @@ impl RTCTurnRelayer {
                     ManagedTurnClient {
                         client,
                         url: url_text.clone(),
+                        link: ServerLink::Plain,
                         allocation: Allocation::Pending {
                             allocate_tid,
                             mapped: None,
@@ -804,7 +845,12 @@ impl RTCTurnRelayer {
             if let Allocation::Ready { relay, mapped } = managed_client.allocation {
                 self.events
                     .push_back(RTCTurnRelayEventOut::LocalIceCandidate(
-                        Self::build_local_candidate(relay, mapped, &managed_client.url)?,
+                        Self::build_local_candidate(
+                            relay,
+                            mapped,
+                            &managed_client.url,
+                            managed_client.link,
+                        )?,
                     ));
             }
         }
@@ -816,6 +862,7 @@ impl RTCTurnRelayer {
         relay_addr: SocketAddr,
         mapped_addr: Option<SocketAddr>,
         url: &str,
+        link: ServerLink,
     ) -> Result<RTCIceCandidateInit> {
         // RFC 8839 §5.1: a relay's related address is the TURN mapping.
         // Withhold it using the family-specific placeholder when private or unavailable.
@@ -832,6 +879,7 @@ impl RTCTurnRelayer {
                 address: relay_addr.ip().to_string(),
                 port: relay_addr.port(),
                 component: 1,
+                priority: link.candidate_priority(),
                 ..Default::default()
             },
             rel_addr: related.ip().to_string(),
@@ -1305,6 +1353,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 relay_addr,
                                 mapped,
                                 &managed_client.url,
+                                managed_client.link,
                             ));
                         }
                         TurnEvent::AllocateError(tid, err)
@@ -2073,6 +2122,7 @@ pub(crate) mod tests {
             "[2001:db8::1]:50000".parse().unwrap(),
             None,
             "turn:[2001:db8::2]:3478",
+            ServerLink::Plain,
         )
         .unwrap();
         assert!(candidate.candidate.contains("typ relay raddr :: rport 9"));
@@ -2592,6 +2642,43 @@ pub(crate) mod tests {
         assert_eq!(requested.protocol, rtc::turn::proto::PROTO_UDP);
     }
 
+    /// The priority of the relay candidate that `relayer` reports once its Allocate over
+    /// `transport` succeeds.
+    #[cfg(feature = "turn-tls-test-support")]
+    fn allocated_relay_priority(relayer: &mut RTCTurnRelayer, transport: TransportContext) -> u32 {
+        let retry = pass_the_challenge(relayer, transport);
+        let relayed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 49999);
+        let success = allocate_success(retry.transaction_id, Some(relayed));
+        relayer
+            .handle_read(reply_on(transport, &success.raw))
+            .expect("the relayer takes the Allocate success");
+        let candidate = events(relayer)
+            .into_iter()
+            .find_map(|event| match event {
+                RTCTurnRelayEventOut::LocalIceCandidate(candidate) => Some(candidate),
+                _ => None,
+            })
+            .expect("a relay candidate");
+        rtc::ice::candidate::unmarshal_candidate(&candidate.candidate)
+            .expect("a parsable candidate")
+            .priority()
+    }
+
+    /// RFC 8445 §5.1.2.1 leaves local preference to the agent; a relay reached over TLS is
+    /// the last resort, so it ranks below one reached over UDP or TCP.
+    #[cfg(feature = "turn-tls-test-support")]
+    #[test]
+    fn a_tls_relay_candidate_ranks_below_a_udp_relay() {
+        let mut udp = turn_relayer_with(vec![local_udp_addr()], &[&udp_url()]);
+        gather_resolving_to(&mut udp, || Resolution::Resolved(vec![turn_server()]));
+        let udp_priority = allocated_relay_priority(&mut udp, udp_transport(local_udp_addr()));
+        let tcp_priority = allocated_relay_priority(&mut connected_tcp_relayer(), tcp_transport());
+        let tls_priority = allocated_relay_priority(&mut connected_tls_relayer(), tcp_transport());
+        assert_eq!(udp_priority, 16_777_215);
+        assert_eq!(tcp_priority, 16_777_215);
+        assert_eq!(tls_priority, 16_265_215);
+    }
+
     /// A reconfiguration forgets the connects in flight; an outcome for one of them, success
     /// or failure, must neither build a client nor report anything.
     #[cfg(feature = "turn-tls-test-support")]
@@ -2626,6 +2713,46 @@ pub(crate) mod tests {
                 "{after:?}"
             );
         }
+    }
+
+    /// `turn:` over UDP and TCP and `turns:` gather side by side: each gets its own client.
+    #[cfg(feature = "turn-tls-test-support")]
+    #[test]
+    fn turn_and_turns_servers_gather_together() {
+        let tls_url = "turns:turn.example.com:3478?transport=tcp";
+        let mut relayer =
+            turn_relayer_with(vec![local_udp_addr()], &[&udp_url(), &tcp_url(), tls_url])
+                .with_turn_tls(test_turn_tls());
+        gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
+        let connects: Vec<(TurnStreamConnectId, bool)> = events(&mut relayer)
+            .into_iter()
+            .filter_map(|event| match event {
+                RTCTurnRelayEventOut::ConnectTcp { id, protection, .. } => {
+                    Some((id, matches!(protection, TurnStreamProtection::Tls { .. })))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            connects.iter().map(|(_, tls)| *tls).collect::<Vec<_>>(),
+            [false, true],
+            "one plain and one TLS connection"
+        );
+        let tuples = [
+            tcp_tuple(),
+            FourTuple {
+                local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002),
+                peer_addr: turn_server(),
+            },
+        ];
+        for ((id, _), tuple) in connects.into_iter().zip(tuples) {
+            assert_eq!(
+                relayer.on_tcp_connected(id, Ok(tuple)).unwrap(),
+                Some(tuple)
+            );
+        }
+        assert_eq!(relayer.clients.len(), 3, "a UDP, a TCP and a TLS client");
+        assert_eq!(relayer.state(), RTCIceGatheringState::Gathering);
     }
 
     /// Beside an established UDP client, a credential-only change re-signs rather than
