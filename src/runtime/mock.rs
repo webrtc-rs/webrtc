@@ -49,7 +49,7 @@ use std::io;
 use std::io::IoSliceMut;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -140,6 +140,19 @@ impl VirtualClock {
     /// Number of timers still pending. Useful for asserting a test left none armed.
     pub fn pending_timers(&self) -> usize {
         self.state.lock().expect("clock poisoned").timers.len()
+    }
+
+    /// How far the earliest pending timer is from now, or `None` when no timer is pending.
+    ///
+    /// With [`MockRuntime::is_idle`] this lets a test step time from one timer to the next,
+    /// so nothing it waits for depends on how fast the task threads run.
+    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        let state = self.state.lock().expect("clock poisoned");
+        state
+            .timers
+            .values()
+            .map(|timer| timer.deadline.saturating_sub(state.time_elapsed))
+            .min()
     }
 
     /// Spawn a thread that advances this clock in small steps until `stop` is
@@ -439,6 +452,164 @@ enum MockDnsEntry {
     Pending,
 }
 
+/// How many task polls one [`MockRuntime::run_until_idle`] waits through before it decides
+/// a task keeps waking itself and panics.
+pub(crate) const RUN_UNTIL_IDLE_POLL_CAP: usize = 100_000;
+
+/// The number of a runtime's tasks that are being polled or have been woken and not yet
+/// polled. Zero means every task is parked or finished.
+#[derive(Debug, Default)]
+struct Activity {
+    busy: AtomicUsize,
+    /// Every poll of every task, so a wait can tell a task that keeps waking itself.
+    polls: AtomicUsize,
+    /// Whether a task panicked, which fails every later wait for idle.
+    panicked: AtomicBool,
+}
+
+/// One spawned task's scheduling state, as seen by [`Activity`].
+#[derive(Debug)]
+struct TaskActivity {
+    state: AtomicU8,
+    activity: Arc<Activity>,
+}
+
+impl TaskActivity {
+    const PARKED: u8 = 0;
+    const RUNNING: u8 = 1;
+    const WOKEN: u8 = 2;
+
+    /// A task that is about to be polled for the first time.
+    fn started(activity: Arc<Activity>) -> Arc<Self> {
+        activity.busy.fetch_add(1, Ordering::SeqCst);
+        Arc::new(Self {
+            state: AtomicU8::new(Self::RUNNING),
+            activity,
+        })
+    }
+
+    /// Records a wake. A parked task counts as busy again before its thread is unparked, so
+    /// no observer can see the runtime idle while the woken task has yet to run.
+    fn woken(&self) {
+        self.activity.busy.fetch_add(1, Ordering::SeqCst);
+        loop {
+            let state = self.state.load(Ordering::SeqCst);
+            if state == Self::WOKEN {
+                self.activity.busy.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            let next = if state == Self::PARKED {
+                Self::RUNNING
+            } else {
+                Self::WOKEN
+            };
+            if self
+                .state
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if next == Self::WOKEN {
+                    self.activity.busy.fetch_sub(1, Ordering::SeqCst);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Records a poll that returned `Pending`. A task woken during that poll stays busy,
+    /// since its executor polls it again.
+    fn parked(&self) {
+        loop {
+            let state = self.state.load(Ordering::SeqCst);
+            let next = if state == Self::WOKEN {
+                Self::RUNNING
+            } else {
+                Self::PARKED
+            };
+            if self
+                .state
+                .compare_exchange(state, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if next == Self::PARKED {
+                    self.activity.busy.fetch_sub(1, Ordering::SeqCst);
+                }
+                return;
+            }
+        }
+    }
+
+    /// Records that the task completed.
+    fn finished(&self) {
+        self.activity.busy.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Records that the task was dropped before completing, which a task's thread only does
+    /// while unwinding from a panic in its poll.
+    fn abandoned(&self) {
+        if std::thread::panicking() {
+            self.activity.panicked.store(true, Ordering::SeqCst);
+        }
+        if self.state.load(Ordering::SeqCst) != Self::PARKED {
+            self.activity.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The waker a tracked task is polled with: it records the wake, then wakes the executor.
+struct TrackedWaker {
+    task: Arc<TaskActivity>,
+    inner: Waker,
+}
+
+impl futures::task::ArcWake for TrackedWaker {
+    fn wake_by_ref(arc_self: &Arc<Self>) {
+        arc_self.task.woken();
+        arc_self.inner.wake_by_ref();
+    }
+}
+
+/// A spawned future whose polls and wakes are reported to its runtime's [`Activity`].
+struct Tracked<F> {
+    future: F,
+    task: Arc<TaskActivity>,
+    finished: bool,
+}
+
+impl<F> Drop for Tracked<F> {
+    /// Stops counting a task that never completed, so a panic in it cannot keep its runtime
+    /// busy forever.
+    fn drop(&mut self) {
+        if !self.finished {
+            self.task.abandoned();
+        }
+    }
+}
+
+impl<F: Future + Unpin> Future for Tracked<F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let waker = futures::task::waker(Arc::new(TrackedWaker {
+            task: Arc::clone(&self.task),
+            inner: cx.waker().clone(),
+        }));
+        self.task.activity.polls.fetch_add(1, Ordering::SeqCst);
+        let polled = Pin::new(&mut self.future).poll(&mut Context::from_waker(&waker));
+        match polled {
+            Poll::Ready(output) => {
+                self.finished = true;
+                self.task.finished();
+                Poll::Ready(output)
+            }
+            Poll::Pending => {
+                self.task.parked();
+                Poll::Pending
+            }
+        }
+    }
+}
+
 /// A deterministic [`Runtime`] backed by a [`VirtualClock`].
 ///
 /// See the [module docs](self) for usage and scope.
@@ -447,6 +618,7 @@ pub struct MockRuntime {
     clock: Arc<VirtualClock>,
     udp_network: Arc<MockUDPNetwork>,
     dns: Arc<Mutex<HashMap<String, MockDnsEntry>>>,
+    activity: Arc<Activity>,
 }
 
 impl MockRuntime {
@@ -466,6 +638,49 @@ impl MockRuntime {
             clock: Arc::new(VirtualClock::new()),
             udp_network: network,
             dns: Arc::new(Mutex::new(HashMap::new())),
+            activity: Arc::default(),
+        }
+    }
+
+    /// Whether every task spawned on this runtime is parked or finished.
+    ///
+    /// A wake, whether from a datagram, a channel, a timer or an abort, makes its task busy
+    /// before the waker returns, so once this is `true` nothing will run until the test acts
+    /// or advances the clock. Tasks of other runtimes are not counted.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.activity.busy.load(Ordering::SeqCst) == 0
+    }
+
+    /// Returns once [`is_idle`](Self::is_idle) holds, yielding the thread while it waits.
+    ///
+    /// # Panics
+    ///
+    /// If a task spawned on this runtime has panicked, or if its tasks are polled
+    /// [`RUN_UNTIL_IDLE_POLL_CAP`] times without the runtime going idle, which means a task
+    /// keeps waking itself: such a test panics after the poll cap. A task that never returns
+    /// from a single poll is not detected.
+    pub(crate) fn run_until_idle(&self) {
+        let polls_at_start = self.activity.polls.load(Ordering::SeqCst);
+        loop {
+            let idle = self.is_idle();
+            assert!(
+                !self.activity.panicked.load(Ordering::SeqCst),
+                "a task spawned on this MockRuntime panicked"
+            );
+            if idle {
+                return;
+            }
+            let polls = self
+                .activity
+                .polls
+                .load(Ordering::SeqCst)
+                .wrapping_sub(polls_at_start);
+            assert!(
+                polls < RUN_UNTIL_IDLE_POLL_CAP,
+                "MockRuntime never became idle: its tasks were polled {RUN_UNTIL_IDLE_POLL_CAP} \
+                 times in one run_until_idle, so a task keeps waking itself"
+            );
+            std::thread::yield_now();
         }
     }
 
@@ -535,6 +750,11 @@ impl Runtime for MockRuntime {
         // avoids pulling a work-stealing scheduler into the mock; determinism comes from
         // the clock, which gates every timer.
         let (abortable, abort) = futures::future::abortable(future);
+        let abortable = Tracked {
+            future: abortable,
+            task: TaskActivity::started(Arc::clone(&self.activity)),
+            finished: false,
+        };
         let finished = Arc::new(AtomicBool::new(false));
         let done = Arc::clone(&finished);
         std::thread::spawn(move || {
@@ -800,5 +1020,56 @@ mod tests {
         let addrs = futures::executor::block_on(rt.resolve_host("127.0.0.1:3478")).unwrap();
         assert_eq!(addrs.len(), 1);
         assert_eq!(addrs[0].port(), 3478);
+    }
+
+    /// The message a panic carried, for asserting on what `run_until_idle` reported.
+    fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    }
+
+    /// A task that panics does not leave `run_until_idle` waiting for it forever: the wait
+    /// fails, naming the panic, so a broken test fails instead of hanging.
+    #[test]
+    fn run_until_idle_reports_a_task_that_panicked() {
+        let rt = MockRuntime::new();
+        let _task = rt.spawn(Box::pin(async { panic!("the task under test panics") }));
+
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.run_until_idle();
+        }));
+
+        let message = panic_message(waited.expect_err("the wait must not succeed"));
+        assert!(message.contains("panicked"), "{message}");
+    }
+
+    /// A task that wakes itself on every poll never lets the runtime go idle, so the wait gives
+    /// up after `RUN_UNTIL_IDLE_POLL_CAP` polls and says so.
+    #[test]
+    fn run_until_idle_gives_up_on_a_task_that_keeps_waking_itself() {
+        let rt = MockRuntime::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let _task = rt.spawn(Box::pin(futures::future::poll_fn(move |cx| {
+            if stopping.load(Ordering::SeqCst) {
+                return Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        })));
+
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.run_until_idle();
+        }));
+        stop.store(true, Ordering::SeqCst);
+
+        let message = panic_message(waited.expect_err("the wait must not succeed"));
+        assert!(
+            message.contains(&RUN_UNTIL_IDLE_POLL_CAP.to_string()),
+            "{message}"
+        );
     }
 }

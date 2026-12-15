@@ -2329,3 +2329,415 @@ mod virtual_clock_tests {
         }));
     }
 }
+
+/// Closing a connection whose selected pair runs through a TURN relay.
+///
+/// Every peer and the TURN server share one [`MockRuntime`], and time moves only when all of
+/// its tasks are parked, straight to the next timer. Nothing here depends on how fast the task
+/// threads run, so each outcome is the one the protocol produces, not a race.
+#[cfg(all(test, feature = "runtime-mock"))]
+mod relayed_close_tests {
+    use super::*;
+    use crate::runtime::mock::MockRuntime;
+    use rtc::shared::{TransportContext, TransportProtocol};
+    use rtc::stun::message::{
+        CLASS_INDICATION, CLASS_REQUEST, Getter, METHOD_REFRESH, METHOD_SEND,
+        Message as StunMessage,
+    };
+    use rtc::turn::proto::lifetime::Lifetime;
+    use rtc::turn::server::{AllocationId, Authenticator, Event, Server, ServerConfig};
+    use std::net::SocketAddr;
+    use std::sync::Mutex as StdMutex;
+
+    const PASSWORD: &str = "pass";
+
+    /// What a TURN client sent the server on its control connection.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ControlDatagram {
+        /// Application data for a peer: ChannelData or a Send indication.
+        Data,
+        /// A Refresh request with this LIFETIME; zero releases the allocation.
+        Refresh(Duration),
+        /// Any other TURN message.
+        Other,
+    }
+
+    impl ControlDatagram {
+        fn classify(datagram: &[u8]) -> Self {
+            if datagram.first().is_some_and(|byte| byte & 0xc0 == 0x40) {
+                return Self::Data;
+            }
+            let mut message = StunMessage::new();
+            message.raw = datagram.to_vec();
+            if message.decode().is_err() {
+                return Self::Other;
+            }
+            if message.typ.method == METHOD_SEND && message.typ.class == CLASS_INDICATION {
+                return Self::Data;
+            }
+            if message.typ.method == METHOD_REFRESH && message.typ.class == CLASS_REQUEST {
+                let mut lifetime = Lifetime::default();
+                return match lifetime.get_from(&message) {
+                    Ok(()) => Self::Refresh(lifetime.0),
+                    Err(_) => Self::Other,
+                };
+            }
+            Self::Other
+        }
+    }
+
+    struct AnyUser;
+
+    impl Authenticator for AnyUser {
+        fn credential_key(&self, username: &str, realm: &str) -> Option<Vec<u8>> {
+            rtc::stun::integrity::MessageIntegrity::long_term_integrity_key(
+                username.into(),
+                realm.into(),
+                PASSWORD.into(),
+                rtc::crypto::default_provider().ok()?.crypto(),
+            )
+            .ok()
+        }
+
+        fn allow_peer(&self, _username: &str, _peer: SocketAddr) -> bool {
+            true
+        }
+    }
+
+    /// rtc's sans-I/O UDP TURN server, hosted on the mock network, recording what each client
+    /// sends on its control connection.
+    struct MockTurnServer {
+        addr: SocketAddr,
+        server: StdMutex<Server>,
+        control: Arc<dyn crate::runtime::AsyncUdpSocket>,
+        relays: StdMutex<HashMap<AllocationId, Arc<dyn crate::runtime::AsyncUdpSocket>>>,
+        next_port: StdMutex<u16>,
+        received: StdMutex<Vec<(SocketAddr, ControlDatagram)>>,
+        runtime: Arc<MockRuntime>,
+    }
+
+    impl MockTurnServer {
+        fn start(runtime: &Arc<MockRuntime>) -> Arc<Self> {
+            let addr: SocketAddr = "127.0.0.2:3478".parse().unwrap();
+            let server = Server::new(
+                ServerConfig::default(),
+                Arc::new(AnyUser),
+                rtc::crypto::default_provider().unwrap(),
+                runtime.now(),
+            )
+            .unwrap();
+            let host = Arc::new(Self {
+                addr,
+                server: StdMutex::new(server),
+                control: runtime.network().bind(addr).unwrap(),
+                relays: StdMutex::new(HashMap::new()),
+                next_port: StdMutex::new(40000),
+                received: StdMutex::new(Vec::new()),
+                runtime: Arc::clone(runtime),
+            });
+            let serving = Arc::clone(&host);
+            runtime.spawn(Box::pin(async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((n, from)) = serving.control.recv_from(&mut buf).await {
+                    serving
+                        .received
+                        .lock()
+                        .unwrap()
+                        .push((from, ControlDatagram::classify(&buf[..n])));
+                    let transport = TransportContext {
+                        local_addr: serving.addr,
+                        peer_addr: from,
+                        ecn: None,
+                        transport_protocol: TransportProtocol::UDP,
+                    };
+                    let now = serving.runtime.now();
+                    let _ =
+                        serving
+                            .server
+                            .lock()
+                            .unwrap()
+                            .handle_datagram(now, transport, &buf[..n]);
+                    serving.pump();
+                }
+            }));
+            host
+        }
+
+        fn url(&self) -> String {
+            format!("turn:{}?transport=udp", self.addr)
+        }
+
+        fn allocation_count(&self) -> usize {
+            self.server.lock().unwrap().allocation_count()
+        }
+
+        /// What `client` sent on its control connection, oldest first.
+        fn received_from(&self, client: SocketAddr) -> Vec<ControlDatagram> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(from, _)| *from == client)
+                .map(|(_, datagram)| *datagram)
+                .collect()
+        }
+
+        /// The client whose control connection released an allocation.
+        fn releasing_client(&self) -> Option<SocketAddr> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, datagram)| *datagram == ControlDatagram::Refresh(Duration::ZERO))
+                .map(|(from, _)| *from)
+        }
+
+        /// Carries out every network action the server has queued.
+        fn pump(self: &Arc<Self>) {
+            loop {
+                let event = self.server.lock().unwrap().poll_event();
+                let Some(event) = event else {
+                    return;
+                };
+                match event {
+                    Event::AllocateRelay { allocation_id, .. } => self.bind_relay(allocation_id),
+                    Event::ReleaseRelay { allocation_id } => {
+                        self.relays.lock().unwrap().remove(&allocation_id);
+                    }
+                    Event::SendToClient { transport, data } => {
+                        let _ = futures::FutureExt::now_or_never(
+                            self.control.send_to(&data, transport.peer_addr),
+                        );
+                    }
+                    Event::SendToPeer {
+                        allocation_id,
+                        peer,
+                        data,
+                    } => {
+                        let relay = self.relays.lock().unwrap().get(&allocation_id).cloned();
+                        if let Some(relay) = relay {
+                            let _ = futures::FutureExt::now_or_never(relay.send_to(&data, peer));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn bind_relay(self: &Arc<Self>, allocation_id: AllocationId) {
+            let port = {
+                let mut next_port = self.next_port.lock().unwrap();
+                *next_port += 1;
+                *next_port
+            };
+            let relay_addr = SocketAddr::new(self.addr.ip(), port);
+            let relay: Arc<dyn crate::runtime::AsyncUdpSocket> =
+                self.runtime.network().bind(relay_addr).unwrap();
+            self.relays
+                .lock()
+                .unwrap()
+                .insert(allocation_id, Arc::clone(&relay));
+            let now = self.runtime.now();
+            let _ =
+                self.server
+                    .lock()
+                    .unwrap()
+                    .complete_allocate(now, allocation_id, Ok(relay_addr));
+            let serving = Arc::clone(self);
+            self.runtime.spawn(Box::pin(async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                    if !serving.relays.lock().unwrap().contains_key(&allocation_id) {
+                        return;
+                    }
+                    let now = serving.runtime.now();
+                    let _ = serving.server.lock().unwrap().handle_peer_data(
+                        now,
+                        allocation_id,
+                        from,
+                        &buf[..n],
+                    );
+                    serving.pump();
+                }
+            }));
+        }
+    }
+
+    /// What one peer has reported through its handler.
+    #[derive(Default)]
+    struct Observed {
+        connection: StdMutex<Vec<RTCPeerConnectionState>>,
+        candidates: StdMutex<Vec<RTCIceCandidateInit>>,
+        channel_opened: AtomicBool,
+        channel_closed: Arc<AtomicBool>,
+        runtime: StdMutex<Option<Arc<MockRuntime>>>,
+    }
+
+    impl Observed {
+        fn saw(&self, state: RTCPeerConnectionState) -> bool {
+            self.connection.lock().unwrap().contains(&state)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for Observed {
+        async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+            self.connection.lock().unwrap().push(state);
+        }
+
+        async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+            if let Ok(init) = event.candidate.to_json() {
+                self.candidates.lock().unwrap().push(init);
+            }
+        }
+
+        async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
+            self.channel_opened.store(true, Ordering::SeqCst);
+            let closed = Arc::clone(&self.channel_closed);
+            let runtime = self.runtime.lock().unwrap().clone().unwrap();
+            runtime.spawn(Box::pin(async move {
+                while let Some(event) = data_channel.poll().await {
+                    if matches!(event, DataChannelEvent::OnClose) {
+                        break;
+                    }
+                }
+                closed.store(true, Ordering::SeqCst);
+            }));
+        }
+    }
+
+    struct RelayedPeer {
+        pc: Box<dyn PeerConnection>,
+        observed: Arc<Observed>,
+    }
+
+    /// A peer that may only use relay candidates from `turn`.
+    async fn relayed_peer(runtime: &Arc<MockRuntime>, turn: &MockTurnServer) -> RelayedPeer {
+        let observed = Arc::new(Observed::default());
+        *observed.runtime.lock().unwrap() = Some(Arc::clone(runtime));
+        let configuration = RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec![turn.url()],
+                username: "user".into(),
+                credential: PASSWORD.into(),
+            }])
+            .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
+            .build();
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled)
+            .build();
+        let pc = PeerConnectionBuilder::new()
+            .with_configuration(configuration)
+            .with_setting_engine(setting_engine)
+            .with_runtime(Arc::clone(runtime) as Arc<dyn Runtime>)
+            .with_handler(Arc::clone(&observed) as Arc<dyn PeerConnectionEventHandler>)
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await
+            .expect("a relay-only peer connection builds on the mock runtime");
+        RelayedPeer {
+            pc: Box::new(pc),
+            observed,
+        }
+    }
+
+    /// Lets every task run to a standstill, then moves time to the next timer. Returns `false`
+    /// when no timer is pending, since nothing else can happen then.
+    fn step(runtime: &MockRuntime) -> bool {
+        runtime.run_until_idle();
+        let Some(delay) = runtime.clock().next_deadline() else {
+            return false;
+        };
+        runtime.clock().advance(delay);
+        true
+    }
+
+    /// Negotiates, trickling candidates, until the offerer is connected and the answerer has
+    /// its data channel.
+    async fn connect(runtime: &MockRuntime, offerer: &RelayedPeer, answerer: &RelayedPeer) {
+        offerer.pc.create_data_channel("probe", None).await.unwrap();
+        let offer = offerer.pc.create_offer(None).await.unwrap();
+        offerer
+            .pc
+            .set_local_description(offer.clone())
+            .await
+            .unwrap();
+        answerer.pc.set_remote_description(offer).await.unwrap();
+        let answer = answerer.pc.create_answer(None).await.unwrap();
+        answerer
+            .pc
+            .set_local_description(answer.clone())
+            .await
+            .unwrap();
+        offerer.pc.set_remote_description(answer).await.unwrap();
+        let deadline = runtime.clock().elapsed() + Duration::from_secs(30);
+        while runtime.clock().elapsed() < deadline {
+            runtime.run_until_idle();
+            let offered = std::mem::take(&mut *offerer.observed.candidates.lock().unwrap());
+            for candidate in offered {
+                answerer.pc.add_ice_candidate(candidate).await.unwrap();
+            }
+            let answered = std::mem::take(&mut *answerer.observed.candidates.lock().unwrap());
+            for candidate in answered {
+                offerer.pc.add_ice_candidate(candidate).await.unwrap();
+            }
+            runtime.run_until_idle();
+            if offerer.observed.saw(RTCPeerConnectionState::Connected)
+                && answerer.observed.channel_opened.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            assert!(step(runtime), "stalled before connecting");
+        }
+        panic!(
+            "no relayed connection within 30 s of virtual time; offerer {:?}, answerer {:?}",
+            offerer.observed.connection.lock().unwrap(),
+            answerer.observed.connection.lock().unwrap()
+        );
+    }
+
+    /// `close()` on a relayed connection sends its SCTP ABORT and DTLS `close_notify` through
+    /// the relay before it releases the allocation, so the remote peer's data channel closes
+    /// at once instead of the remote waiting out ICE consent, and the allocation is released.
+    #[test]
+    fn closing_a_relayed_connection_reaches_the_peer_before_the_release() {
+        let runtime = Arc::new(MockRuntime::new());
+        runtime.clock().advance(Duration::from_secs(3600));
+        runtime.block_on(Box::pin(async {
+            let turn = MockTurnServer::start(&runtime);
+            let offerer = relayed_peer(&runtime, &turn).await;
+            let answerer = relayed_peer(&runtime, &turn).await;
+            connect(&runtime, &offerer, &answerer).await;
+            assert_eq!(turn.allocation_count(), 2);
+            let sent_before_close = turn.received.lock().unwrap().len();
+
+            offerer.pc.close().await.unwrap();
+            runtime.run_until_idle();
+
+            assert!(
+                answerer.observed.channel_closed.load(Ordering::SeqCst),
+                "the answerer's data channel is still open after the offerer closed"
+            );
+            assert_eq!(turn.allocation_count(), 1);
+            let offerer_control = turn.releasing_client().expect("a release");
+            let after_close: Vec<ControlDatagram> = turn
+                .received_from(offerer_control)
+                .into_iter()
+                .skip(
+                    turn.received.lock().unwrap()[..sent_before_close]
+                        .iter()
+                        .filter(|(from, _)| *from == offerer_control)
+                        .count(),
+                )
+                .collect();
+            assert_eq!(
+                after_close,
+                vec![
+                    ControlDatagram::Data,
+                    ControlDatagram::Data,
+                    ControlDatagram::Refresh(Duration::ZERO),
+                ]
+            );
+        }));
+    }
+}
