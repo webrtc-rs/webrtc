@@ -450,6 +450,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         let mdns = self.setting_engine.multicast_dns().clone();
         let turn_allocation_refresh_interval_cap =
             self.setting_engine.turn_allocation_refresh_interval_cap();
+        let turn_tls = transport::turn_stream::turn_tls_setting(&self.setting_engine);
         // One switch, two halves (webrtc#868). The core reads this to drop the previous
         // generation's local candidates on restart; this layer reads the same flag to replace the
         // sockets those candidates named. Exposing a second builder knob here would let the two
@@ -488,6 +489,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             self.dedicated_reactor_pool_size,
             data_channel_send_buffer_limit,
             turn_allocation_refresh_interval_cap,
+            turn_tls,
             crypto_provider,
         )
         .await
@@ -1125,6 +1127,7 @@ impl PeerConnectionImpl {
         dedicated_reactor_pool_size: usize,
         data_channel_send_buffer_limit: usize,
         turn_allocation_refresh_interval_cap: Option<Duration>,
+        turn_tls: transport::turn_stream::TurnTlsSetting,
         crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
     ) -> Result<Self> {
         let configuration = core.get_configuration();
@@ -1191,6 +1194,7 @@ impl PeerConnectionImpl {
                 crypto_provider,
                 discard_local_candidates_during_ice_restart,
                 turn_allocation_refresh_interval_cap,
+                turn_tls,
             );
 
             if let Err(e) = driver.event_loop(driver_event_rx, init_tx).await {
