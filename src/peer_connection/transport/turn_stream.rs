@@ -350,10 +350,20 @@ async fn run_handshake(
                 "the TURN server closed the connection during the TLS handshake",
             )));
         }
-        match handshake
-            .advance(&buf[..n])
-            .map_err(TurnTlsHandshakeError::Closed)?
-        {
+        let progress = match handshake.advance(&buf[..n]) {
+            Ok(progress) => progress,
+            Err(mut failed) => {
+                // The handshake ends with its fatal alert, which tells the server why; send it
+                // before giving up the stream. The failure is already decided, so a write
+                // error changes nothing.
+                let alert = failed.take_alert();
+                if !alert.is_empty() {
+                    let _ = stream.write_all(&alert).await;
+                }
+                return Err(TurnTlsHandshakeError::Closed(failed.into_reason()));
+            }
+        };
+        match progress {
             HandshakeProgress::Pending(next) => handshake = next,
             HandshakeProgress::Established(mut secured) => {
                 stream
@@ -372,7 +382,7 @@ async fn run_handshake(
 ))]
 pub(crate) mod test_support {
     use super::*;
-    use rtc::turn::tls::test_support::{TestCa, TestTlsServer};
+    use rtc::turn::tls::test_support::{TestCa, TestTlsClientState, TestTlsServer};
     use std::fmt;
     use std::future::Future;
     use std::pin::Pin;
@@ -410,6 +420,9 @@ pub(crate) mod test_support {
         writes: Writes,
         unread: Mutex<Vec<u8>>,
         written: Mutex<Vec<u8>>,
+        /// How the client ended its side, as the serving far end saw it: `close_notify` or a
+        /// fatal alert. `None` while it is open.
+        client_ended: Mutex<Option<TestTlsClientState>>,
     }
 
     impl MemoryStream {
@@ -443,6 +456,11 @@ pub(crate) mod test_support {
         }
 
         /// Returns the bytes written since the last call.
+        /// How the client ended the connection as the serving far end saw it, if it did.
+        pub(crate) fn client_ended(&self) -> Option<TestTlsClientState> {
+            *self.client_ended.lock().unwrap()
+        }
+
         pub(crate) fn take_written(&self) -> Vec<u8> {
             std::mem::take(&mut *self.written.lock().unwrap())
         }
@@ -491,7 +509,12 @@ pub(crate) mod test_support {
             }
             self.written.lock().unwrap().extend_from_slice(buf);
             if let FarEnd::Serving(server) = &self.far_end {
-                server.lock().unwrap().receive(buf);
+                // A client that fails the handshake ends it with a fatal alert, which a server
+                // reads rather than rejects.
+                let observed = server.lock().unwrap().observe(buf);
+                if observed.client != TestTlsClientState::Open {
+                    *self.client_ended.lock().unwrap() = Some(observed.client);
+                }
             }
             Box::pin(futures::future::ready(Ok(())))
         }
@@ -641,7 +664,7 @@ mod tests {
     fn an_untrusted_certificate_fails_the_connect() {
         let issuer = TestCa::generate();
         let stream = MemoryStream::serving(issuer.server(&[SERVER_NAME]));
-        let outcome = handshake(stream, &server_name(), &TestCa::generate().config());
+        let outcome = handshake(stream.clone(), &server_name(), &TestCa::generate().config());
         assert!(
             matches!(
                 outcome,
@@ -651,6 +674,14 @@ mod tests {
             ),
             "got {outcome:?}"
         );
+        assert!(
+            matches!(
+                stream.client_ended(),
+                Some(rtc::turn::tls::test_support::TestTlsClientState::Alerted(_))
+            ),
+            "the server must hear why the client gave up: {:?}",
+            stream.client_ended()
+        );
     }
 
     #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
@@ -658,7 +689,7 @@ mod tests {
     fn a_certificate_for_another_name_fails_the_connect() {
         let ca = TestCa::generate();
         let stream = MemoryStream::serving(ca.server(&["other.test"]));
-        let outcome = handshake(stream, &server_name(), &ca.config());
+        let outcome = handshake(stream.clone(), &server_name(), &ca.config());
         assert!(
             matches!(
                 outcome,
@@ -667,6 +698,14 @@ mod tests {
                 ))
             ),
             "got {outcome:?}"
+        );
+        assert!(
+            matches!(
+                stream.client_ended(),
+                Some(rtc::turn::tls::test_support::TestTlsClientState::Alerted(_))
+            ),
+            "the server must hear why the client gave up: {:?}",
+            stream.client_ended()
         );
     }
 
