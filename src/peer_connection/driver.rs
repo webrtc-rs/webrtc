@@ -3446,6 +3446,9 @@ mod tests {
                 rtc::crypto::default_provider().unwrap(),
                 false,
                 None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
             );
             let negotiate = |restart: bool| {
                 let inner = inner.clone();
@@ -3571,6 +3574,9 @@ mod tests {
                 rtc::crypto::default_provider().unwrap(),
                 false,
                 None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
             );
             let fail_from = |local| {
                 RTCTurnRelayEventOut::IceCandidateError(RTCPeerConnectionIceErrorEvent::new(

@@ -3824,7 +3824,10 @@ pub(crate) mod tests {
             "{events:?}"
         );
         let error = only_candidate_error(&events);
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::TlsNotConfigured);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::TlsNotConfigured)
+        );
         assert_eq!(error.url, url);
         assert_eq!((error.address.as_str(), error.port), ("", 0));
         assert!(matches!(
@@ -3840,7 +3843,10 @@ pub(crate) mod tests {
         let mut relayer = tcp_relayer(&url);
         gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
         let error = only_candidate_error(&events(&mut relayer));
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+        );
         assert_eq!(error.url, url);
     }
 
@@ -3854,7 +3860,10 @@ pub(crate) mod tests {
         gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
         let events = events(&mut relayer);
         let error = only_candidate_error(&events);
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+        );
         assert_eq!(error.url, url);
         assert!(
             !events
@@ -3909,7 +3918,7 @@ pub(crate) mod tests {
             assert_eq!(relayer.on_tcp_connected(id, failed).unwrap(), None);
             let events = events(&mut relayer);
             let reported = only_candidate_error(&events);
-            assert_eq!(reported.cause, cause);
+            assert_eq!(reported.cause(), Some(cause));
             assert_eq!(reported.url, url);
             assert_eq!(
                 (reported.address.as_str(), reported.port),

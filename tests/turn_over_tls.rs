@@ -245,7 +245,7 @@ async fn gather_only(
 }
 
 /// Asserts `gathered` holds exactly one candidate error, reported before gathering completed,
-/// for `url` and with a local address, and no relay candidate; returns the error.
+/// for `url` and without a local address, and no relay candidate; returns the error.
 fn the_one_error(gathered: Gathered, url: &str) -> RTCPeerConnectionIceErrorEvent {
     assert!(
         !gathered.sdp.contains("typ relay"),
@@ -261,9 +261,13 @@ fn the_one_error(gathered: Gathered, url: &str) -> RTCPeerConnectionIceErrorEven
     let [error] = <[RTCPeerConnectionIceErrorEvent; 1]>::try_from(gathered.errors)
         .unwrap_or_else(|errors| panic!("expected exactly one candidate error, got {errors:?}"));
     assert_eq!(error.url, url);
-    assert!(
-        !error.address.is_empty() && error.port != 0,
-        "the local address must be known: {error:?}"
+    // The local end of the TCP connection to the server is in no local candidate, so W3C
+    // sets address and port to null: "If the local IP address value is not already exposed as
+    // part of a local candidate, the address attribute will be set to null".
+    assert_eq!(
+        (error.address.as_str(), error.port),
+        ("", 0),
+        "an unexposed local address must be withheld: {error:?}"
     );
     error
 }
@@ -284,8 +288,8 @@ fn test_a_certificate_from_another_ca_is_rejected() {
     .unwrap();
     let error = the_one_error(gathered, &url);
     assert_eq!(
-        error.cause,
-        RTCIceCandidateErrorCause::TlsCertificateRejected
+        error.cause(),
+        Some(RTCIceCandidateErrorCause::TlsCertificateRejected)
     );
 }
 
@@ -308,8 +312,8 @@ fn test_a_host_not_on_the_certificate_is_rejected() {
     .unwrap();
     let error = the_one_error(gathered, &url);
     assert_eq!(
-        error.cause,
-        RTCIceCandidateErrorCause::TlsCertificateRejected
+        error.cause(),
+        Some(RTCIceCandidateErrorCause::TlsCertificateRejected)
     );
 }
 
@@ -328,8 +332,10 @@ fn test_a_wrong_password_is_rejected_inside_the_tls_session() {
     .unwrap();
     let error = the_one_error(gathered, &url);
     assert_eq!(
-        error.cause,
-        RTCIceCandidateErrorCause::AllocationRejected(ErrorCode(401))
+        error.cause(),
+        Some(RTCIceCandidateErrorCause::AllocationRejected(ErrorCode(
+            401
+        )))
     );
     assert_eq!(error.error_code, 401);
 }
