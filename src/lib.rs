@@ -115,7 +115,8 @@
 //! [`PeerConnectionEventHandler::on_ice_candidate_error`](crate::peer_connection::PeerConnectionEventHandler::on_ice_candidate_error)
 //! as one [`RTCPeerConnectionIceErrorEvent`](crate::peer_connection::RTCPeerConnectionIceErrorEvent),
 //! and gathering continues with the other servers. Its `url` names the server, `address` and
-//! `port` the local end (empty and 0 when there is none), and
+//! `port` the local end, but only if a local candidate already showed that address (empty and
+//! 0 otherwise, as W3C requires, so the `relay` policy hides it), and
 //! [`cause()`](crate::peer_connection::RTCPeerConnectionIceErrorEvent::cause) says what went
 //! wrong, as an [`RTCIceCandidateErrorCause`](crate::peer_connection::RTCIceCandidateErrorCause):
 //! a URL this build does not gather from, name resolution, the connection, or the allocation,
