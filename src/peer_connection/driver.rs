@@ -6,7 +6,9 @@ use super::transport::stun_gatherer::{
     RTCStunGatherEventIn, RTCStunGatherEventOut, RTCStunGatherer,
 };
 use super::transport::turn_relayer::{RTCTurnRelayEventIn, RTCTurnRelayEventOut, RTCTurnRelayer};
-use super::transport::turn_stream::{TurnStreamConnectId, TurnStreamProtection};
+use super::transport::turn_stream::{
+    TurnStreamConnectError, TurnStreamConnectId, TurnStreamProtection,
+};
 use super::transport::{Resolution, ResolutionRequest, resolve_ice_servers};
 use crate::data_channel::{DataChannelEvent, DataChannelImpl, RTCDataChannelId};
 use crate::media_stream::track_local::TrackLocalEvent;
@@ -38,7 +40,9 @@ use rtc::mdns::{MDNS_PORT, MulticastSocket};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::setting_engine::MulticastDNS;
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
-use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
+use rtc::peer_connection::event::{
+    RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent, RTCTrackEvent,
+};
 use rtc::peer_connection::message::{RTCMessage, TaggedRTCMessage};
 use rtc::peer_connection::state::{RTCIceConnectionState, RTCIceGatheringState};
 use rtc::peer_connection::transport::RTCIceCandidateInit;
@@ -50,9 +54,9 @@ use rtc::shared::{FiveTuple, FourTuple, TaggedBytesMut, TransportContext, Transp
 use rtc::{rtcp, rtp};
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::{self, IoSliceMut};
+use std::io::IoSliceMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -523,7 +527,7 @@ pub(crate) enum PeerConnectionDriverEvent {
     /// The outcome of a stream connect the TURN relayer asked for.
     TurnTcpConnected(
         TurnStreamConnectId,
-        io::Result<(FourTuple, Arc<dyn AsyncTcpStream>)>,
+        std::result::Result<(FourTuple, Arc<dyn AsyncTcpStream>), TurnStreamConnectError>,
     ),
     WriteNotify,
     UpdateIceConfiguration {
@@ -559,6 +563,10 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     ice_gathering_active: bool,
     stun_gathering_complete: bool,
     turn_gathering_complete: bool,
+    /// Every local address the application has been shown in a local candidate, as the
+    /// candidate's own address or its related address. A candidate error names its local
+    /// address only if it is one of these (see [`withhold_unexposed_address`]).
+    exposed_local_addrs: HashSet<SocketAddr>,
     pending_ice_configuration: Option<(Vec<RTCIceServer>, RTCIceTransportPolicy)>,
     /// Data-channel events that did not fit in their channel's queue, kept in arrival order.
     ///
@@ -670,6 +678,7 @@ where
             ice_gathering_active: false,
             stun_gathering_complete: false,
             turn_gathering_complete: false,
+            exposed_local_addrs: HashSet::new(),
             pending_ice_configuration: None,
             pending_data_channel_events: HashMap::new(),
             udp_addrs,
@@ -1788,6 +1797,10 @@ where
                     error!("Failed to add relay local candidate: {}", err);
                 }
             }
+            RTCTurnRelayEventOut::IceCandidateError(mut evt) => {
+                withhold_unexposed_address(&mut evt, &self.exposed_local_addrs);
+                self.inner.handler.on_ice_candidate_error(evt).await;
+            }
             RTCTurnRelayEventOut::TurnGatheringComplete => {
                 self.turn_gathering_complete = true;
                 self.finish_gathering_if_ready().await;
@@ -1802,33 +1815,31 @@ where
                 let runtime = self.inner.runtime.clone();
                 let tx = self.inner.driver_event_tx.clone();
                 self.inner.runtime.spawn(Box::pin(async move {
-                    let result = match crate::runtime::timeout(
-                        &*runtime,
-                        TURN_TCP_CONNECT_TIMEOUT,
-                        runtime.connect_tcp(server),
+                    // A connected stream that cannot name both of its ends has no
+                    // four-tuple to route by; it is a failed connect, not a guess.
+                    let result = TurnStreamConnectError::from_deadline(
+                        crate::runtime::timeout(
+                            &*runtime,
+                            TURN_TCP_CONNECT_TIMEOUT,
+                            runtime.connect_tcp(server),
+                        )
+                        .await,
                     )
-                    .await
-                    {
-                        // A connected stream that cannot name both of its ends has no
-                        // four-tuple to route by; it is a failed connect, not a guess.
-                        Ok(Ok(stream)) => stream.local_addr().and_then(|local_addr| {
-                            let peer_addr = stream.peer_addr()?;
-                            Ok((
-                                FourTuple {
-                                    local_addr,
-                                    peer_addr,
-                                },
-                                stream,
-                            ))
-                        }),
-                        Ok(Err(err)) => Err(err),
-                        Err(_) => Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!(
-                                "no TCP connection to TURN server {server} within {TURN_TCP_CONNECT_TIMEOUT:?}"
-                            ),
-                        )),
-                    };
+                    .and_then(|stream| {
+                        stream
+                            .local_addr()
+                            .and_then(|local_addr| {
+                                let peer_addr = stream.peer_addr()?;
+                                Ok((
+                                    FourTuple {
+                                        local_addr,
+                                        peer_addr,
+                                    },
+                                    stream,
+                                ))
+                            })
+                            .map_err(TurnStreamConnectError::Connect)
+                    });
                     // overflow: detached — this task's only job is to hand the result
                     // over; a full channel parks it alone.
                     let _ = tx
@@ -1857,6 +1868,15 @@ where
                 self.inner.handler.on_negotiation_needed().await;
             }
             RTCPeerConnectionEvent::OnIceCandidateEvent(evt) => {
+                let candidate = &evt.candidate;
+                self.exposed_local_addrs.extend(
+                    [
+                        socket_addr(&candidate.address, candidate.port),
+                        socket_addr(&candidate.related_address, candidate.related_port),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
                 self.inner.handler.on_ice_candidate(evt).await;
             }
             RTCPeerConnectionEvent::OnIceCandidateErrorEvent(evt) => {
@@ -2372,6 +2392,16 @@ where
                     }
                 }
                 if self.turn_relayer.state() != RTCIceGatheringState::Gathering {
+                    // The local ufrag names the ICE generation: it changes on an ICE restart and
+                    // not on a renegotiation, which must not report candidate errors again.
+                    let ufrag = {
+                        let core = self.inner.core.lock().await;
+                        core.local_description()
+                            .as_ref()
+                            .and_then(super::ice_credentials)
+                            .map(|(ufrag, _)| ufrag)
+                    };
+                    self.turn_relayer.set_ice_generation(ufrag);
                     match self.turn_relayer.begin_gather() {
                         Ok(Some(request)) => {
                             self.resolve_ice_servers(IceServerGatherer::Turn, request)
@@ -3172,6 +3202,31 @@ fn open_mdns_socket(interface: Option<Ipv4Addr>) -> std::io::Result<std::net::Ud
     Ok(socket)
 }
 
+/// `address` and `port` as a socket address, if `address` is an IP address: a candidate's
+/// address may be an mDNS name, which exposes no IP address.
+fn socket_addr(address: &str, port: u16) -> Option<SocketAddr> {
+    address
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, port))
+}
+
+/// Clears a candidate error's `address` and `port` unless a local candidate the application
+/// was given already shows them. W3C: "If the local IP address value is not already exposed as
+/// part of a local candidate, the address attribute will be set to null", and the port with
+/// it. With the `relay` policy, or a host address hidden behind mDNS, the local end of a TURN
+/// connection is in no candidate, and an error must not reveal it.
+fn withhold_unexposed_address(
+    error: &mut RTCPeerConnectionIceErrorEvent,
+    exposed: &HashSet<SocketAddr>,
+) {
+    if socket_addr(&error.address, error.port).is_some_and(|local| exposed.contains(&local)) {
+        return;
+    }
+    error.address.clear();
+    error.port = 0;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3233,6 +3288,287 @@ mod tests {
                     .is_err()
             );
             assert!(driver.poll_timeout().await >= unrelated);
+        }));
+    }
+
+    /// A renegotiation keeps the local ufrag and must not report a TURN server's candidate error
+    /// again; an ICE restart changes it and gathers anew, so the error comes once more.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn only_an_ice_restart_reports_a_candidate_error_again() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+
+        #[derive(Default)]
+        struct CountingHandler(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for CountingHandler {
+            async fn on_ice_candidate_error(&self, _event: RTCPeerConnectionIceErrorEvent) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(CountingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner.clone(),
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                vec![RTCIceServer {
+                    urls: vec!["turn:127.0.0.1:3478?transport=sctp".to_owned()],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+            );
+            let negotiate = |restart: bool| {
+                let inner = inner.clone();
+                async move {
+                    let mut core = inner.core.lock().await;
+                    if restart {
+                        core.restart_ice();
+                    }
+                    let offer = core.create_offer(None).unwrap();
+                    core.set_local_description(Instant::now(), offer).unwrap();
+                }
+            };
+            let errors = || handler.0.load(Ordering::SeqCst);
+
+            inner
+                .core
+                .lock()
+                .await
+                .create_data_channel("probe", None)
+                .unwrap();
+            negotiate(false).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(errors(), 1, "the first gathering reports the server");
+
+            negotiate(false).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(errors(), 1, "a renegotiation does not report it again");
+
+            negotiate(true).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(
+                errors(),
+                2,
+                "an ICE restart gathers anew and reports it once"
+            );
+        }));
+    }
+
+    /// A candidate error keeps its local address only if a local candidate already showed it,
+    /// as the candidate's own address or its related address.
+    #[test]
+    fn a_candidate_error_names_only_an_exposed_local_address() {
+        use rtc::peer_connection::event::RTCIceCandidateErrorCause;
+
+        let local: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        let error = || {
+            RTCPeerConnectionIceErrorEvent::new(
+                "turn:192.0.2.1:3478?transport=udp".to_owned(),
+                Some(local),
+                RTCIceCandidateErrorCause::AllocationTimedOut,
+            )
+        };
+        let shown = |exposed: &[SocketAddr]| {
+            let mut error = error();
+            withhold_unexposed_address(&mut error, &exposed.iter().copied().collect());
+            (error.address, error.port)
+        };
+
+        assert_eq!(shown(&[]), (String::new(), 0), "no candidate shows it");
+        let other_port = SocketAddr::new(local.ip(), 50001);
+        assert_eq!(
+            shown(&[other_port]),
+            (String::new(), 0),
+            "the IP alone is not the end"
+        );
+        assert_eq!(shown(&[local]), ("192.0.2.7".to_owned(), 50000));
+        assert_eq!(
+            socket_addr("4f1b-a2.local", 50000),
+            None,
+            "an mDNS name exposes no IP"
+        );
+    }
+
+    /// The driver learns what is exposed from the candidates it hands the application, related
+    /// addresses included, and withholds anything else from a TURN candidate error.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn the_driver_withholds_a_local_address_no_candidate_showed() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+        use rtc::peer_connection::event::{RTCIceCandidateErrorCause, RTCPeerConnectionIceEvent};
+        use rtc::peer_connection::transport::RTCIceCandidate;
+
+        #[derive(Default)]
+        struct RecordingHandler(std::sync::Mutex<Vec<RTCPeerConnectionIceErrorEvent>>);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for RecordingHandler {
+            async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let host: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        let tcp_end: SocketAddr = "192.0.2.7:61000".parse().unwrap();
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(RecordingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                vec![],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+            );
+            let fail_from = |local| {
+                RTCTurnRelayEventOut::IceCandidateError(RTCPeerConnectionIceErrorEvent::new(
+                    "turn:192.0.2.1:3478?transport=udp".to_owned(),
+                    Some(local),
+                    RTCIceCandidateErrorCause::AllocationTimedOut,
+                ))
+            };
+
+            // Relay-only: the application has seen no candidate on this socket.
+            driver.handle_turn_relay_event(fail_from(host)).await;
+            // A server-reflexive candidate shows the host end as its related address.
+            driver
+                .handle_rtc_event(RTCPeerConnectionEvent::OnIceCandidateEvent(
+                    RTCPeerConnectionIceEvent {
+                        candidate: RTCIceCandidate {
+                            address: "198.51.100.9".to_owned(),
+                            port: 40000,
+                            related_address: host.ip().to_string(),
+                            related_port: host.port(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ))
+                .await;
+            driver.handle_turn_relay_event(fail_from(host)).await;
+            // A TURN TCP connection's own end is in no candidate.
+            driver.handle_turn_relay_event(fail_from(tcp_end)).await;
+
+            let shown: Vec<_> = handler
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|error| (error.address.clone(), error.port))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    (String::new(), 0),
+                    ("192.0.2.7".to_owned(), 50000),
+                    (String::new(), 0)
+                ]
+            );
+        }));
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_turn_gathering_failure_reaches_the_handler() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+        use rtc::peer_connection::event::{
+            RTCIceCandidateErrorCause, RTCPeerConnectionIceErrorEvent,
+        };
+
+        /// Keeps every candidate error it is given.
+        #[derive(Default)]
+        struct RecordingHandler(std::sync::Mutex<Vec<RTCPeerConnectionIceErrorEvent>>);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for RecordingHandler {
+            async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let url = "turn:127.0.0.1:3478?transport=sctp";
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(RecordingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                vec![RTCIceServer {
+                    urls: vec![url.to_owned()],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+            );
+
+            assert!(driver.turn_relayer.begin_gather().unwrap().is_none());
+            driver.poll_transport_events().await;
+
+            let recorded = handler.0.lock().unwrap();
+            let [error] = recorded.as_slice() else {
+                panic!("expected one candidate error, got {recorded:?}");
+            };
+            assert_eq!(error.url, url);
+            assert_eq!(
+                error.cause(),
+                Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+            );
+            assert_eq!(error.error_code, 701);
+            assert_eq!((error.address.as_str(), error.port), ("", 0));
         }));
     }
 

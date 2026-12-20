@@ -56,6 +56,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Document pre-1.0 API stability / extensibility policy (see `docs/semver.md`).
 ### Changed
 
+- **TURN gathering failures are reported as typed candidate errors**
+  ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
+  [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Each failure to gather from a
+  TURN server (unsupported URL, name resolution, connection, allocation) now reaches
+  `PeerConnectionEventHandler::on_ice_candidate_error` as one `RTCPeerConnectionIceErrorEvent`,
+  and gathering continues with the other servers. Each server URL is reported once per
+  gathering: a renegotiation does not report it again, and an ICE restart, which keeps a failed
+  server's outcome, reports it once more. Its new `cause()` method returns the typed cause, an
+  `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported as
+  `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C fields: `error_code`
+  is the server's STUN error code for a rejected allocation (`AllocationRejected`) and 701
+  otherwise, and `error_text` is the server's reason phrase for a rejected allocation and a
+  fixed description otherwise. The event's fields, `Default` and struct literal are unchanged.
+  `webrtc::error::Error` gains `ErrTurnAllocateRejected { code, reason }` for a TURN server that
+  answers an Allocate with an error; no webrtc call returns it, and it reaches the application
+  as the candidate error's `AllocationRejected` cause.
+- **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
+  silently.** A relay candidate reached over UDP or TCP now reports relay protocol `Udp` or
+  `Tcp` in its local candidate stats; the protocol's type is newly re-exported as
+  `webrtc::peer_connection::RTCIceServerTransportProtocol`. A `turns:` URL raises a candidate
+  error with cause `UnsupportedServerUrl` where it was skipped without one.
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
   connection (`RTCPeerConnection::crypto_provider()`) rather than constructing one, so a
   connection uses exactly one provider throughout. A CI check asserts `webrtc` depends on no

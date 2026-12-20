@@ -108,6 +108,50 @@
 //! # #[cfg(not(feature = "runtime-tokio"))]
 //! # fn main() {}
 //! ```
+//!
+//! ## Candidate errors
+//!
+//! Each failure to gather from a TURN server, over any transport, reaches
+//! [`PeerConnectionEventHandler::on_ice_candidate_error`](crate::peer_connection::PeerConnectionEventHandler::on_ice_candidate_error)
+//! as one [`RTCPeerConnectionIceErrorEvent`](crate::peer_connection::RTCPeerConnectionIceErrorEvent),
+//! and gathering continues with the other servers. Its `url` names the server, `address` and
+//! `port` the local end, but only if a local candidate already showed that address (empty and
+//! 0 otherwise, as W3C requires, so the `relay` policy hides it), and
+//! [`cause()`](crate::peer_connection::RTCPeerConnectionIceErrorEvent::cause) says what went
+//! wrong, as an [`RTCIceCandidateErrorCause`](crate::peer_connection::RTCIceCandidateErrorCause):
+//! a URL this build does not gather from, name resolution, the connection, or the allocation,
+//! where `AllocationRejected` carries the server's STUN error code, such as 401 for bad
+//! credentials, or `Internal` for a failure inside this library. The `url` is the normalized
+//! URL, with the port and `?transport=` filled in (`turn:turn.example.com` becomes
+//! `turn:turn.example.com:3478?transport=udp`); a server entry whose URLs fail to parse or
+//! validate reports each `turn:`/`turns:` URL as configured. The W3C fields follow from the
+//! cause: `error_code` is that STUN code for a rejected allocation and 701 otherwise, and
+//! `error_text` is the server's reason phrase for a rejected allocation (the cause's fixed
+//! description when the server gave none) and that description otherwise. `cause()` reads the
+//! cause back from them, and returns `None` for an event this library did not build. The enum
+//! is `#[non_exhaustive]`, so match it with a catch-all arm:
+//!
+//! ```
+//! use webrtc::peer_connection::{
+//!     PeerConnectionEventHandler, RTCIceCandidateErrorCause, RTCPeerConnectionIceErrorEvent,
+//! };
+//!
+//! #[derive(Clone)]
+//! struct MyHandler;
+//!
+//! #[async_trait::async_trait]
+//! impl PeerConnectionEventHandler for MyHandler {
+//!     async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+//!         match event.cause() {
+//!             Some(RTCIceCandidateErrorCause::AllocationRejected(code)) => {
+//!                 eprintln!("{} rejected the allocation with {}", event.url, code.0)
+//!             }
+//!             Some(cause) => eprintln!("{}: {cause:?}", event.url),
+//!             None => eprintln!("{}: {}", event.url, event.error_text),
+//!         }
+//!     }
+//! }
+//! ```
 
 pub mod data_channel;
 pub mod media_stream;
