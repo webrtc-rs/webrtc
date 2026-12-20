@@ -85,8 +85,9 @@ jobs:
           - name: no built-in provider
             args: --no-default-features --features runtime-tokio
           # TURN over TLS runs its TLS sessions on the built-in backend, so the feature is built
-          # and tested with each one. Without one it must still compile, though
-          # `TurnTlsConfig::new` is then absent and a `turns:` URL cannot be configured.
+          # and tested with each one. Without one it must still compile: `TurnTlsConfig::new` is
+          # then absent, and an application configures a `turns:` URL with its own provider
+          # through `TurnTlsConfig::with_crypto_provider`.
           - name: turn-tls, ring
             args: --no-default-features --features runtime-tokio,crypto-ring,turn-tls
           - name: turn-tls, aws-lc-rs

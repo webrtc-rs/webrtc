@@ -125,14 +125,18 @@
 //! [`UnsupportedServerUrl`](crate::peer_connection::RTCIceCandidateErrorCause::UnsupportedServerUrl);
 //! gathering continues with the other servers.
 //!
-//! Nothing is trusted by default. The application builds a `TurnTlsConfig` with
-//! `TurnTlsConfig::new`, from trust
-//! anchors (`TurnTlsTrust::Roots`, an empty store is rejected) or from its own certificate
-//! verifier (`TurnTlsTrust::Verifier`), and passes it to the setting engine. The server's
-//! certificate is checked against the host in the URL. `TurnTlsConfig::new` uses the built-in
-//! rustls backend, so it exists only with `crypto-ring` or `crypto-aws-lc-rs`. With `turn-tls`
-//! on, a `turns:` URL over a transport other than TCP is reported with cause
-//! `UnsupportedServerUrl`. With no configuration given, one over TCP is reported with cause
+//! Nothing is trusted by default. The application builds a `TurnTlsConfig` from trust anchors
+//! (`TurnTlsTrust::Roots`, an empty store is rejected) or from its own certificate verifier
+//! (`TurnTlsTrust::Verifier`), and passes it to the setting engine. The server's certificate is
+//! checked against the host in the URL. `TurnTlsConfig::new` uses the built-in rustls backend,
+//! so it exists only with `crypto-ring` or `crypto-aws-lc-rs`;
+//! `TurnTlsConfig::with_crypto_provider` takes the application's own rustls `CryptoProvider`
+//! and works without either. `TurnTlsConfig::with_stun_turn_alpn` offers the `stun.turn` ALPN
+//! label (RFC 7443), for a server that shares its port, such as 443, with other protocols; it
+//! is not offered by default, as a server that knows ALPN but not that label refuses the
+//! handshake. With `turn-tls` on, a `turns:` URL over a transport other than TCP is reported
+//! with cause `UnsupportedServerUrl`. With no configuration given, one over TCP is reported
+//! with cause
 //! [`TlsNotConfigured`](crate::peer_connection::RTCIceCandidateErrorCause::TlsNotConfigured),
 //! whatever its host; with one given, a host that is not a valid server name gets
 //! `UnsupportedServerUrl`.
