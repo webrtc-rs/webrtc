@@ -2949,7 +2949,10 @@ mod tests {
     #[test]
     fn an_invalid_turn_url_reports_unsupported_server_url() {
         let error = only_candidate_error(&invalid_url_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+        );
         assert_eq!(error.url, "turn:127.0.0.1:notaport");
         assert_eq!((error.address.as_str(), error.port), ("", 0));
     }
@@ -2957,14 +2960,20 @@ mod tests {
     #[test]
     fn a_turn_url_with_an_unknown_transport_reports_unsupported_server_url() {
         let error = only_candidate_error(&unknown_transport_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+        );
         assert_eq!(error.url, "turn:127.0.0.1:3478?transport=sctp");
     }
 
     #[test]
     fn a_dns_failure_reports_resolve_failed() {
         let error = only_candidate_error(&dns_failure_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::ResolveFailed);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::ResolveFailed)
+        );
         assert_eq!(error.url, "turn:turn.example.com:3478?transport=udp");
         assert_eq!((error.address.as_str(), error.port), ("", 0));
     }
@@ -2972,7 +2981,10 @@ mod tests {
     #[test]
     fn a_dns_timeout_reports_resolve_timed_out() {
         let error = only_candidate_error(&dns_timeout_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::ResolveTimedOut);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::ResolveTimedOut)
+        );
         assert_eq!(error.url, "turn:turn.example.com:3478?transport=tcp");
         assert_eq!((error.address.as_str(), error.port), ("", 0));
     }
@@ -2981,7 +2993,10 @@ mod tests {
     fn a_server_with_no_address_in_a_local_family_reports_resolve_failed() {
         for events in [no_matching_family_events(), empty_resolution_events()] {
             let error = only_candidate_error(&events);
-            assert_eq!(error.cause, RTCIceCandidateErrorCause::ResolveFailed);
+            assert_eq!(
+                error.cause(),
+                Some(RTCIceCandidateErrorCause::ResolveFailed)
+            );
             assert!(
                 error.url.starts_with("turn:turn.example.com:3478"),
                 "{error:?}"
@@ -2993,14 +3008,20 @@ mod tests {
     #[test]
     fn a_udp_server_with_no_udp_socket_reports_unsupported_server_url() {
         let error = only_candidate_error(&no_udp_socket_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+        );
         assert_eq!(error.url, udp_url());
     }
 
     #[test]
     fn a_refused_tcp_connect_reports_connect_failed() {
         let error = only_candidate_error(&refused_connect_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::ConnectFailed);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::ConnectFailed)
+        );
         assert_eq!(error.url, tcp_url());
         assert_eq!((error.address.as_str(), error.port), ("", 0));
         assert_eq!(error.error_code, 701);
@@ -3009,7 +3030,10 @@ mod tests {
     #[test]
     fn a_tcp_connect_past_its_deadline_reports_connect_timed_out() {
         let error = only_candidate_error(&connect_timeout_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::ConnectTimedOut);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::ConnectTimedOut)
+        );
         assert_eq!(error.url, tcp_url());
         assert_eq!((error.address.as_str(), error.port), ("", 0));
     }
@@ -3017,7 +3041,10 @@ mod tests {
     #[test]
     fn a_stream_closed_before_allocation_reports_connection_closed() {
         let error = only_candidate_error(&stream_closed_while_allocating_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::ConnectionClosed);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::ConnectionClosed)
+        );
         assert_eq!(error.url, tcp_url());
         assert_eq!(
             (error.address.as_str(), error.port),
@@ -3030,13 +3057,16 @@ mod tests {
         let udp = only_candidate_error(&write_failure_while_allocating_events(
             TransportProtocol::UDP,
         ));
-        assert_eq!(udp.cause, RTCIceCandidateErrorCause::ConnectFailed);
+        assert_eq!(udp.cause(), Some(RTCIceCandidateErrorCause::ConnectFailed));
         assert_eq!(udp.url, udp_url());
         assert_eq!(udp.port, local_udp_addr().port());
         let tcp = only_candidate_error(&write_failure_while_allocating_events(
             TransportProtocol::TCP,
         ));
-        assert_eq!(tcp.cause, RTCIceCandidateErrorCause::ConnectionClosed);
+        assert_eq!(
+            tcp.cause(),
+            Some(RTCIceCandidateErrorCause::ConnectionClosed)
+        );
         assert_eq!(tcp.url, tcp_url());
         assert_eq!(tcp.port, tcp_tuple().local_addr.port());
     }
@@ -3045,8 +3075,10 @@ mod tests {
     fn a_rejected_allocate_reports_the_stun_code() {
         let error = only_candidate_error(&rejected_allocate_events());
         assert_eq!(
-            error.cause,
-            RTCIceCandidateErrorCause::AllocationRejected(rtc::stun::error_code::ErrorCode(486))
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::AllocationRejected(
+                rtc::stun::error_code::ErrorCode(486)
+            ))
         );
         assert_eq!(error.error_code, 486);
         assert_eq!(error.url, udp_url());
@@ -3055,7 +3087,10 @@ mod tests {
     #[test]
     fn an_allocate_that_times_out_reports_allocation_timed_out() {
         let error = only_candidate_error(&allocate_timeout_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::AllocationTimedOut);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::AllocationTimedOut)
+        );
         assert_eq!(error.url, udp_url());
         assert_eq!(error.port, local_udp_addr().port());
     }
@@ -3064,8 +3099,10 @@ mod tests {
     fn a_udp_server_that_rejects_reports_its_local_address() {
         let error = only_candidate_error(&anonymous_rejection_events());
         assert_eq!(
-            error.cause,
-            RTCIceCandidateErrorCause::AllocationRejected(rtc::stun::error_code::ErrorCode(403))
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::AllocationRejected(
+                rtc::stun::error_code::ErrorCode(403)
+            ))
         );
         assert_eq!(
             (error.address.as_str(), error.port),
@@ -3076,7 +3113,7 @@ mod tests {
     #[test]
     fn an_allocate_success_the_client_cannot_read_reports_internal() {
         let error = only_candidate_error(&malformed_allocate_success_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::Internal);
+        assert_eq!(error.cause(), Some(RTCIceCandidateErrorCause::Internal));
         assert_eq!(error.url, udp_url());
         assert_eq!(error.port, local_udp_addr().port());
     }
@@ -3084,7 +3121,7 @@ mod tests {
     #[test]
     fn a_colliding_connection_reports_internal() {
         let error = only_candidate_error(&tuple_collision_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::Internal);
+        assert_eq!(error.cause(), Some(RTCIceCandidateErrorCause::Internal));
         assert_eq!(error.url, tcp_url());
         assert_eq!(error.port, tcp_tuple().local_addr.port());
     }
@@ -3092,7 +3129,7 @@ mod tests {
     #[test]
     fn a_client_that_cannot_be_built_reports_internal() {
         let error = only_candidate_error(&unbuildable_client_events());
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::Internal);
+        assert_eq!(error.cause(), Some(RTCIceCandidateErrorCause::Internal));
         assert_eq!(error.url, tcp_url());
         assert_eq!(error.port, tcp_tuple().local_addr.port());
     }
@@ -3226,7 +3263,10 @@ mod tests {
         assert_eq!(first_kinds, ["candidate", "error"]);
         let reported = only_candidate_error(&first);
         assert_eq!(reported.url, tcp_url());
-        assert_eq!(reported.cause, RTCIceCandidateErrorCause::ConnectionClosed);
+        assert_eq!(
+            reported.cause(),
+            Some(RTCIceCandidateErrorCause::ConnectionClosed)
+        );
         assert_eq!(
             (reported.address.as_str(), reported.port),
             ("127.0.0.1", tcp_tuple().local_addr.port())
@@ -3239,18 +3279,20 @@ mod tests {
             let again = only_candidate_error(&replayed);
             assert_eq!(
                 (
+                    again.cause(),
                     again.url,
-                    again.cause,
                     again.address,
                     again.port,
-                    again.error_code
+                    again.error_code,
+                    again.error_text
                 ),
                 (
+                    reported.cause(),
                     reported.url.clone(),
-                    reported.cause,
                     reported.address.clone(),
                     reported.port,
-                    reported.error_code
+                    reported.error_code,
+                    reported.error_text.clone()
                 )
             );
         }
@@ -3296,7 +3338,10 @@ mod tests {
             assert_eq!(kinds(&events), ["error", "complete"]);
             let error = only_candidate_error(&events);
             assert_eq!(error.url, turn);
-            assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+            assert_eq!(
+                error.cause(),
+                Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+            );
         }
     }
 
@@ -3334,7 +3379,10 @@ mod tests {
         gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
         let events = events(&mut relayer);
         let error = only_candidate_error(&events);
-        assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+        assert_eq!(
+            error.cause(),
+            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+        );
         assert_eq!(error.url, url);
         assert!(matches!(
             events.last(),

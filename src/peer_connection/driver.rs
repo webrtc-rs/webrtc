@@ -3295,7 +3295,10 @@ mod tests {
                 panic!("expected one candidate error, got {recorded:?}");
             };
             assert_eq!(error.url, url);
-            assert_eq!(error.cause, RTCIceCandidateErrorCause::UnsupportedServerUrl);
+            assert_eq!(
+                error.cause(),
+                Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+            );
             assert_eq!(error.error_code, 701);
             assert_eq!((error.address.as_str(), error.port), ("", 0));
         }));

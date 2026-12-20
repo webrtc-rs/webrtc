@@ -60,17 +60,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
   [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Each failure to gather from a
   TURN server (unsupported URL, name resolution, connection, allocation) now reaches
-  `PeerConnectionEventHandler::on_ice_candidate_error` as one
-  `RTCPeerConnectionIceErrorEvent`, and gathering continues with the other servers. The event
-  gains a `cause` field, an `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported
-  as `webrtc::peer_connection::RTCIceCandidateErrorCause`); `AllocationRejected` carries the
-  server's STUN error code. The W3C fields follow from the cause: `error_code` is that code for
-  a rejected allocation and 701 otherwise, and `error_text` is a fixed description. Breaking for
-  code that builds the event itself: it is now `#[non_exhaustive]` without `Default`, and is
-  built with `RTCPeerConnectionIceErrorEvent::new(url, local, cause)`. Reading its fields is
-  unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code, reason }` for a TURN
-  server that answers an Allocate with an error; no webrtc call returns it, and it reaches the
-  application as the candidate error's `AllocationRejected` cause.
+  `PeerConnectionEventHandler::on_ice_candidate_error` as one `RTCPeerConnectionIceErrorEvent`,
+  and gathering continues with the other servers. Its new `cause()` method returns the typed
+  cause, an `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported as
+  `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C fields: `error_code`
+  is the server's STUN error code for a rejected allocation (`AllocationRejected`) and 701
+  otherwise, and `error_text` is a fixed description. The event's fields, `Default` and struct
+  literal are unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code, reason }`
+  for a TURN server that answers an Allocate with an error; no webrtc call returns it, and it
+  reaches the application as the candidate error's `AllocationRejected` cause.
 - **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
   silently.** A relay candidate reached over UDP or TCP now reports relay protocol `Udp` or
   `Tcp` in its local candidate stats; the protocol's type is newly re-exported as

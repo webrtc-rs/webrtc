@@ -115,8 +115,9 @@
 //! [`PeerConnectionEventHandler::on_ice_candidate_error`](crate::peer_connection::PeerConnectionEventHandler::on_ice_candidate_error)
 //! as one [`RTCPeerConnectionIceErrorEvent`](crate::peer_connection::RTCPeerConnectionIceErrorEvent),
 //! and gathering continues with the other servers. Its `url` names the server, `address` and
-//! `port` the local end (empty and 0 when there is none), and `cause` says what went wrong, as
-//! an [`RTCIceCandidateErrorCause`](crate::peer_connection::RTCIceCandidateErrorCause):
+//! `port` the local end (empty and 0 when there is none), and
+//! [`cause()`](crate::peer_connection::RTCPeerConnectionIceErrorEvent::cause) says what went
+//! wrong, as an [`RTCIceCandidateErrorCause`](crate::peer_connection::RTCIceCandidateErrorCause):
 //! a URL this build does not gather from, name resolution, the connection, or the allocation,
 //! where `AllocationRejected` carries the server's STUN error code, such as 401 for bad
 //! credentials, or `Internal` for a failure inside this library. The `url` is the normalized
@@ -124,8 +125,9 @@
 //! `turn:turn.example.com:3478?transport=udp`); a server entry whose URLs fail to parse or
 //! validate reports each `turn:`/`turns:` URL as configured. The W3C fields follow from the
 //! cause: `error_code` is that STUN code for a rejected allocation and 701 otherwise, and
-//! `error_text` is a fixed description. The enum is `#[non_exhaustive]`, so match it with a `_`
-//! arm:
+//! `error_text` is a fixed description, and `cause()` reads the cause back from them. It
+//! returns `None` for an event this library did not build. The enum is `#[non_exhaustive]`, so
+//! match it with a catch-all arm:
 //!
 //! ```
 //! use webrtc::peer_connection::{
@@ -138,11 +140,12 @@
 //! #[async_trait::async_trait]
 //! impl PeerConnectionEventHandler for MyHandler {
 //!     async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
-//!         match event.cause {
-//!             RTCIceCandidateErrorCause::AllocationRejected(code) => {
+//!         match event.cause() {
+//!             Some(RTCIceCandidateErrorCause::AllocationRejected(code)) => {
 //!                 eprintln!("{} rejected the allocation with {}", event.url, code.0)
 //!             }
-//!             cause => eprintln!("{}: {cause:?}", event.url),
+//!             Some(cause) => eprintln!("{}: {cause:?}", event.url),
+//!             None => eprintln!("{}: {}", event.url, event.error_text),
 //!         }
 //!     }
 //! }
