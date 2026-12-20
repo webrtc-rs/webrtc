@@ -1,5 +1,8 @@
 //! TURN relayer for async peer connections.
 
+use super::turn_stream::{
+    PendingServer, RelayServerTransport, TurnStreamConnectId, TurnStreamProtection,
+};
 use super::{Resolution, ResolutionRequest};
 use crate::runtime::Runtime;
 use log::{debug, error, trace, warn};
@@ -28,14 +31,6 @@ use std::time::{Duration, Instant};
 
 const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
 
-/// A TURN server awaiting resolution: its URL, its `host:port`, and whether it is reached
-/// over TCP.
-type PendingServer = (IceUrl, String, bool);
-
-/// Identifies a TCP connect across relayer instances: an ICE restart builds a new relayer,
-/// and a connect the old one asked for must not be mistaken for one the new one did.
-static NEXT_TCP_CONNECT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 /// A TCP connection the host has been asked to open, and what to do once it is.
 #[derive(Debug)]
 struct PendingTcpConnect {
@@ -46,18 +41,22 @@ struct PendingTcpConnect {
 
 #[derive(Debug)]
 pub(crate) enum RTCTurnRelayEventIn {
+    /// A write to the TURN server on this five-tuple failed.
     SocketWriteFailure(FiveTuple),
+    /// The stream to the TURN server on this five-tuple has ended.
+    StreamClosed(FiveTuple),
 }
 
 #[derive(Debug)]
 pub(crate) enum RTCTurnRelayEventOut {
     LocalIceCandidate(RTCIceCandidateInit),
     TurnGatheringComplete,
-    /// Open a TCP connection to a TURN server and report it with
-    /// [`on_tcp_connected`](RTCTurnRelayer::on_tcp_connected) under `id`.
+    /// Open a stream to a TURN server, secure it as `protection` says, and report it
+    /// with [`on_tcp_connected`](RTCTurnRelayer::on_tcp_connected) under `id`.
     ConnectTcp {
-        id: u64,
+        id: TurnStreamConnectId,
         server: SocketAddr,
+        protection: TurnStreamProtection,
     },
 }
 
@@ -67,12 +66,32 @@ struct PendingPermission {
     peer_addr: SocketAddr,
 }
 
+/// Where a TURN client's allocation stands. `mapped` is the server-reflexive address the
+/// Allocate response reported, if it was read and not withheld.
+enum Allocation {
+    /// The Allocate request `allocate_tid` is awaiting its answer.
+    Pending {
+        allocate_tid: TransactionId,
+        mapped: Option<SocketAddr>,
+    },
+    /// The server allocated `relay`.
+    Ready {
+        relay: SocketAddr,
+        mapped: Option<SocketAddr>,
+    },
+}
+
+impl Allocation {
+    /// Whether the allocation is still waiting on the Allocate transaction `tid`.
+    fn is_pending_on(&self, tid: &TransactionId) -> bool {
+        matches!(self, Self::Pending { allocate_tid, .. } if allocate_tid == tid)
+    }
+}
+
 struct ManagedTurnClient {
     client: TurnClient,
     url: String,
-    allocate_tid: rtc::stun::message::TransactionId,
-    mapped_addr: Option<SocketAddr>,
-    relay_addr: Option<SocketAddr>,
+    allocation: Allocation,
 }
 
 pub(crate) struct RTCTurnRelayer {
@@ -97,7 +116,7 @@ pub(crate) struct RTCTurnRelayer {
     /// allocation, so they are kept apart and sent first.
     retirement_wouts: VecDeque<TaggedBytesMut>,
     /// TCP connects the host is working on, by id.
-    pending_tcp: HashMap<u64, PendingTcpConnect>,
+    pending_tcp: HashMap<TurnStreamConnectId, PendingTcpConnect>,
     /// TCP connections whose client is gone, for the host to close.
     released_tcp: Vec<FourTuple>,
     wouts: VecDeque<TaggedBytesMut>,
@@ -200,7 +219,7 @@ impl RTCTurnRelayer {
             || self
                 .clients
                 .values()
-                .any(|managed| managed.relay_addr.is_none())
+                .any(|managed| matches!(managed.allocation, Allocation::Pending { .. }))
         {
             return false;
         }
@@ -225,7 +244,7 @@ impl RTCTurnRelayer {
     /// four-tuple to register as a TURN stream, or `None` when there is nothing to keep.
     pub(crate) fn on_tcp_connected(
         &mut self,
-        id: u64,
+        id: TurnStreamConnectId,
         result: std::io::Result<FourTuple>,
     ) -> Result<Option<FourTuple>> {
         let Some(pending) = self.pending_tcp.remove(&id) else {
@@ -306,9 +325,10 @@ impl RTCTurnRelayer {
             ManagedTurnClient {
                 client,
                 url: pending.url,
-                allocate_tid,
-                mapped_addr: None,
-                relay_addr: None,
+                allocation: Allocation::Pending {
+                    allocate_tid,
+                    mapped: None,
+                },
             },
         );
         Ok(Some(four_tuple))
@@ -345,6 +365,30 @@ impl RTCTurnRelayer {
 
     pub(crate) fn contains_local_addr(&self, local_addr: SocketAddr) -> bool {
         self.relay_addrs.contains_key(&local_addr)
+    }
+
+    /// Returns how to reach the server `url` names, or `None` (logged) when this relayer cannot.
+    fn relay_server_transport(&self, url: &IceUrl) -> Option<RelayServerTransport> {
+        if url.is_secure() {
+            return self.secure_relay_server_transport(url);
+        }
+        match url.proto.to_string().as_str() {
+            "udp" => Some(RelayServerTransport::Udp),
+            "tcp" => Some(RelayServerTransport::Tcp(TurnStreamProtection::Plain)),
+            other => {
+                warn!(
+                    "Skipping TURN url {} with unsupported transport {}",
+                    url, other
+                );
+                None
+            }
+        }
+    }
+
+    /// Returns `None` (logged): this build has no TURN over TLS.
+    fn secure_relay_server_transport(&self, url: &IceUrl) -> Option<RelayServerTransport> {
+        warn!("Skipping unsupported secure TURN url {}", url);
+        None
     }
 
     /// Start gathering and return the TURN servers that must be resolved before any
@@ -391,25 +435,16 @@ impl RTCTurnRelayer {
                     continue;
                 }
 
-                if url.is_secure() {
-                    warn!("Skipping unsupported secure TURN url {}", url);
+                let Some(transport) = self.relay_server_transport(&url) else {
                     continue;
-                }
-
-                let over_tcp = match url.proto.to_string().as_str() {
-                    "udp" => false,
-                    "tcp" => true,
-                    other => {
-                        warn!(
-                            "Skipping TURN url {} with unsupported transport {}",
-                            url, other
-                        );
-                        continue;
-                    }
                 };
 
                 let server_addr = format!("{}:{}", url.host, url.port);
-                servers.push((url, server_addr, over_tcp));
+                servers.push(PendingServer {
+                    url,
+                    address: server_addr,
+                    transport,
+                });
             }
         }
 
@@ -417,8 +452,12 @@ impl RTCTurnRelayer {
             self.complete_if_idle();
             return Ok(None);
         }
-        let request =
-            ResolutionRequest::new(servers.iter().map(|(_, addr, _)| addr.clone()).collect());
+        let request = ResolutionRequest::new(
+            servers
+                .iter()
+                .map(|server| server.address.clone())
+                .collect(),
+        );
         self.pending_resolution = Some((request.id, servers));
         Ok(Some(request))
     }
@@ -436,7 +475,15 @@ impl RTCTurnRelayer {
             }
         };
 
-        for ((url, turn_server_addr, over_tcp), resolution) in servers.iter().zip(resolutions) {
+        for (
+            PendingServer {
+                url,
+                address: turn_server_addr,
+                transport,
+            },
+            resolution,
+        ) in servers.iter().zip(resolutions)
+        {
             let resolved_addrs = match resolution {
                 Resolution::Resolved(addrs) => addrs,
                 Resolution::Failed(err) => {
@@ -456,7 +503,7 @@ impl RTCTurnRelayer {
                 }
             };
 
-            if *over_tcp {
+            if let RelayServerTransport::Tcp(protection) = transport {
                 // One connection per server and address family: its source address is
                 // the kernel's choice and has nothing to do with the UDP sockets. They
                 // still say which families this host has, so dial those — unless there
@@ -477,7 +524,7 @@ impl RTCTurnRelayer {
                     else {
                         continue;
                     };
-                    let id = NEXT_TCP_CONNECT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let id = TurnStreamConnectId::next();
                     self.pending_tcp.insert(
                         id,
                         PendingTcpConnect {
@@ -486,8 +533,11 @@ impl RTCTurnRelayer {
                             password: url.password.clone(),
                         },
                     );
-                    self.events
-                        .push_back(RTCTurnRelayEventOut::ConnectTcp { id, server });
+                    self.events.push_back(RTCTurnRelayEventOut::ConnectTcp {
+                        id,
+                        server,
+                        protection: protection.clone(),
+                    });
                 }
                 continue;
             }
@@ -541,9 +591,10 @@ impl RTCTurnRelayer {
                     ManagedTurnClient {
                         client,
                         url: url.to_string(),
-                        allocate_tid,
-                        mapped_addr: None,
-                        relay_addr: None,
+                        allocation: Allocation::Pending {
+                            allocate_tid,
+                            mapped: None,
+                        },
                     },
                 );
             }
@@ -575,14 +626,10 @@ impl RTCTurnRelayer {
 
     fn emit_existing_candidates(&mut self) -> Result<()> {
         for managed_client in self.clients.values() {
-            if let Some(relay_addr) = managed_client.relay_addr {
+            if let Allocation::Ready { relay, mapped } = managed_client.allocation {
                 self.events
                     .push_back(RTCTurnRelayEventOut::LocalIceCandidate(
-                        Self::build_local_candidate(
-                            relay_addr,
-                            managed_client.mapped_addr,
-                            &managed_client.url,
-                        )?,
+                        Self::build_local_candidate(relay, mapped, &managed_client.url)?,
                     ));
             }
         }
@@ -629,7 +676,7 @@ impl RTCTurnRelayer {
             && self
                 .clients
                 .values()
-                .all(|client| client.relay_addr.is_some())
+                .all(|client| matches!(client.allocation, Allocation::Ready { .. }))
         {
             self.state = RTCIceGatheringState::Complete;
             self.events
@@ -773,15 +820,18 @@ impl RTCTurnRelayer {
             // first, then create and drain the release so the driver sends it on the socket
             // that owns the allocation.
             let _ = managed_client.client.close();
-            if release_allocation && let Some(relay_addr) = managed_client.relay_addr {
-                if let Ok(mut relay) = managed_client.client.relay(relay_addr) {
-                    let _ = relay.close(self.runtime.now());
+            if let Allocation::Ready {
+                relay: relay_addr, ..
+            } = managed_client.allocation
+            {
+                if release_allocation {
+                    if let Ok(mut relay) = managed_client.client.relay(relay_addr) {
+                        let _ = relay.close(self.runtime.now());
+                    }
+                    while let Some(msg) = managed_client.client.poll_write() {
+                        self.retirement_wouts.push_back(msg);
+                    }
                 }
-                while let Some(msg) = managed_client.client.poll_write() {
-                    self.retirement_wouts.push_back(msg);
-                }
-            }
-            if let Some(relay_addr) = managed_client.relay_addr.take() {
                 self.relay_addrs.remove(&relay_addr);
                 self.pending_packets
                     .retain(|(addr, _), _| *addr != relay_addr);
@@ -890,7 +940,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
             && let Some(managed_client) = self.clients.get_mut(&client_key)
         {
             let mapping = if self.ice_gather_policy == RTCIceTransportPolicy::All
-                && managed_client.relay_addr.is_none()
+                && matches!(managed_client.allocation, Allocation::Pending { .. })
             {
                 allocate_mapping(&msg.message)
             } else {
@@ -900,11 +950,15 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
             // rtc-turn silently ignores invalid signatures and keeps the transaction
             // pending. Only retain a mapping when the matched transaction was consumed.
             if let Some((tid, addr)) = mapping
+                && let Allocation::Pending {
+                    allocate_tid,
+                    mapped,
+                } = &mut managed_client.allocation
                 // Only the authenticated retry has an integrity key.
-                && tid != managed_client.allocate_tid
+                && tid != *allocate_tid
                 && !managed_client.client.has_transaction(&tid)
             {
-                managed_client.mapped_addr = Some(addr);
+                *mapped = Some(addr);
             }
         }
         Ok(())
@@ -978,7 +1032,8 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
 
     fn handle_event(&mut self, evt: RTCTurnRelayEventIn) -> Result<()> {
         match evt {
-            RTCTurnRelayEventIn::SocketWriteFailure(key) => {
+            RTCTurnRelayEventIn::SocketWriteFailure(key)
+            | RTCTurnRelayEventIn::StreamClosed(key) => {
                 // The socket is already unusable, so a Refresh(0) could not be delivered; the
                 // server reclaims this allocation when its lifetime expires.
                 self.remove_client(key, false);
@@ -1001,19 +1056,24 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                 while let Some(event) = managed_client.client.poll_event() {
                     match event {
                         TurnEvent::AllocateResponse(tid, relay_addr)
-                            if tid == managed_client.allocate_tid =>
+                            if managed_client.allocation.is_pending_on(&tid) =>
                         {
-                            managed_client.relay_addr = Some(relay_addr);
+                            let (Allocation::Pending { mapped, .. }
+                            | Allocation::Ready { mapped, .. }) = managed_client.allocation;
+                            managed_client.allocation = Allocation::Ready {
+                                relay: relay_addr,
+                                mapped,
+                            };
                             self.relay_addrs.insert(relay_addr, key);
                             local_candidate = Some(Self::build_local_candidate(
                                 relay_addr,
-                                managed_client.mapped_addr,
+                                mapped,
                                 &managed_client.url,
                             ));
                             allocation_finished = true;
                         }
                         TurnEvent::AllocateError(tid, err)
-                            if tid == managed_client.allocate_tid =>
+                            if managed_client.allocation.is_pending_on(&tid) =>
                         {
                             error!(
                                 "TURN allocation failed from {} to {}: {}",
@@ -1037,7 +1097,10 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                             }
                         }
                         TurnEvent::DataIndicationOrChannelData(_, peer_addr, data) => {
-                            if let Some(relay_addr) = managed_client.relay_addr {
+                            if let Allocation::Ready {
+                                relay: relay_addr, ..
+                            } = managed_client.allocation
+                            {
                                 read_msgs.push(TaggedBytesMut {
                                     now: self.runtime.now(),
                                     transport: TransportContext {
@@ -1056,11 +1119,17 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 self.pending_permission_pairs
                                     .remove(&(pending.relay_addr, pending.peer_addr));
                                 pending_drop.push((pending.relay_addr, pending.peer_addr));
-                            } else if tid == managed_client.allocate_tid {
+                            } else if managed_client.allocation.is_pending_on(&tid) {
                                 allocation_finished = true;
                             }
                         }
                         TurnEvent::BindingResponse(_, _) | TurnEvent::BindingError(_, _) => {}
+                        TurnEvent::AllocateResponse(tid, _) | TurnEvent::AllocateError(tid, _) => {
+                            warn!(
+                                "Ignoring a late Allocate response {:?} from {}: no allocation is pending on it",
+                                tid, key.peer_addr
+                            );
+                        }
                         _ => {
                             warn!("Ignoring unknown TurnEvent variant");
                         }
@@ -1095,7 +1164,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                 if self
                     .clients
                     .get(&key)
-                    .is_some_and(|client| client.relay_addr.is_none())
+                    .is_some_and(|client| matches!(client.allocation, Allocation::Pending { .. }))
                 {
                     self.remove_client(key, false);
                 }
@@ -1659,8 +1728,8 @@ mod tests {
     /// did not. It matches everything about an allocation against the id
     /// `Client::allocate()` handed it — the *authenticated* retry's, because that is the
     /// request that would carry the allocation — while a transaction that ran out was
-    /// reported under the id it was stored with, the anonymous request's. So the arm below
-    /// `tid == managed_client.allocate_tid` never ran, the client stayed pending, and
+    /// reported under the id it was stored with, the anonymous request's. So the arm for a
+    /// timeout of the pending Allocate never ran, the client stayed pending, and
     /// with one server and a relay-only peer `TurnGatheringComplete` was never emitted at
     /// all: not late, never, and no gathering deadline outlasts that.
     ///
@@ -1802,6 +1871,48 @@ mod tests {
         std::iter::from_fn(|| relayer.poll_event()).collect()
     }
 
+    /// A plain `turn:` URL is reached over UDP, and `?transport=tcp` over TCP.
+    #[test]
+    fn relay_transport_is_derived_once_from_the_url() {
+        let mut relayer = RTCTurnRelayer::new(
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)],
+            vec![RTCIceServer {
+                urls: vec![
+                    "turn:h:3478".to_owned(),
+                    "turn:h:3478?transport=tcp".to_owned(),
+                ],
+                username: "user".to_owned(),
+                credential: "pass".to_owned(),
+            }],
+            RTCIceTransportPolicy::Relay,
+            None,
+            crate::runtime::default_runtime().expect("test requires a runtime feature"),
+            rtc::crypto::default_provider().expect("a built-in crypto provider for tests"),
+        );
+        relayer
+            .begin_gather()
+            .expect("begin gathering")
+            .expect("the server's host must be resolved");
+        let (_, servers) = relayer
+            .pending_resolution
+            .as_ref()
+            .expect("a pending resolution");
+        assert!(
+            matches!(
+                servers
+                    .iter()
+                    .map(|server| &server.transport)
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [
+                    RelayServerTransport::Udp,
+                    RelayServerTransport::Tcp(TurnStreamProtection::Plain)
+                ]
+            ),
+            "a turn: URL is reached over UDP and ?transport=tcp over plain TCP"
+        );
+    }
+
     /// `turn:…?transport=tcp` is no longer skipped: gathering asks the host for a connection
     /// and stays open until it hears back.
     #[test]
@@ -1828,7 +1939,7 @@ mod tests {
         });
     }
 
-    fn connect_id(relayer: &mut RTCTurnRelayer) -> u64 {
+    fn connect_id(relayer: &mut RTCTurnRelayer) -> TurnStreamConnectId {
         events(relayer)
             .into_iter()
             .find_map(|e| match e {
@@ -1931,6 +2042,75 @@ mod tests {
                 assert!(relayer.take_released_tcp_streams().is_empty());
                 assert!(!relayer.has_clients());
             }
+        });
+    }
+
+    /// A stream the server closed ends its client at once: no Refresh(LIFETIME=0) is queued for
+    /// a connection that can no longer carry it.
+    #[test]
+    fn a_closed_stream_drops_its_client_without_a_refresh() {
+        futures::executor::block_on(async {
+            use rtc::stun::integrity::MessageIntegrity;
+            use rtc::stun::message::METHOD_ALLOCATE;
+            use rtc::turn::proto::lifetime::Lifetime;
+            use rtc::turn::proto::relayaddr::RelayedAddress;
+
+            let mut relayer = tcp_relayer(&format!("turn:{}?transport=tcp", turn_server()));
+            relayer.gather().await.expect("gather");
+            let id = connect_id(&mut relayer);
+            relayer.on_tcp_connected(id, Ok(tcp_tuple())).unwrap();
+            let reply = |raw: &[u8]| {
+                let mut msg = tagged(tcp_tuple().local_addr, turn_server(), raw);
+                msg.transport.transport_protocol = TransportProtocol::TCP;
+                msg
+            };
+            let mut request = StunMessage::new();
+            request.raw = relayer.poll_write().unwrap().message.to_vec();
+            request.decode().unwrap();
+            let challenge = build_turn_allocate_unauthorized(request.transaction_id);
+            relayer.handle_read(reply(&challenge.raw)).unwrap();
+            request.raw = relayer.poll_write().unwrap().message.to_vec();
+            request.decode().unwrap();
+            let mut success = StunMessage::new();
+            success
+                .build(&[
+                    Box::new(request.transaction_id),
+                    Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
+                    Box::new(RelayedAddress {
+                        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        port: 60000,
+                    }),
+                    Box::new(Lifetime(Duration::from_secs(600))),
+                    Box::new(
+                        MessageIntegrity::new_long_term_integrity_with_provider(
+                            "user".to_owned(),
+                            "webrtc.rs".to_owned(),
+                            "pass".to_owned(),
+                            relayer.crypto_provider.crypto(),
+                        )
+                        .unwrap(),
+                    ),
+                ])
+                .unwrap();
+            relayer.handle_read(reply(&success.raw)).unwrap();
+            while relayer.poll_event().is_some() {}
+            assert_eq!(relayer.relay_addrs.len(), 1, "the allocation is live");
+
+            let key = FiveTuple {
+                local_addr: tcp_tuple().local_addr,
+                peer_addr: tcp_tuple().peer_addr,
+                transport_protocol: TransportProtocol::TCP,
+            };
+            relayer
+                .handle_event(RTCTurnRelayEventIn::StreamClosed(key))
+                .unwrap();
+
+            assert!(!relayer.has_clients());
+            assert!(relayer.relay_addrs.is_empty());
+            assert!(
+                relayer.poll_write().is_none(),
+                "nothing, Refresh included, is queued for the closed stream"
+            );
         });
     }
 
