@@ -631,7 +631,7 @@ async fn ice_tcp_native_pair() -> Result<()> {
         .wait_line("[Answer] Message from DataChannel '", 15)
         .await?;
     ensure!(
-        offer.count(&format!("Received remote candidate: ")) >= 1,
+        offer.count("Received remote candidate: ") >= 1,
         "the offer never received the passive candidate"
     );
     ensure!(offer.interrupt(15).await?.success(), "offer exit");
