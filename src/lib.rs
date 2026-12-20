@@ -203,8 +203,10 @@
 //!
 //! A relay reached over TLS reports `relay_protocol` as
 //! [`Tls`](crate::peer_connection::RTCIceServerTransportProtocol::Tls) in its local
-//! candidate stats, and ranks below relays reached over UDP or TCP, so ICE prefers those when
-//! both work.
+//! candidate stats. Relays rank by how their server is reached: over UDP first, then over TCP,
+//! then over TLS, so ICE prefers the cheaper path when more than one works. Each relay
+//! candidate has its own local preference (RFC 8445 §5.1.2.1), so two relays reached the same
+//! way never tie.
 //!
 //! ## Candidate errors
 //!

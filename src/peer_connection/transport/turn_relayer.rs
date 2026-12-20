@@ -36,16 +36,18 @@ use std::time::{Duration, Instant};
 
 const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
 
-/// The RFC 8445 §5.1.2.1 priority of a relay candidate reached over TLS: type preference 0,
-/// local preference 63535 (below the 65535 of a relay reached over UDP or TCP), component 1.
-#[cfg(feature = "turn-tls")]
-const TLS_RELAY_PRIORITY: u32 = (63535 << 8) + 255;
+/// How many local preferences each link's relay candidates have to themselves: a link's
+/// relays take them one each from the top of its band down, so up to this many stay unique
+/// and none ranks with another link's.
+const RELAY_PREFERENCE_BAND: u16 = 1000;
 
-/// Whether a TURN client reaches its server over TLS, which ranks its relay candidate.
+/// How a TURN client reaches its server, which ranks its relay candidate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ServerLink {
-    /// Over UDP or plain TCP.
-    Plain,
+    /// Over UDP.
+    Udp,
+    /// Over plain TCP.
+    Tcp,
     /// Over TLS on TCP.
     #[cfg(feature = "turn-tls")]
     Tls,
@@ -55,20 +57,45 @@ impl ServerLink {
     /// Returns the link a TURN stream with `protection` gives its client.
     fn of(protection: &TurnStreamProtection) -> Self {
         match protection {
-            TurnStreamProtection::Plain => Self::Plain,
+            TurnStreamProtection::Plain => Self::Tcp,
             #[cfg(feature = "turn-tls")]
             TurnStreamProtection::Tls { .. } => Self::Tls,
         }
     }
 
-    /// Returns the priority to build a relay candidate with; zero has the candidate compute
-    /// it from its type and local preference.
-    fn candidate_priority(self) -> u32 {
+    /// The link's place in [`RelayRanks`]: UDP first, then TCP, which adds head-of-line
+    /// blocking, then TLS, which adds a handshake as well.
+    fn rank(self) -> u16 {
         match self {
-            Self::Plain => 0,
+            Self::Udp => 0,
+            Self::Tcp => 1,
             #[cfg(feature = "turn-tls")]
-            Self::Tls => TLS_RELAY_PRIORITY,
+            Self::Tls => 2,
         }
+    }
+}
+
+/// Hands out relay candidate priorities. RFC 8445 §5.1.2.1 leaves the local preference to the
+/// agent but makes it unique among candidates of one type for a component, so each relay
+/// candidate takes its own, the next one down in its link's band: a single UDP relay keeps the
+/// 65535 the formula gives, and a relay over TCP or TLS ranks below every one over UDP.
+#[derive(Debug, Default)]
+struct RelayRanks {
+    /// How many relay candidates each link has ranked, by [`ServerLink::rank`].
+    taken: [u16; 3],
+}
+
+impl RelayRanks {
+    /// Returns the priority of `link`'s next relay candidate: type preference 0 for a relayed
+    /// candidate, its local preference, and component 1. Past [`RELAY_PREFERENCE_BAND`]
+    /// candidates a link's last preference repeats rather than reach the next link's band.
+    fn next_priority(&mut self, link: ServerLink) -> u32 {
+        let taken = &mut self.taken[usize::from(link.rank())];
+        let local_preference = u16::MAX
+            - link.rank() * RELAY_PREFERENCE_BAND
+            - (*taken).min(RELAY_PREFERENCE_BAND - 1);
+        *taken = taken.saturating_add(1);
+        (u32::from(local_preference) << 8) + (256 - 1)
     }
 }
 
@@ -118,10 +145,11 @@ enum Allocation {
         allocate_tid: TransactionId,
         mapped: Option<SocketAddr>,
     },
-    /// The server allocated `relay`.
+    /// The server allocated `relay`, whose candidate has `priority`.
     Ready {
         relay: SocketAddr,
         mapped: Option<SocketAddr>,
+        priority: u32,
     },
 }
 
@@ -155,6 +183,8 @@ pub(crate) struct RTCTurnRelayer {
     turn_tls: Option<TurnTlsConfig>,
     // RFC 8656 §3.2: TCP and UDP can share both endpoints.
     clients: HashMap<FiveTuple, ManagedTurnClient>,
+    /// The priorities given to relay candidates, each unique while this relayer lives.
+    relay_ranks: RelayRanks,
     relay_addrs: HashMap<SocketAddr, FiveTuple>,
     pending_permissions: HashMap<rtc::stun::message::TransactionId, PendingPermission>,
     pending_permission_pairs: HashMap<(SocketAddr, SocketAddr), rtc::stun::message::TransactionId>,
@@ -202,6 +232,7 @@ impl RTCTurnRelayer {
             #[cfg(feature = "turn-tls")]
             turn_tls: None,
             clients: HashMap::new(),
+            relay_ranks: RelayRanks::default(),
             relay_addrs: HashMap::new(),
             pending_permissions: HashMap::new(),
             pending_permission_pairs: HashMap::new(),
@@ -818,7 +849,7 @@ impl RTCTurnRelayer {
                     ManagedTurnClient {
                         client,
                         url: url_text.clone(),
-                        link: ServerLink::Plain,
+                        link: ServerLink::Udp,
                         allocation: Allocation::Pending {
                             allocate_tid,
                             mapped: None,
@@ -882,15 +913,15 @@ impl RTCTurnRelayer {
 
     fn emit_existing_candidates(&mut self) -> Result<()> {
         for managed_client in self.clients.values() {
-            if let Allocation::Ready { relay, mapped } = managed_client.allocation {
+            if let Allocation::Ready {
+                relay,
+                mapped,
+                priority,
+            } = managed_client.allocation
+            {
                 self.events
                     .push_back(RTCTurnRelayEventOut::LocalIceCandidate(
-                        Self::build_local_candidate(
-                            relay,
-                            mapped,
-                            &managed_client.url,
-                            managed_client.link,
-                        )?,
+                        Self::build_local_candidate(relay, mapped, &managed_client.url, priority)?,
                     ));
             }
         }
@@ -902,7 +933,7 @@ impl RTCTurnRelayer {
         relay_addr: SocketAddr,
         mapped_addr: Option<SocketAddr>,
         url: &str,
-        link: ServerLink,
+        priority: u32,
     ) -> Result<RTCIceCandidateInit> {
         // RFC 8839 §5.1: a relay's related address is the TURN mapping.
         // Withhold it using the family-specific placeholder when private or unavailable.
@@ -919,7 +950,7 @@ impl RTCTurnRelayer {
                 address: relay_addr.ip().to_string(),
                 port: relay_addr.port(),
                 component: 1,
-                priority: link.candidate_priority(),
+                priority,
                 ..Default::default()
             },
             rel_addr: related.ip().to_string(),
@@ -1384,16 +1415,19 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                         {
                             let (Allocation::Pending { mapped, .. }
                             | Allocation::Ready { mapped, .. }) = managed_client.allocation;
+                            // A new relay address is a new candidate, so it ranks anew.
+                            let priority = self.relay_ranks.next_priority(managed_client.link);
                             managed_client.allocation = Allocation::Ready {
                                 relay: relay_addr,
                                 mapped,
+                                priority,
                             };
                             self.relay_addrs.insert(relay_addr, key);
                             local_candidate = Some(Self::build_local_candidate(
                                 relay_addr,
                                 mapped,
                                 &managed_client.url,
-                                managed_client.link,
+                                priority,
                             ));
                         }
                         TurnEvent::AllocateError(tid, err)
@@ -2163,7 +2197,7 @@ pub(crate) mod tests {
             "[2001:db8::1]:50000".parse().unwrap(),
             None,
             "turn:[2001:db8::2]:3478",
-            ServerLink::Plain,
+            RelayRanks::default().next_priority(ServerLink::Udp),
         )
         .unwrap();
         assert!(candidate.candidate.contains("typ relay raddr :: rport 9"));
@@ -2705,19 +2739,106 @@ pub(crate) mod tests {
             .priority()
     }
 
-    /// RFC 8445 §5.1.2.1 leaves local preference to the agent; a relay reached over TLS is
-    /// the last resort, so it ranks below one reached over UDP or TCP.
+    /// RFC 8445 §5.1.2.1 leaves local preference to the agent: a relay reached over UDP ranks
+    /// first, one over TCP below it, and one over TLS, the last resort, below both.
     #[cfg(feature = "turn-tls-test-support")]
     #[test]
-    fn a_tls_relay_candidate_ranks_below_a_udp_relay() {
+    fn relay_candidates_rank_by_link_udp_then_tcp_then_tls() {
         let mut udp = turn_relayer_with(vec![local_udp_addr()], &[&udp_url()]);
         gather_resolving_to(&mut udp, || Resolution::Resolved(vec![turn_server()]));
         let udp_priority = allocated_relay_priority(&mut udp, udp_transport(local_udp_addr()));
         let tcp_priority = allocated_relay_priority(&mut connected_tcp_relayer(), tcp_transport());
         let tls_priority = allocated_relay_priority(&mut connected_tls_relayer(), tcp_transport());
-        assert_eq!(udp_priority, 16_777_215);
-        assert_eq!(tcp_priority, 16_777_215);
-        assert_eq!(tls_priority, 16_265_215);
+        assert_eq!(udp_priority, (65535 << 8) + 255);
+        assert_eq!(tcp_priority, (64535 << 8) + 255);
+        assert_eq!(tls_priority, (63535 << 8) + 255);
+    }
+
+    /// Brings every UDP allocation the relayer asks for up, each with its own relayed port, and
+    /// returns the relay candidates it then reports.
+    fn allocate_every_udp_client(relayer: &mut RTCTurnRelayer) -> Vec<RTCIceCandidateInit> {
+        let mut challenged = HashSet::new();
+        let mut relayed_port = 49000;
+        while let Some(write) = relayer.poll_write() {
+            let request = decoded(&write.message);
+            let reply = if challenged.insert(write.transport.local_addr) {
+                build_turn_allocate_unauthorized(request.transaction_id)
+            } else {
+                relayed_port += 1;
+                let relayed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), relayed_port);
+                allocate_success(request.transaction_id, Some(relayed))
+            };
+            relayer
+                .handle_read(reply_on(write.transport, &reply.raw))
+                .expect("the relayer takes its answer");
+        }
+        relay_candidates(relayer)
+    }
+
+    fn relay_candidates(relayer: &mut RTCTurnRelayer) -> Vec<RTCIceCandidateInit> {
+        events(relayer)
+            .into_iter()
+            .filter_map(|event| match event {
+                RTCTurnRelayEventOut::LocalIceCandidate(candidate) => Some(candidate),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn priority_of(candidate: &RTCIceCandidateInit) -> u32 {
+        rtc::ice::candidate::unmarshal_candidate(&candidate.candidate)
+            .expect("a parsable candidate")
+            .priority()
+    }
+
+    /// RFC 8445 §5.1.2.1: candidates of one type for a component MUST each have their own
+    /// local preference. Two relays over UDP, one per local address, rank apart, the first
+    /// keeping 65535; a later gathering that reports them again keeps their priorities.
+    #[test]
+    fn relays_over_one_link_each_get_their_own_local_preference() {
+        let second_local = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50001);
+        let mut relayer = turn_relayer_with(vec![local_udp_addr(), second_local], &[&udp_url()]);
+        gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
+        let candidates = allocate_every_udp_client(&mut relayer);
+        let mut priorities: Vec<u32> = candidates.iter().map(priority_of).collect();
+        priorities.sort_unstable();
+        assert_eq!(priorities, [(65534 << 8) + 255, (65535 << 8) + 255]);
+        assert_eq!(relayer.state(), RTCIceGatheringState::Complete);
+
+        let by_address = |candidates: &[RTCIceCandidateInit]| {
+            let mut ranked: Vec<(String, u32)> = candidates
+                .iter()
+                .map(|candidate| (candidate.candidate.clone(), priority_of(candidate)))
+                .collect();
+            ranked.sort();
+            ranked
+        };
+        relayer.begin_gather().expect("gather again");
+        assert_eq!(
+            by_address(&relay_candidates(&mut relayer)),
+            by_address(&candidates)
+        );
+    }
+
+    /// A link's relays take its band from the top down, one preference each, and never reach
+    /// the next link's band, however many there are.
+    #[test]
+    fn relay_ranks_stay_in_their_links_band() {
+        let mut ranks = RelayRanks::default();
+        let udp: Vec<u32> = (0..3)
+            .map(|_| ranks.next_priority(ServerLink::Udp))
+            .collect();
+        assert_eq!(
+            udp,
+            [(65535 << 8) + 255, (65534 << 8) + 255, (65533 << 8) + 255]
+        );
+        assert_eq!(ranks.next_priority(ServerLink::Tcp), (64535 << 8) + 255);
+        let last_udp = (0..2000)
+            .map(|_| ranks.next_priority(ServerLink::Udp))
+            .last()
+            .unwrap();
+        assert_eq!(last_udp, (64536 << 8) + 255, "the bottom of the UDP band");
+        assert!(last_udp > (64535 << 8) + 255);
     }
 
     /// A reconfiguration forgets the connects in flight; an outcome for one of them, success

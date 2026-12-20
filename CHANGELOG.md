@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TurnTlsConfig::new` needs `crypto-ring` or `crypto-aws-lc-rs`; without either,
   `TurnTlsConfig::with_crypto_provider` takes the application's own rustls provider. A relay
   reached over TLS reports relay protocol `Tls` in its local candidate stats and ranks below UDP
-  and TCP relays; the protocol's type is newly re-exported as
+  and TCP relays (see Fixed for how relays rank); the protocol's type is newly re-exported as
   `webrtc::peer_connection::RTCIceServerTransportProtocol`. With the feature off no TURN TLS
   client is compiled in (rustls stays, for DTLS) and a `turns:` URL is reported as a candidate
   error with cause `UnsupportedServerUrl` while gathering continues. With it on, a `turns:` URL
@@ -133,6 +133,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Each relay candidate has its own local preference (RFC 8445 §5.1.2.1).** Every relay
+  candidate took local preference 65535, so two TURN servers, or one reached from two local
+  addresses, gave relay candidates of equal priority, which the RFC forbids. Each now takes the
+  next local preference down in a band for how its server is reached: over UDP from 65535, over
+  TCP from 64535 (it ranked with UDP before), over TLS from 63535. A single relay over UDP keeps
+  65535.
 - **ICE server hostnames resolve concurrently, off the driver loop, with a per-server timeout,
   and one invalid TURN server entry no longer aborts the gather** (surfaced by
   [live777#499](https://github.com/binbat/live777/issues/499)). Both gatherers resolved server
