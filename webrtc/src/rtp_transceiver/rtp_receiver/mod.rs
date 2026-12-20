@@ -169,7 +169,12 @@ impl RTPReceiverInternal {
         let mut state_watch_rx = self.state_tx.subscribe();
         // Ensure we are running or paused. When paused we still receive RTCP even if RTP traffic
         // isn't flowing.
-        State::wait_for(&mut state_watch_rx, &[State::Started, State::Paused]).await?;
+        self.transport
+            .wait_for_media(State::wait_for(
+                &mut state_watch_rx,
+                &[State::Started, State::Paused],
+            ))
+            .await??;
 
         let tracks = self.tracks.read().await;
         if let Some(t) = tracks.first() {
@@ -203,7 +208,12 @@ impl RTPReceiverInternal {
 
         // Ensure we are running or paused. When paused we still receive RTCP even if RTP traffic
         // isn't flowing.
-        State::wait_for(&mut state_watch_rx, &[State::Started, State::Paused]).await?;
+        self.transport
+            .wait_for_media(State::wait_for(
+                &mut state_watch_rx,
+                &[State::Started, State::Paused],
+            ))
+            .await??;
 
         let tracks = self.tracks.read().await;
         for t in &*tracks {
@@ -261,7 +271,9 @@ impl RTPReceiverInternal {
         let mut state_watch_rx = self.state_tx.subscribe();
 
         // Ensure we are running.
-        State::wait_for(&mut state_watch_rx, &[State::Started]).await?;
+        self.transport
+            .wait_for_media(State::wait_for(&mut state_watch_rx, &[State::Started]))
+            .await??;
 
         //log::debug!("read_rtp enter tracks tid {}", tid);
         let mut rtp_interceptor = None;
@@ -508,6 +520,7 @@ impl RTCRtpReceiver {
         if current_state.is_started() {
             return Err(Error::ErrRTPReceiverReceiveAlreadyCalled);
         }
+        self.internal.transport.check_srtp_profile()?;
         self.internal.start()?;
 
         let (global_params, interceptor, media_engine) = {

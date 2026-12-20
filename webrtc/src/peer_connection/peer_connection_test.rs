@@ -1360,3 +1360,151 @@ async fn test_set_configuration_that_fails_changes_nothing() -> Result<()> {
     pc.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_data_channel_optional_srtp() -> Result<()> {
+    for (audio, disable_srtp) in [(false, true), (true, true), (true, false)] {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            check_optional_srtp(audio, disable_srtp),
+        )
+        .await
+        .expect("data channel or media timed out")?;
+    }
+    Ok(())
+}
+
+async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
+    use crate::api::media_engine::MIME_TYPE_OPUS;
+    use crate::track::track_local::TrackLocalWriter;
+    use rtcp::receiver_report::ReceiverReport;
+
+    let peer = |settings| {
+        let mut media = MediaEngine::default();
+        media.register_default_codecs()?;
+        Ok::<_, Error>(
+            APIBuilder::new()
+                .with_media_engine(media)
+                .with_setting_engine(settings)
+                .build(),
+        )
+    };
+    let mut settings = SettingEngine::default();
+    settings.set_answering_dtls_role(DTLSRole::Server)?;
+    settings.disable_srtp(disable_srtp);
+    let mut client = peer(SettingEngine::default())?
+        .new_peer_connection(Default::default())
+        .await?;
+    let mut server = peer(settings)?
+        .new_peer_connection(Default::default())
+        .await?;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    server.on_data_channel(Box::new(move |dc| {
+        if dc.label() == "test" {
+            let _ = tx.send(dc);
+        }
+        Box::pin(async {})
+    }));
+    let channel = client.create_data_channel("test", None).await?;
+    let (opened, ready) = tokio::sync::oneshot::channel();
+    channel.on_open(Box::new(move || {
+        Box::pin(async move {
+            let _ = opened.send(());
+        })
+    }));
+
+    let (audio_tx, mut audio_rx) = mpsc::unbounded_channel();
+    let track = Arc::new(TrackLocalStaticRTP::new(
+        RTCRtpCodecCapability {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: 48000,
+            channels: 2,
+            ..Default::default()
+        },
+        "audio".into(),
+        "stream".into(),
+    ));
+    if audio {
+        client.add_track(track.clone()).await?;
+        server.on_track(Box::new(move |track, _, _| {
+            let tx = audio_tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(track.read_rtp().await.unwrap().0.payload);
+            })
+        }));
+    }
+    if audio && disable_srtp {
+        let sender = &client.get_senders().await[0];
+        let receiver = &client.get_receivers().await[0];
+        let (sent, received, signaled) = tokio::join!(
+            sender.read_rtcp(),
+            receiver.read_rtcp(),
+            signal_pair(&mut client, &mut server)
+        );
+        signaled?;
+        assert!(matches!(sent, Err(Error::ErrNoSRTPProtectionProfile)));
+        assert!(matches!(received, Err(Error::ErrNoSRTPProtectionProfile)));
+    } else {
+        signal_pair(&mut client, &mut server).await?;
+    }
+    ready.await.unwrap();
+    let remote = rx.recv().await.unwrap();
+    for pc in [&client, &server] {
+        let dtls = pc.dtls_transport();
+        assert_eq!(dtls.state(), RTCDtlsTransportState::Connected);
+        assert_eq!(dtls.get_srtp_session().await.is_none(), disable_srtp);
+        assert_eq!(dtls.get_srtcp_session().await.is_none(), disable_srtp);
+        if disable_srtp {
+            assert_eq!(
+                pc.write_rtcp(&[Box::new(ReceiverReport::default())]).await,
+                Err(Error::ErrNoSRTPProtectionProfile)
+            );
+        }
+    }
+    if audio {
+        let mut packet = rtp::packet::Packet::default();
+        packet.header.version = 2;
+        packet.payload = Bytes::from_static(b"audio");
+        let written = track.write_rtp(&packet).await;
+        if disable_srtp {
+            assert_eq!(written, Err(Error::ErrNoSRTPProtectionProfile));
+            assert!(matches!(
+                client.get_senders().await[0].read_rtcp().await,
+                Err(Error::ErrNoSRTPProtectionProfile)
+            ));
+            assert!(matches!(
+                server.get_senders().await[0].read_rtcp().await,
+                Err(Error::ErrNoSRTPProtectionProfile)
+            ));
+            let receiver = &server.get_receivers().await[0];
+            assert!(matches!(
+                receiver.read_rtcp().await,
+                Err(Error::ErrNoSRTPProtectionProfile)
+            ));
+            assert!(matches!(
+                receiver.read_rtp(&mut [0; 1500], 0).await,
+                Err(Error::ErrNoSRTPProtectionProfile)
+            ));
+        } else {
+            assert!(written? > 0);
+            assert_eq!(audio_rx.recv().await.unwrap(), "audio");
+        }
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for dc in [&channel, &remote] {
+        let tx = tx.clone();
+        dc.on_message(Box::new(move |message| {
+            let _ = tx.send(message.data);
+            Box::pin(async {})
+        }));
+    }
+    channel.send_text("ping").await?;
+    assert_eq!(rx.recv().await.unwrap(), "ping");
+    remote.send_text("pong").await?;
+    assert_eq!(rx.recv().await.unwrap(), "pong");
+    assert!(audio_rx.try_recv().is_err());
+    close_pair_now(&client, &server).await;
+    Ok(())
+}

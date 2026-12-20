@@ -101,6 +101,7 @@ pub struct SettingEngine {
     pub(crate) udp_network: UDPNetwork,
     pub(crate) disable_media_engine_copy: bool,
     pub(crate) disable_media_engine_multiple_codecs: bool,
+    pub(crate) disable_srtp: bool,
     pub(crate) srtp_protection_profiles: Vec<SrtpProtectionProfile>,
     pub(crate) receive_mtu: usize,
     pub(crate) mid_generator: Option<Arc<dyn Fn(isize) -> String + Send + Sync>>,
@@ -136,6 +137,11 @@ impl SettingEngine {
     /// DataChannel.Detach method.
     pub fn detach_data_channels(&mut self) {
         self.detach.data_channels = true;
+    }
+
+    /// Disable SRTP negotiation for data-only peers. RTP and RTCP remain unavailable.
+    pub fn disable_srtp(&mut self, disable: bool) {
+        self.disable_srtp = disable;
     }
 
     /// set_srtp_protection_profiles allows the user to override the default srtp Protection Profiles

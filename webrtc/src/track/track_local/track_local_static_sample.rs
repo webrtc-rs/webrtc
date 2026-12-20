@@ -4,7 +4,6 @@ use tokio::sync::Mutex;
 
 use super::track_local_static_rtp::TrackLocalStaticRTP;
 use super::*;
-use crate::error::flatten_errs;
 use crate::track::RTP_OUTBOUND_MTU;
 
 #[derive(Debug, Clone)]
@@ -154,7 +153,7 @@ impl TrackLocalStaticSample {
             }
         }
 
-        flatten_errs(write_errs)
+        flatten_write_errors(write_errs)
     }
 
     /// Create a builder for writing samples with additional data.

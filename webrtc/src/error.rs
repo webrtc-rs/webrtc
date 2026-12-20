@@ -450,6 +450,17 @@ impl<T> From<MpscSendError<T>> for Error {
     }
 }
 
+impl Error {
+    pub(crate) fn from_media_error(err: interceptor::Error) -> Self {
+        if let interceptor::Error::Util(inner) = &err {
+            if let Some(Self::ErrNoSRTPProtectionProfile) = inner.downcast_ref::<Self>() {
+                return Self::ErrNoSRTPProtectionProfile;
+            }
+        }
+        err.into()
+    }
+}
+
 impl From<Error> for interceptor::Error {
     fn from(e: Error) -> Self {
         // this is a bit lol, but we do preserve the stack trace
