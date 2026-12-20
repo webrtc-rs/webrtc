@@ -1311,6 +1311,25 @@ mod tls_stream_tests {
         assert!(!transport.has_stream_for(&four_tuple()));
     }
 
+    /// The session reports a close that came behind plaintext only on its next call: the
+    /// plaintext is still delivered, the close is answered, and the stream is reported closed
+    /// at once rather than left until the server ends TCP.
+    #[test]
+    fn a_close_behind_plaintext_in_one_read_delivers_it_then_ends_the_stream() {
+        let (mut transport, mut server) = secured_transport(MemoryStream::silent());
+        server.send(&STUN);
+        server.close();
+        let packets = transport.on_read(Instant::now(), received(&server.take_outgoing()));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].message.as_ref(), STUN);
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+        assert!(!transport.has_stream_for(&four_tuple()));
+        assert_eq!(
+            server.observe(&handed_out(&mut transport)).client,
+            TestTlsClientState::ClosedCleanly
+        );
+    }
+
     #[test]
     fn a_released_secured_stream_sends_close_notify() {
         let (mut transport, mut server) = secured_transport(MemoryStream::silent());
