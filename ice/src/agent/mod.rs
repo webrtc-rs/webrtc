@@ -3,6 +3,8 @@ mod agent_gather_test;
 #[cfg(test)]
 mod agent_gather_turn_stream_test;
 #[cfg(test)]
+mod agent_relay_latency_test;
+#[cfg(test)]
 mod agent_stun_send_test;
 #[cfg(test)]
 mod agent_test;

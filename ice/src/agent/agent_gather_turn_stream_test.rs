@@ -40,7 +40,7 @@ struct TestTurnServer {
     _servers: Arc<Mutex<Vec<turn::server::Server>>>,
 }
 
-async fn turn_server_on(
+pub(super) async fn turn_server_on(
     conn: Arc<dyn util::Conn + Send + Sync>,
     sources: &Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 ) -> turn::server::Server {
@@ -143,7 +143,7 @@ fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     (Arc::new(server), Arc::new(client))
 }
 
-fn turn_url(scheme: SchemeType, host: &str, port: u16, proto: ProtoType) -> Url {
+pub(super) fn turn_url(scheme: SchemeType, host: &str, port: u16, proto: ProtoType) -> Url {
     Url {
         scheme,
         host: host.to_owned(),

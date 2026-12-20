@@ -1070,7 +1070,7 @@ impl AgentInternal {
             }
             Err(_) => {
                 log::debug!(
-                    "[{}]: STUN send from {} to {} not done within {:?}, dropped",
+                    "[{}]: STUN send from {} to {} not done within {:?}, no longer waiting",
                     self.get_name(),
                     local,
                     remote,

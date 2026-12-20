@@ -2,8 +2,9 @@
 mod relay_conn_test;
 
 // client implements the API for a TURN client
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,7 +15,7 @@ use stun::fingerprint::*;
 use stun::integrity::*;
 use stun::message::*;
 use stun::textattrs::*;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{Duration, Instant};
 use util::Conn;
 
@@ -63,6 +64,8 @@ pub struct RelayConnInternal<T: 'static + RelayConnObserver + Send + Sync> {
     obs: Arc<Mutex<T>>,
     relayed_addr: SocketAddr,
     perm_map: PermissionMap,
+    /// When the last permission request for a peer failed, and why.
+    perm_failures: HashMap<IpAddr, (Instant, String)>,
     binding_mgr: Arc<Mutex<BindingManager>>,
     integrity: MessageIntegrity,
     nonce: Nonce,
@@ -76,6 +79,8 @@ pub struct RelayConn<T: 'static + RelayConnObserver + Send + Sync> {
     relay_conn: Arc<Mutex<RelayConnInternal<T>>>,
     refresh_alloc_timer: PeriodicTimer,
     refresh_perms_timer: PeriodicTimer,
+    /// Set by `close()`, ends the sends that run in their own task.
+    closed: watch::Sender<bool>,
 }
 
 impl<T: 'static + RelayConnObserver + Send + Sync> RelayConn<T> {
@@ -89,6 +94,7 @@ impl<T: 'static + RelayConnObserver + Send + Sync> RelayConn<T> {
             relayed_addr: config.relayed_addr,
             read_ch_rx: Arc::clone(&config.read_ch_rx),
             relay_conn: Arc::new(Mutex::new(RelayConnInternal::new(obs, config))),
+            closed: watch::channel(false).0,
         };
 
         let rci1 = Arc::clone(&c.relay_conn);
@@ -157,11 +163,37 @@ impl<T: RelayConnObserver + Send + Sync> Conn for RelayConn<T> {
     /// an Error with Timeout() == true after a fixed time limit;
     /// see SetDeadline and SetWriteDeadline.
     /// On packet-oriented connections, write timeouts are rare.
+    ///
+    /// The first packet to a peer waits for a permission, which takes a round trip to the TURN server. Dropping the
+    /// returned future does not cancel that request: the packet is still sent once the server has granted it.
     async fn send_to(&self, p: &[u8], addr: SocketAddr) -> Result<usize, util::Error> {
-        let mut relay_conn = self.relay_conn.lock().await;
-        match relay_conn.send_to(p, addr).await {
-            Ok(n) => Ok(n),
-            Err(err) => Err(io::Error::other(err.to_string()).into()),
+        let queued_at = Instant::now();
+        if let Ok(mut relay_conn) = self.relay_conn.try_lock() {
+            if relay_conn.is_permitted(&addr) {
+                return relay_conn
+                    .send_to(p, addr, queued_at)
+                    .await
+                    .map_err(|err| io::Error::other(err.to_string()).into());
+            }
+        }
+
+        // The send may have to wait for the server: for its own permission, or for a request that holds the lock. It runs
+        // in its own task, because a caller with a time limit shorter than the round trip (the ICE agent's connectivity
+        // checks) would otherwise cancel the request every time and never get a permission.
+        let relay_conn = Arc::clone(&self.relay_conn);
+        let mut closed = self.closed.subscribe();
+        let p = p.to_vec();
+        let sending = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => Err(Error::ErrAlreadyClosed),
+                result = async { relay_conn.lock().await.send_to(&p, addr, queued_at).await } => result,
+            }
+        });
+        match sending.await {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(err)) => Err(io::Error::other(err.to_string()).into()),
+            Err(err) => Err(io::Error::other(err).into()),
         }
     }
 
@@ -180,6 +212,7 @@ impl<T: RelayConnObserver + Send + Sync> Conn for RelayConn<T> {
     async fn close(&self) -> Result<(), util::Error> {
         self.refresh_alloc_timer.stop().await;
         self.refresh_perms_timer.stop().await;
+        self.closed.send_replace(true);
 
         let mut relay_conn = self.relay_conn.lock().await;
         let _ = relay_conn
@@ -201,6 +234,7 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             obs,
             relayed_addr: config.relayed_addr,
             perm_map: PermissionMap::new(),
+            perm_failures: HashMap::new(),
             binding_mgr: config.binding_mgr,
             integrity: config.integrity,
             nonce: config.nonce,
@@ -208,12 +242,35 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
         }
     }
 
+    /// Whether the server has granted a permission for the IP address of `addr`.
+    fn is_permitted(&self, addr: &SocketAddr) -> bool {
+        self.perm_map
+            .find(addr)
+            .is_some_and(|perm| perm.state() == PermState::Permitted)
+    }
+
     /// Writes a packet with payload `p` to `addr`.
     /// It can be made to time out and return
     /// an Error with Timeout() == true after a fixed time limit;
     /// see SetDeadline and SetWriteDeadline.
     /// On packet-oriented connections, write timeouts are rare.
-    async fn send_to(&mut self, p: &[u8], addr: SocketAddr) -> Result<usize, Error> {
+    ///
+    /// `queued_at` is when the caller asked for it. A permission request that failed after that answers this send as
+    /// well, so that packets waiting for the same peer do not each repeat the request.
+    async fn send_to(
+        &mut self,
+        p: &[u8],
+        addr: SocketAddr,
+        queued_at: Instant,
+    ) -> Result<usize, Error> {
+        if !self.is_permitted(&addr) {
+            if let Some((failed_at, reason)) = self.perm_failures.get(&addr.ip()) {
+                if queued_at < *failed_at {
+                    return Err(Error::Other(reason.clone()));
+                }
+            }
+        }
+
         // check if we have a permission for the destination IP addr
         let perm = if let Some(perm) = self.perm_map.find(&addr) {
             Arc::clone(perm)
@@ -232,7 +289,12 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
                 }
             }
         }
-        result?;
+        if let Err(err) = result {
+            self.perm_failures
+                .insert(addr.ip(), (Instant::now(), err.to_string()));
+            return Err(err);
+        }
+        self.perm_failures.remove(&addr.ip());
 
         let number = {
             let (bind_st, bind_at, bind_number, bind_addr) = {
@@ -422,6 +484,11 @@ impl<T: RelayConnObserver + Send + Sync> RelayConnInternal<T> {
             let tr_res = obs
                 .perform_transaction(&msg, &turn_server_addr, false)
                 .await?;
+
+            // the server has not answered
+            if let Some(err) = tr_res.err {
+                return Err(err);
+            }
 
             tr_res.msg
         };
