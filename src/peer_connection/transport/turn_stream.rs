@@ -455,12 +455,12 @@ pub(crate) mod test_support {
             })
         }
 
-        /// Returns the bytes written since the last call.
         /// How the client ended the connection as the serving far end saw it, if it did.
         pub(crate) fn client_ended(&self) -> Option<TestTlsClientState> {
             *self.client_ended.lock().unwrap()
         }
 
+        /// Returns the bytes written since the last call.
         pub(crate) fn take_written(&self) -> Vec<u8> {
             std::mem::take(&mut *self.written.lock().unwrap())
         }
