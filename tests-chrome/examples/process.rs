@@ -18,16 +18,28 @@ use tokio::{
 static BUILT: OnceLock<tokio::sync::Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 
 /// Build the named example target once per test process and return the path
-/// Cargo reports in its `compiler-artifact` record. Examples build with the
-/// package's default runtime and crypto provider.
+/// Cargo reports in its `compiler-artifact` record. A bare name is a webrtc
+/// example, built with the default runtime and crypto provider; `package/name`
+/// names an example of a package in the pinned rtc workspace.
 pub async fn build(target: &str) -> Result<PathBuf> {
     let mut built = BUILT.get_or_init(Default::default).lock().await;
     if let Some(p) = built.get(target) {
         return Ok(p.clone());
     }
-    let name = target;
+    let (manifest, package, name) = match target.split_once('/') {
+        Some((package, name)) => ("rtc/Cargo.toml", package, name),
+        None => ("Cargo.toml", "webrtc", target),
+    };
     let out = Command::new(env!("CARGO"))
-        .args(["build", "-p", "webrtc", "--example", name])
+        .args([
+            "build",
+            "--manifest-path",
+            manifest,
+            "-p",
+            package,
+            "--example",
+            name,
+        ])
         .arg("--message-format=json-render-diagnostics")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .kill_on_drop(true)
