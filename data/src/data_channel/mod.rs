@@ -124,7 +124,15 @@ impl DataChannel {
     }
 
     /// Server accepts a data channel over an SCTP stream
-    pub async fn server(stream: Arc<Stream>, mut config: Config) -> Result<Self> {
+    pub async fn server(stream: Arc<Stream>, config: Config) -> Result<Self> {
+        let result = Self::accept_open(Arc::clone(&stream), config).await;
+        if result.is_err() {
+            stream.shutdown(Shutdown::Both).await?;
+        }
+        result
+    }
+
+    async fn accept_open(stream: Arc<Stream>, mut config: Config) -> Result<Self> {
         let mut buf = vec![0u8; RECEIVE_MTU];
 
         let (n, ppi) = stream.read_sctp(&mut buf).await?;

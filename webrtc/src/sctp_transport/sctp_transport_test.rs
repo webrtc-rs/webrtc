@@ -1,5 +1,3 @@
-use portable_atomic::AtomicU16;
-
 use super::*;
 
 #[tokio::test]
@@ -7,10 +5,13 @@ async fn test_generate_data_channel_id() -> Result<()> {
     let sctp_transport_with_channels = |ids: &[u16]| -> RTCSctpTransport {
         let mut data_channels = vec![];
         for id in ids {
-            data_channels.push(Arc::new(RTCDataChannel {
-                id: AtomicU16::new(*id),
-                ..Default::default()
-            }));
+            data_channels.push(Arc::new(RTCDataChannel::new(
+                DataChannelParameters {
+                    negotiated: Some(*id),
+                    ..Default::default()
+                },
+                Arc::default(),
+            )));
         }
 
         RTCSctpTransport {

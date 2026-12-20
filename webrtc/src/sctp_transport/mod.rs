@@ -262,8 +262,10 @@ impl RTCSctpTransport {
                                     let mut f = handler.lock().await;
                                     f(err.into()).await;
                                 }
+                                break;
                             }
-                            break;
+                            log::warn!("Rejected incoming data channel: {err}");
+                            continue;
                         }
                     }
                 }
@@ -315,6 +317,8 @@ impl RTCSctpTransport {
                 },
                 Arc::clone(&param.setting_engine),
             ));
+
+            rtc_dc.id.store(dc.stream_identifier(), Ordering::SeqCst);
 
             if let Some(handler) = &*param.on_data_channel_handler.load() {
                 let mut f = handler.lock().await;
@@ -432,7 +436,10 @@ impl RTCSctpTransport {
         {
             let data_channels = self.data_channels.lock().await;
             for dc in &*data_channels {
-                ids_map.insert(dc.id());
+                // A connecting in-band channel uses 0 until it gets a stream ID.
+                if dc.negotiated() || dc.ready_state() == RTCDataChannelState::Open {
+                    ids_map.insert(dc.id());
+                }
             }
         }
 
