@@ -109,6 +109,105 @@
 //! # fn main() {}
 //! ```
 //!
+//! ## TURN over TLS
+//!
+//! A `turns:` URL (RFC 7065) reaches a TURN server over TLS on TCP, usually port 5349 or 443,
+//! which gets a relay through networks that pass only TLS. Support is behind the `turn-tls`
+//! Cargo feature, off by default:
+//!
+//! ```toml
+//! [dependencies]
+//! webrtc = { version = "0.21", features = ["turn-tls"] }
+//! ```
+//!
+//! Without the feature no TURN TLS client is compiled in (rustls stays, for DTLS), and each
+//! `turns:` URL is reported as a candidate error whose cause is
+//! [`UnsupportedServerUrl`](crate::peer_connection::RTCIceCandidateErrorCause::UnsupportedServerUrl);
+//! gathering continues with the other servers.
+//!
+//! Nothing is trusted by default. The application builds a `TurnTlsConfig` from trust anchors
+//! (`TurnTlsTrust::Roots`, an empty store is rejected) or from its own certificate verifier
+//! (`TurnTlsTrust::Verifier`), and passes it to the setting engine. The server's certificate is
+//! checked against the host in the URL. `TurnTlsConfig::new` uses the built-in rustls backend,
+//! so it exists only with `crypto-ring` or `crypto-aws-lc-rs`;
+//! `TurnTlsConfig::with_crypto_provider` takes the application's own rustls `CryptoProvider`
+//! and works without either. `TurnTlsConfig::with_stun_turn_alpn` offers the `stun.turn` ALPN
+//! label (RFC 7443), for a server that shares its port, such as 443, with other protocols; it
+//! is not offered by default, as a server that knows ALPN but not that label refuses the
+//! handshake. With `turn-tls` on, a `turns:` URL over a transport other than TCP is reported
+//! with cause `UnsupportedServerUrl`. With no configuration given, one over TCP is reported
+//! with cause
+//! [`TlsNotConfigured`](crate::peer_connection::RTCIceCandidateErrorCause::TlsNotConfigured),
+//! whatever its host; with one given, a host that is not a valid server name gets
+//! `UnsupportedServerUrl`.
+//!
+//! With `turn-tls` on, the TLS types are in `webrtc::peer_connection::turn_tls`, and the rustls
+//! types they take (the root store, the verifier trait) are in
+//! `webrtc::peer_connection::turn_tls::rustls`, the rustls the TURN client itself uses. The
+//! application needs neither an `rtc` nor a `rustls` dependency to configure TURN over TLS:
+//!
+//! ```no_run
+//! # #[cfg(all(
+//! #     feature = "turn-tls",
+//! #     feature = "runtime-tokio",
+//! #     any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+//! # ))]
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use std::sync::Arc;
+//! use webrtc::peer_connection::turn_tls::rustls::RootCertStore;
+//! use webrtc::peer_connection::turn_tls::rustls::pki_types::CertificateDer;
+//! use webrtc::peer_connection::turn_tls::rustls::pki_types::pem::PemObject;
+//! use webrtc::peer_connection::turn_tls::{TurnTlsConfig, TurnTlsTrust};
+//! use webrtc::peer_connection::{
+//!     PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+//!     RTCIceServer, SettingEngineBuilder,
+//! };
+//!
+//! #[derive(Clone)]
+//! struct MyHandler;
+//! #[async_trait::async_trait]
+//! impl PeerConnectionEventHandler for MyHandler {}
+//!
+//! let mut roots = RootCertStore::empty();
+//! for cert in CertificateDer::pem_file_iter("turn-ca.pem")? {
+//!     roots.add(cert?)?;
+//! }
+//! let tls = TurnTlsConfig::new(TurnTlsTrust::Roots(Arc::new(roots)))?;
+//!
+//! let config = RTCConfigurationBuilder::default()
+//!     .with_ice_servers(vec![RTCIceServer {
+//!         urls: vec!["turns:turn.example.com:5349?transport=tcp".to_owned()],
+//!         username: "user".to_owned(),
+//!         credential: "secret".to_owned(),
+//!     }])
+//!     .build();
+//!
+//! let pc = PeerConnectionBuilder::new()
+//!     .with_configuration(config)
+//!     .with_setting_engine(SettingEngineBuilder::new().with_turn_tls(tls).build())
+//!     .with_handler(Arc::new(MyHandler))
+//!     .with_udp_addrs(vec!["0.0.0.0:0"])
+//!     .build()
+//!     .await?;
+//! # drop(pc);
+//! # Ok(())
+//! # }
+//! # #[cfg(not(all(
+//! #     feature = "turn-tls",
+//! #     feature = "runtime-tokio",
+//! #     any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+//! # )))]
+//! # fn main() {}
+//! ```
+//!
+//! A relay reached over TLS reports `relay_protocol` as
+//! [`Tls`](crate::peer_connection::RTCIceServerTransportProtocol::Tls) in its local
+//! candidate stats. Relays rank by how their server is reached: over UDP first, then over TCP,
+//! then over TLS, so ICE prefers the cheaper path when more than one works. Each relay
+//! candidate has its own local preference (RFC 8445 §5.1.2.1), so two relays reached the same
+//! way never tie.
+//!
 //! ## Candidate errors
 //!
 //! Each failure to gather from a TURN server, over any transport, reaches
@@ -119,17 +218,18 @@
 //! 0 otherwise, as W3C requires, so the `relay` policy hides it), and
 //! [`cause()`](crate::peer_connection::RTCPeerConnectionIceErrorEvent::cause) says what went
 //! wrong, as an [`RTCIceCandidateErrorCause`](crate::peer_connection::RTCIceCandidateErrorCause):
-//! a URL this build does not gather from, name resolution, the connection, or the allocation,
-//! where `AllocationRejected` carries the server's STUN error code, such as 401 for bad
-//! credentials, or `Internal` for a failure inside this library. The `url` is the normalized
-//! URL, with the port and `?transport=` filled in (`turn:turn.example.com` becomes
-//! `turn:turn.example.com:3478?transport=udp`); a server entry whose URLs fail to parse or
-//! validate reports each `turn:`/`turns:` URL as configured. The W3C fields follow from the
-//! cause: `error_code` is that STUN code for a rejected allocation and 701 otherwise, and
-//! `error_text` is the server's reason phrase for a rejected allocation (the cause's fixed
-//! description when the server gave none) and that description otherwise. `cause()` reads the
-//! cause back from them, and returns `None` for an event this library did not build. The enum
-//! is `#[non_exhaustive]`, so match it with a catch-all arm:
+//! a URL this build does not gather from, name resolution, the connection, the TLS handshake
+//! (`TlsNotConfigured`, `TlsCertificateRejected`, `TlsHandshakeFailed`,
+//! `TlsHandshakeTimedOut`), or the allocation, where `AllocationRejected` carries the server's
+//! STUN error code, such as 401 for bad credentials, or `Internal` for a failure inside this
+//! library. The `url` is the normalized URL, with the port and `?transport=` filled in
+//! (`turn:turn.example.com` becomes `turn:turn.example.com:3478?transport=udp`); a server entry
+//! whose URLs fail to parse or validate reports each `turn:`/`turns:` URL as configured. The
+//! W3C fields follow from the cause: `error_code` is that STUN code for a rejected allocation
+//! and 701 otherwise, and `error_text` is the server's reason phrase for a rejected allocation
+//! (the cause's fixed description when the server gave none) and that description otherwise.
+//! `cause()` reads the cause back from them, and returns `None` for an event this library did
+//! not build. The enum is `#[non_exhaustive]`, so match it with a catch-all arm:
 //!
 //! ```
 //! use webrtc::peer_connection::{
@@ -146,12 +246,20 @@
 //!             Some(RTCIceCandidateErrorCause::AllocationRejected(code)) => {
 //!                 eprintln!("{} rejected the allocation with {}", event.url, code.0)
 //!             }
+//!             Some(RTCIceCandidateErrorCause::TlsCertificateRejected) => {
+//!                 eprintln!("{} presented a certificate that is not trusted", event.url)
+//!             }
 //!             Some(cause) => eprintln!("{}: {cause:?}", event.url),
 //!             None => eprintln!("{}: {}", event.url, event.error_text),
 //!         }
 //!     }
 //! }
 //! ```
+//!
+//! Tests that run against a real TURN server (`tests/turn_over_tcp.rs` and
+//! `tests/turn_over_tls.rs`, the latter with `turn-tls-test-support`) skip unless environment
+//! variables name the server; their module docs give a coturn setup. CI does not run a TURN
+//! server, so they are run by hand.
 
 pub mod data_channel;
 pub mod media_stream;

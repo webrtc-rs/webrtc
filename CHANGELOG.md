@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **TURN over TLS (`turns:` URLs, RFC 7065)**
+  ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
+  [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Behind the new `turn-tls` Cargo
+  feature, off by default. A `turns:` server is reached over TLS on TCP and gathered alongside
+  `turn:` servers. The new `webrtc::peer_connection::turn_tls` module, present only with the
+  feature, re-exports the TURN TLS configuration types (`TurnTlsConfig`, `TurnTlsTrust` and
+  `TurnTlsConfigError`) and, as `turn_tls::rustls`, the rustls they take, so an application
+  needs neither an `rtc` nor a `rustls` dependency to configure TURN over TLS. Nothing is
+  trusted by default: the application builds `TurnTlsConfig::new` from trust anchors
+  (`TurnTlsTrust::Roots`) or its own verifier (`TurnTlsTrust::Verifier`) and passes it with
+  `SettingEngineBuilder::with_turn_tls`; the certificate is checked against the URL's host.
+  `TurnTlsConfig::new` needs `crypto-ring` or `crypto-aws-lc-rs`; without either,
+  `TurnTlsConfig::with_crypto_provider` takes the application's own rustls provider. A relay
+  reached over TLS reports relay protocol `Tls` in its local candidate stats and ranks below UDP
+  and TCP relays (see Fixed for how relays rank); the protocol's type is newly re-exported as
+  `webrtc::peer_connection::RTCIceServerTransportProtocol`. With the feature off no TURN TLS
+  client is compiled in (rustls stays, for DTLS) and a `turns:` URL is reported as a candidate
+  error with cause `UnsupportedServerUrl` while gathering continues. With it on, a `turns:` URL
+  over a transport other than TCP gets `UnsupportedServerUrl`; with no configuration given, one
+  over TCP gets `TlsNotConfigured`, whatever its host; with one given, a host that is not a
+  valid server name gets `UnsupportedServerUrl`. `turn-tls-test-support` adds an in-memory CA
+  and TLS server for tests; `tests/turn_over_tls.rs` runs against a real TURN server when
+  environment variables name one. CI compiles it but runs no TURN server, so there it skips.
 - **TCP multiplexing: many peer connections over one shared ICE-TCP listener** — the TCP
   sibling of the UDP mux: new `webrtc::peer_connection::transport::tcp_mux` module with a
   `TCPMux` trait, the built-in `TCPMuxDefault`, and `PeerConnectionBuilder::with_tcp_mux`.
@@ -59,24 +82,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TURN gathering failures are reported as typed candidate errors**
   ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
   [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Each failure to gather from a
-  TURN server (unsupported URL, name resolution, connection, allocation) now reaches
-  `PeerConnectionEventHandler::on_ice_candidate_error` as one `RTCPeerConnectionIceErrorEvent`,
-  and gathering continues with the other servers. Each server URL is reported once per
-  gathering: a renegotiation does not report it again, and an ICE restart, which keeps a failed
-  server's outcome, reports it once more. Its new `cause()` method returns the typed cause, an
-  `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported as
-  `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C fields: `error_code`
-  is the server's STUN error code for a rejected allocation (`AllocationRejected`) and 701
-  otherwise, and `error_text` is the server's reason phrase for a rejected allocation and a
-  fixed description otherwise. The event's fields, `Default` and struct literal are unchanged.
-  `webrtc::error::Error` gains `ErrTurnAllocateRejected { code, reason }` for a TURN server that
-  answers an Allocate with an error; no webrtc call returns it, and it reaches the application
-  as the candidate error's `AllocationRejected` cause.
+  TURN server (unsupported URL, name resolution, connection, TLS handshake, allocation) now
+  reaches `PeerConnectionEventHandler::on_ice_candidate_error` as one
+  `RTCPeerConnectionIceErrorEvent`, and gathering continues with the other servers. Each server
+  URL is reported once per gathering: a renegotiation does not report it again, and an ICE
+  restart, which keeps a failed server's outcome, reports it once more. Its new `cause()` method
+  returns the typed cause, an `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly
+  re-exported as `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C
+  fields: `error_code` is the server's STUN error code for a rejected allocation
+  (`AllocationRejected`) and 701 otherwise, and `error_text` is the server's reason phrase for a
+  rejected allocation and a fixed description otherwise. The event's fields, `Default` and
+  struct literal are unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code,
+  reason }` for a TURN server that answers an Allocate with an error; no webrtc call returns it,
+  and it reaches the application as the candidate error's `AllocationRejected` cause.
 - **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
-  silently.** A relay candidate reached over UDP or TCP now reports relay protocol `Udp` or
-  `Tcp` in its local candidate stats; the protocol's type is newly re-exported as
-  `webrtc::peer_connection::RTCIceServerTransportProtocol`. A `turns:` URL raises a candidate
-  error with cause `UnsupportedServerUrl` where it was skipped without one.
+  silently, in every build.** A relay candidate reached over UDP or TCP now reports relay
+  protocol `Udp` or `Tcp` in its local candidate stats. With `turn-tls` off, a `turns:` URL
+  raises a candidate error with cause `UnsupportedServerUrl` where it was skipped without one.
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
   connection (`RTCPeerConnection::crypto_provider()`) rather than constructing one, so a
   connection uses exactly one provider throughout. A CI check asserts `webrtc` depends on no
@@ -111,6 +133,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Each relay candidate has its own local preference (RFC 8445 §5.1.2.1).** Every relay
+  candidate took local preference 65535, so two TURN servers, or one reached from two local
+  addresses, gave relay candidates of equal priority, which the RFC forbids. Each now takes the
+  next local preference down in a band for how its server is reached: over UDP from 65535, over
+  TCP from 64535 (it ranked with UDP before), over TLS from 63535. A single relay over UDP keeps
+  65535.
 - **ICE server hostnames resolve concurrently, off the driver loop, with a per-server timeout,
   and one invalid TURN server entry no longer aborts the gather** (surfaced by
   [live777#499](https://github.com/binbat/live777/issues/499)). Both gatherers resolved server

@@ -1,4 +1,5 @@
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
+use crate::peer_connection::transport::turn_stream::TurnStreamSecurity;
 use crate::peer_connection::transport::{TcpReadResult, is_retryable_socket_recv_error};
 use crate::runtime::{AsyncTcpListener, AsyncTcpStream, Runtime, Sender};
 use bytes::BytesMut;
@@ -24,7 +25,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
-const TCP_READ_BUF_LEN: usize = 4096;
+pub(crate) const TCP_READ_BUF_LEN: usize = 4096;
 
 pub(crate) type TcpAcceptResult = (
     SocketAddr,
@@ -54,8 +55,40 @@ enum StreamDecoder {
     /// ICE-TCP: RFC 4571's two-byte length prefix before every packet.
     Rfc4571(TcpFrameDecoder),
     /// A connection to a TURN server: STUN and ChannelData back to back, each
-    /// self-delimiting (RFC 8656 §12.5). Nothing is prefixed on the way out.
-    Turn(TurnStreamDecoder),
+    /// self-delimiting (RFC 8656 §12.5). Nothing is prefixed on the way out. The decoder
+    /// sees the bytes after `security` has opened them.
+    Turn {
+        decoder: TurnStreamDecoder,
+        security: TurnStreamSecurity,
+    },
+}
+
+/// TLS bytes for the driver to write to a stream to a TURN server.
+pub(crate) struct TlsOutgoing {
+    /// The stream's four-tuple, to report a failed write with.
+    pub(crate) four_tuple: FourTuple,
+    /// The stream, held until the bytes are written even when it is no longer registered.
+    pub(crate) stream: Arc<dyn AsyncTcpStream>,
+    /// The TLS records to write, such as a `close_notify` or an alert; never empty.
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// What a read leaves a stream to do once its packets are delivered, with the TLS bytes it
+/// produced for the server.
+enum AfterRead {
+    /// Keep reading the stream.
+    Continue(Vec<u8>),
+    /// End the stream and report it closed; the bytes are its alert, if it has one.
+    Fail(Vec<u8>),
+}
+
+impl AfterRead {
+    /// Ends the stream, keeping the bytes it had to send.
+    fn fail(self) -> Self {
+        match self {
+            Self::Continue(bytes) | Self::Fail(bytes) => Self::Fail(bytes),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -68,6 +101,8 @@ pub(crate) struct RTCTcpTransport {
     /// TURN connections that are gone: a write to one is an error, never a silent
     /// drop and never a fallback onto some other stream.
     dead_turn_streams: HashSet<FourTuple>,
+    /// TLS bytes waiting for the driver to write them, in the order they must be written.
+    tls_outgoing: Vec<TlsOutgoing>,
     pub(crate) accept_futures: FuturesUnordered<BoxFuture<'static, TcpAcceptResult>>,
     pub(crate) read_futures: FuturesUnordered<TcpRead>,
     previous_streams: HashSet<FourTuple>,
@@ -155,7 +190,10 @@ impl RTCTcpTransport {
     }
 
     fn is_turn_stream(&self, four_tuple: &FourTuple) -> bool {
-        matches!(self.decoders.get(four_tuple), Some(StreamDecoder::Turn(_)))
+        matches!(
+            self.decoders.get(four_tuple),
+            Some(StreamDecoder::Turn { .. })
+        )
     }
 
     /// The stream for a four-tuple: the exact one, or for ICE-TCP any stream to the same
@@ -178,27 +216,47 @@ impl RTCTcpTransport {
     fn remove_stream(&mut self, four_tuple: &FourTuple) {
         self.previous_streams.remove(four_tuple);
         self.streams.remove(four_tuple);
-        if let Some(StreamDecoder::Turn(_)) = self.decoders.remove(four_tuple) {
+        if let Some(StreamDecoder::Turn { .. }) = self.decoders.remove(four_tuple) {
             self.closed_turn_streams.push(*four_tuple);
             self.dead_turn_streams.insert(*four_tuple);
         }
     }
 
     /// Stop using a TURN connection the relayer no longer needs. Unlike a loss this is not
-    /// reported back — the relayer asked for it.
+    /// reported back — the relayer asked for it. A TLS stream's `close_notify` is handed out
+    /// through [`take_tls_outgoing`](Self::take_tls_outgoing), which holds the stream until it
+    /// is written.
     pub(crate) fn release_turn_stream(&mut self, four_tuple: &FourTuple) {
-        if self.is_turn_stream(four_tuple) {
-            self.streams.remove(four_tuple);
-            self.decoders.remove(four_tuple);
-            self.dead_turn_streams.insert(*four_tuple);
-            // The pending read holds the last reference to the stream: drop it so the
-            // connection closes now, not whenever the server next sends something.
-            let tuple = *four_tuple;
-            self.read_futures = std::mem::take(&mut self.read_futures)
-                .into_iter()
-                .filter(|read| read.tuple != tuple)
-                .collect();
+        let Some(StreamDecoder::Turn { security, .. }) = self.decoders.get_mut(four_tuple) else {
+            return;
+        };
+        let closing = security.close();
+        self.decoders.remove(four_tuple);
+        if let Some(stream) = self.streams.remove(four_tuple) {
+            self.queue_tls_outgoing(*four_tuple, stream, closing);
         }
+        self.dead_turn_streams.insert(*four_tuple);
+        // The pending read holds the last reference to the stream: drop it so the
+        // connection closes now, not whenever the server next sends something.
+        self.drop_read(four_tuple);
+    }
+
+    fn drop_read(&mut self, four_tuple: &FourTuple) {
+        let tuple = *four_tuple;
+        self.read_futures = std::mem::take(&mut self.read_futures)
+            .into_iter()
+            .filter(|read| read.tuple != tuple)
+            .collect();
+    }
+
+    /// Ends a TURN stream whose TLS session failed: hands out the alert the session queued for
+    /// the server, then removes the stream and reports it closed.
+    fn fail_turn_stream(&mut self, four_tuple: &FourTuple, alert: Vec<u8>) {
+        if let Some(stream) = self.streams.get(four_tuple).cloned() {
+            self.queue_tls_outgoing(*four_tuple, stream, alert);
+        }
+        self.remove_stream(four_tuple);
+        self.drop_read(four_tuple);
     }
 
     /// TURN connections that have ended since the last call. The relayer drops the
@@ -208,7 +266,7 @@ impl RTCTcpTransport {
     }
 
     pub(crate) fn write<'a>(
-        &self,
+        &mut self,
         msg: &'a TaggedBytesMut,
     ) -> Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>> {
         let four_tuple = FourTuple::from(&msg.transport);
@@ -227,10 +285,20 @@ impl RTCTcpTransport {
         };
 
         // TURN messages delimit themselves; only ICE-TCP gets a length prefix.
-        let framed = if self.is_turn_stream(&four_tuple) {
-            msg.message.to_vec()
-        } else {
-            frame_packet(&msg.message)
+        let framed = match self.decoders.get_mut(&four_tuple) {
+            Some(StreamDecoder::Turn { security, .. }) => match security.seal(&msg.message) {
+                Ok(sealed) => sealed,
+                Err(err) => {
+                    error!(
+                        "TLS on TURN stream {:?} failed to encrypt: {}",
+                        four_tuple, err
+                    );
+                    let alert = security.take_outgoing();
+                    self.fail_turn_stream(&four_tuple, alert);
+                    return Box::pin(async move { Err(err.into()) });
+                }
+            },
+            _ => frame_packet(&msg.message),
         };
         let len = msg.message.len();
         Box::pin(async move {
@@ -283,17 +351,63 @@ impl RTCTcpTransport {
         );
     }
 
-    /// A connection to a TURN server, carrying STUN and ChannelData unprefixed.
+    /// A connection to a TURN server, carrying STUN and ChannelData unprefixed and protected
+    /// by `security`.
     pub(crate) fn register_turn_stream(
         &mut self,
         four_tuple: FourTuple,
         stream: Arc<dyn AsyncTcpStream>,
+        mut security: TurnStreamSecurity,
     ) {
+        let mut decoder = TurnStreamDecoder::new();
+        let outgoing = match security.open_into(&[], &mut decoder) {
+            Ok(outgoing) => outgoing,
+            Err(err) => {
+                error!(
+                    "TURN stream {:?} closed as it was set up: {}",
+                    four_tuple, err
+                );
+                self.closed_turn_streams.push(four_tuple);
+                self.dead_turn_streams.insert(four_tuple);
+                return;
+            }
+        };
+        self.queue_tls_outgoing(four_tuple, stream.clone(), outgoing);
         self.insert_stream(
             four_tuple,
             stream,
-            StreamDecoder::Turn(TurnStreamDecoder::new()),
+            StreamDecoder::Turn { decoder, security },
         );
+    }
+
+    /// TLS bytes queued since the last call, each with the stream to write it to, in the order
+    /// they must be written.
+    pub(crate) fn take_tls_outgoing(&mut self) -> Vec<TlsOutgoing> {
+        std::mem::take(&mut self.tls_outgoing)
+    }
+
+    /// Ends a TURN stream whose TLS bytes could not be written, and reports it closed unless it
+    /// was already gone.
+    pub(crate) fn turn_stream_write_failed(&mut self, four_tuple: &FourTuple) {
+        if self.is_turn_stream(four_tuple) {
+            self.remove_stream(four_tuple);
+            self.drop_read(four_tuple);
+        }
+    }
+
+    fn queue_tls_outgoing(
+        &mut self,
+        four_tuple: FourTuple,
+        stream: Arc<dyn AsyncTcpStream>,
+        bytes: Vec<u8>,
+    ) {
+        if !bytes.is_empty() {
+            self.tls_outgoing.push(TlsOutgoing {
+                four_tuple,
+                stream,
+                bytes,
+            });
+        }
     }
 
     fn insert_stream(
@@ -350,7 +464,7 @@ impl RTCTcpTransport {
                     self.remove_stream(&four_tuple);
                 } else {
                     let mut packets = Vec::new();
-                    let mut broken = false;
+                    let mut after = AfterRead::Continue(Vec::new());
                     match self.decoders.get_mut(&four_tuple) {
                         Some(StreamDecoder::Rfc4571(decoder)) => {
                             decoder.extend_from_slice(&buf[..n]);
@@ -358,8 +472,14 @@ impl RTCTcpTransport {
                                 packets.push(packet);
                             }
                         }
-                        Some(StreamDecoder::Turn(decoder)) => {
-                            decoder.extend_from_slice(&buf[..n]);
+                        Some(StreamDecoder::Turn { decoder, security }) => {
+                            after = match security.open_into(&buf[..n], decoder) {
+                                Ok(outgoing) => AfterRead::Continue(outgoing),
+                                Err(err) => {
+                                    error!("TLS on TURN stream {:?} ended: {}", four_tuple, err);
+                                    AfterRead::Fail(security.take_outgoing())
+                                }
+                            };
                             loop {
                                 match decoder.next_message() {
                                     Ok(Some(message)) => packets.push(message),
@@ -368,7 +488,7 @@ impl RTCTcpTransport {
                                     // on it now is not TURN, and nothing after it will be.
                                     Err(err) => {
                                         error!("TURN stream {:?} is not TURN: {}", four_tuple, err);
-                                        broken = true;
+                                        after = after.fail();
                                         break;
                                     }
                                 }
@@ -388,10 +508,14 @@ impl RTCTcpTransport {
                             message: BytesMut::from(&packet[..]),
                         });
                     }
-                    if broken {
-                        self.remove_stream(&four_tuple);
-                    } else if let Some(stream) = self.streams.get(&four_tuple).cloned() {
-                        self.arm_read(four_tuple, stream);
+                    match after {
+                        AfterRead::Continue(outgoing) => {
+                            if let Some(stream) = self.streams.get(&four_tuple).cloned() {
+                                self.queue_tls_outgoing(four_tuple, stream.clone(), outgoing);
+                                self.arm_read(four_tuple, stream);
+                            }
+                        }
+                        AfterRead::Fail(alert) => self.fail_turn_stream(&four_tuple, alert),
                     }
                 }
             }
@@ -772,7 +896,7 @@ mod stream_framing_tests {
         block_on(async {
             let (ours, four_tuple, theirs) = connected_pair().await;
             let mut transport = RTCTcpTransport::default();
-            transport.register_turn_stream(four_tuple, ours);
+            transport.register_turn_stream(four_tuple, ours, TurnStreamSecurity::Plain);
 
             let written = transport
                 .write(&outgoing(four_tuple, &CHANNEL_DATA))
@@ -823,7 +947,7 @@ mod stream_framing_tests {
         block_on(async {
             let (ours, four_tuple, theirs) = connected_pair().await;
             let mut transport = RTCTcpTransport::default();
-            transport.register_turn_stream(four_tuple, ours);
+            transport.register_turn_stream(four_tuple, ours, TurnStreamSecurity::Plain);
             assert!(transport.take_closed_turn_streams().is_empty());
 
             drop(theirs);
@@ -846,7 +970,7 @@ mod stream_framing_tests {
         block_on(async {
             let (ours, four_tuple, theirs) = connected_pair().await;
             let mut transport = RTCTcpTransport::default();
-            transport.register_turn_stream(four_tuple, ours);
+            transport.register_turn_stream(four_tuple, ours, TurnStreamSecurity::Plain);
             // An RFC 4571 prefix is not a STUN or ChannelData header.
             theirs
                 .write_all(&[0x80, 0x00, 0x00, 0x04, 1, 2, 3, 4])
@@ -863,7 +987,7 @@ mod stream_framing_tests {
         block_on(async {
             let (ours, four_tuple, _theirs) = connected_pair().await;
             let mut transport = RTCTcpTransport::default();
-            transport.register_turn_stream(four_tuple, ours);
+            transport.register_turn_stream(four_tuple, ours, TurnStreamSecurity::Plain);
             // The relayer let go of it: closing it is not news to anyone.
             transport.release_turn_stream(&four_tuple);
             assert!(transport.take_closed_turn_streams().is_empty());
@@ -882,7 +1006,7 @@ mod stream_framing_tests {
         block_on(async {
             let (ours, four_tuple, theirs) = connected_pair().await;
             let mut transport = RTCTcpTransport::default();
-            transport.register_turn_stream(four_tuple, ours);
+            transport.register_turn_stream(four_tuple, ours, TurnStreamSecurity::Plain);
             transport.release_turn_stream(&four_tuple);
             let mut probe = [0u8; 1];
             let read = futures::future::select(
@@ -901,12 +1025,44 @@ mod stream_framing_tests {
         });
     }
 
+    /// Releasing is for TURN connections: an ICE-TCP connection on that tuple keeps framing
+    /// what it reads and carrying what is written.
+    #[test]
+    fn releasing_an_ice_tcp_tuple_changes_nothing() {
+        block_on(async {
+            let (ours, four_tuple, theirs) = connected_pair().await;
+            let mut transport = RTCTcpTransport::default();
+            transport.register_stream(four_tuple, ours);
+            transport.release_turn_stream(&four_tuple);
+
+            let mut framed = vec![0x00, STUN.len() as u8];
+            framed.extend_from_slice(&STUN);
+            let mut buf = vec![0u8; TCP_READ_BUF_LEN];
+            buf[..framed.len()].copy_from_slice(&framed);
+            let packets = transport.on_read(
+                Instant::now(),
+                TcpReadResult::Packet {
+                    four_tuple,
+                    n: framed.len(),
+                    buf,
+                },
+            );
+            assert_eq!(packets.len(), 1, "the frame is still decoded");
+            assert_eq!(packets[0].message.as_ref(), STUN);
+
+            let written = transport.write(&outgoing(four_tuple, &STUN)).await.unwrap();
+            assert_eq!(written, STUN.len(), "the stream still carries writes");
+            assert_eq!(read_exactly(&theirs, framed.len()).await, framed);
+            assert!(transport.take_tls_outgoing().is_empty());
+        });
+    }
+
     #[test]
     fn ice_traffic_never_falls_back_onto_a_turn_stream() {
         block_on(async {
             let (ours, turn_tuple, theirs) = connected_pair().await;
             let mut transport = RTCTcpTransport::default();
-            transport.register_turn_stream(turn_tuple, ours);
+            transport.register_turn_stream(turn_tuple, ours, TurnStreamSecurity::Plain);
             // Same peer, different local address: the peer-address fallback that ICE-TCP
             // relies on must not pick the TURN connection.
             let stranger = FourTuple {
@@ -932,5 +1088,304 @@ mod stream_framing_tests {
                 "bytes reached the TURN server that were not its"
             );
         });
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "turn-tls-test-support",
+    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+))]
+mod tls_stream_tests {
+    use super::*;
+    use crate::peer_connection::transport::turn_stream::test_support::{
+        MemoryStream, SERVER_NAME, established,
+    };
+    use rtc::turn::tls::rustls::AlertDescription;
+    use rtc::turn::tls::test_support::{
+        CORRUPT_APPLICATION_DATA_RECORD, TestCa, TestTlsClientState, TestTlsServer,
+    };
+    use rtc::turn::tls::{HandshakeProgress, TurnTlsHandshake, TurnTlsServerName};
+
+    /// A STUN header with no attributes.
+    const STUN: [u8; 20] = [
+        0x01, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+    ];
+    /// A ChannelData message on 0x4000 carrying three bytes, padded to 8.
+    const CHANNEL_DATA: [u8; 8] = [0x40, 0x00, 0x00, 0x03, b'a', b'b', b'c', 0x00];
+
+    fn four_tuple() -> FourTuple {
+        FourTuple {
+            local_addr: SocketAddr::from(([127, 0, 0, 1], 40001)),
+            peer_addr: SocketAddr::from(([127, 0, 0, 1], 5349)),
+        }
+    }
+
+    fn outgoing_message(bytes: &[u8]) -> TaggedBytesMut {
+        TaggedBytesMut {
+            now: Instant::now(),
+            transport: TransportContext {
+                local_addr: four_tuple().local_addr,
+                peer_addr: four_tuple().peer_addr,
+                ecn: None,
+                transport_protocol: TransportProtocol::TCP,
+            },
+            message: BytesMut::from(bytes),
+        }
+    }
+
+    fn received(bytes: &[u8]) -> TcpReadResult {
+        let mut buf = vec![0u8; TCP_READ_BUF_LEN];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        TcpReadResult::Packet {
+            four_tuple: four_tuple(),
+            n: bytes.len(),
+            buf,
+        }
+    }
+
+    #[test]
+    fn a_secured_turn_stream_decrypts_before_framing() {
+        let (session, mut server) = established(&TestCa::generate());
+        let mut transport = RTCTcpTransport::default();
+        transport.register_turn_stream(
+            four_tuple(),
+            MemoryStream::silent(),
+            TurnStreamSecurity::Secured(Box::new(session)),
+        );
+
+        server.send(&STUN[..9]);
+        let first_record = server.take_outgoing();
+        server.send(&STUN[9..]);
+        let second_record = server.take_outgoing();
+
+        assert!(
+            transport
+                .on_read(Instant::now(), received(&first_record))
+                .is_empty(),
+            "half a message is not a message"
+        );
+        let messages = transport.on_read(Instant::now(), received(&second_record));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message.as_ref(), STUN);
+        assert_eq!(FourTuple::from(&messages[0].transport), four_tuple());
+    }
+
+    #[test]
+    fn a_secured_turn_stream_encrypts_writes_in_order() {
+        let (session, mut server) = established(&TestCa::generate());
+        let stream = MemoryStream::silent();
+        let mut transport = RTCTcpTransport::default();
+        transport.register_turn_stream(
+            four_tuple(),
+            stream.clone(),
+            TurnStreamSecurity::Secured(Box::new(session)),
+        );
+
+        futures::executor::block_on(async {
+            let first = transport.write(&outgoing_message(&STUN)).await.unwrap();
+            let second = transport
+                .write(&outgoing_message(&CHANNEL_DATA))
+                .await
+                .unwrap();
+            assert_eq!((first, second), (STUN.len(), CHANNEL_DATA.len()));
+        });
+
+        let on_the_wire = stream.take_written();
+        assert!(
+            !on_the_wire.windows(STUN.len()).any(|window| window == STUN),
+            "the plaintext never reaches the socket"
+        );
+        assert_eq!(
+            server.receive(&on_the_wire),
+            [STUN.as_slice(), CHANNEL_DATA.as_slice()].concat()
+        );
+    }
+
+    #[test]
+    fn a_plain_turn_stream_is_unchanged() {
+        let stream = MemoryStream::silent();
+        let mut transport = RTCTcpTransport::default();
+        transport.register_turn_stream(four_tuple(), stream.clone(), TurnStreamSecurity::Plain);
+
+        futures::executor::block_on(async {
+            transport
+                .write(&outgoing_message(&CHANNEL_DATA))
+                .await
+                .unwrap();
+        });
+        assert_eq!(stream.take_written(), CHANNEL_DATA);
+
+        let messages = transport.on_read(Instant::now(), received(&STUN));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message.as_ref(), STUN);
+        assert!(transport.take_tls_outgoing().is_empty());
+    }
+
+    fn secured_transport(stream: Arc<MemoryStream>) -> (RTCTcpTransport, TestTlsServer) {
+        let (session, server) = established(&TestCa::generate());
+        let mut transport = RTCTcpTransport::default();
+        transport.register_turn_stream(
+            four_tuple(),
+            stream,
+            TurnStreamSecurity::Secured(Box::new(session)),
+        );
+        assert!(transport.take_tls_outgoing().is_empty());
+        (transport, server)
+    }
+
+    /// Returns the bytes handed out for writing, all for the one stream under test.
+    fn handed_out(transport: &mut RTCTcpTransport) -> Vec<u8> {
+        let outgoing = transport.take_tls_outgoing();
+        assert!(
+            outgoing
+                .iter()
+                .all(|item| item.four_tuple == four_tuple() && !item.bytes.is_empty()),
+            "every entry is for the stream and carries bytes"
+        );
+        outgoing.into_iter().flat_map(|item| item.bytes).collect()
+    }
+
+    /// rustls answers a key update in front of the next record it sends, not while reading.
+    #[test]
+    fn a_key_update_from_the_server_is_answered_on_the_next_write() {
+        let stream = MemoryStream::silent();
+        let (mut transport, mut server) = secured_transport(stream.clone());
+        server.request_key_update();
+        assert!(
+            transport
+                .on_read(Instant::now(), received(&server.take_outgoing()))
+                .is_empty()
+        );
+        assert!(transport.take_tls_outgoing().is_empty());
+
+        futures::executor::block_on(transport.write(&outgoing_message(&STUN))).unwrap();
+        let observed = server.observe(&stream.take_written());
+        assert_eq!(observed.plaintext, STUN);
+        assert_eq!(observed.client, TestTlsClientState::Open);
+    }
+
+    /// A server that closes right behind its handshake flight: the session answers the close
+    /// as the handshake completes, so the answer leaves with the client's Finished (RFC 8446
+    /// §6.1), and the stream is reported closed as it is registered, with nothing left to send.
+    #[test]
+    fn a_close_that_came_with_the_handshake_ends_the_stream_as_it_is_registered() {
+        let ca = TestCa::generate();
+        let mut server = ca.server(&[SERVER_NAME]);
+        let name = TurnTlsServerName::parse(SERVER_NAME).unwrap();
+        let mut handshake = TurnTlsHandshake::start(&ca.config(), &name).unwrap();
+        server.receive(&handshake.take_outgoing());
+        server.close();
+        let HandshakeProgress::Established(mut session) =
+            handshake.advance(&server.take_outgoing()).unwrap()
+        else {
+            panic!("TLS 1.3 completes in one round trip");
+        };
+        assert_eq!(
+            server.observe(&session.take_outgoing()).client,
+            TestTlsClientState::ClosedCleanly,
+            "the answer leaves with Finished"
+        );
+
+        let mut transport = RTCTcpTransport::default();
+        transport.register_turn_stream(
+            four_tuple(),
+            MemoryStream::silent(),
+            TurnStreamSecurity::Secured(Box::new(session)),
+        );
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+        assert!(!transport.has_stream_for(&four_tuple()));
+        assert!(transport.take_tls_outgoing().is_empty());
+    }
+
+    #[test]
+    fn a_tls_close_removes_the_turn_stream() {
+        let (mut transport, mut server) = secured_transport(MemoryStream::silent());
+        server.close();
+        assert!(
+            transport
+                .on_read(Instant::now(), received(&server.take_outgoing()))
+                .is_empty()
+        );
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+        assert!(!transport.has_stream_for(&four_tuple()));
+    }
+
+    /// The session reports a close that came behind plaintext only on its next call: the
+    /// plaintext is still delivered, the close is answered, and the stream is reported closed
+    /// at once rather than left until the server ends TCP.
+    #[test]
+    fn a_close_behind_plaintext_in_one_read_delivers_it_then_ends_the_stream() {
+        let (mut transport, mut server) = secured_transport(MemoryStream::silent());
+        server.send(&STUN);
+        server.close();
+        let packets = transport.on_read(Instant::now(), received(&server.take_outgoing()));
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].message.as_ref(), STUN);
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+        assert!(!transport.has_stream_for(&four_tuple()));
+        assert_eq!(
+            server.observe(&handed_out(&mut transport)).client,
+            TestTlsClientState::ClosedCleanly
+        );
+    }
+
+    #[test]
+    fn a_released_secured_stream_sends_close_notify() {
+        let (mut transport, mut server) = secured_transport(MemoryStream::silent());
+        transport.release_turn_stream(&four_tuple());
+
+        let closing = handed_out(&mut transport);
+        assert_eq!(
+            server.observe(&closing).client,
+            TestTlsClientState::ClosedCleanly
+        );
+        assert!(transport.take_closed_turn_streams().is_empty());
+        assert!(transport.read_futures.is_empty());
+    }
+
+    #[test]
+    fn a_corrupted_record_fails_the_stream_with_an_alert() {
+        let (mut transport, mut server) = secured_transport(MemoryStream::silent());
+        assert!(
+            transport
+                .on_read(Instant::now(), received(&CORRUPT_APPLICATION_DATA_RECORD))
+                .is_empty()
+        );
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+
+        let alert = handed_out(&mut transport);
+        assert!(transport.take_tls_outgoing().is_empty(), "handed out once");
+        assert_eq!(
+            server.observe(&alert).client,
+            TestTlsClientState::Alerted(AlertDescription::BadRecordMac)
+        );
+    }
+
+    #[test]
+    fn a_failed_write_of_tls_bytes_reports_the_stream_closed() {
+        let stream = MemoryStream::refusing_writes();
+        let (mut transport, _server) = secured_transport(stream.clone());
+        let failed = futures::executor::block_on(stream.write_all(b"tls bytes"));
+        assert!(failed.is_err());
+        transport.turn_stream_write_failed(&four_tuple());
+
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+        assert!(transport.read_futures.is_empty());
+        let write = futures::executor::block_on(transport.write(&outgoing_message(&STUN)));
+        assert!(write.is_err(), "a write after the loss fails");
+    }
+
+    #[test]
+    fn a_failed_write_of_a_released_streams_close_notify_is_not_reported() {
+        let (mut transport, _server) = secured_transport(MemoryStream::refusing_writes());
+        transport.release_turn_stream(&four_tuple());
+        let outgoing = transport.take_tls_outgoing();
+        assert_eq!(outgoing.len(), 1);
+        let failed = futures::executor::block_on(outgoing[0].stream.write_all(&outgoing[0].bytes));
+        assert!(failed.is_err());
+        transport.turn_stream_write_failed(&outgoing[0].four_tuple);
+
+        assert!(transport.take_closed_turn_streams().is_empty());
     }
 }
