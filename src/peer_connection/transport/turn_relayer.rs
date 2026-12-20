@@ -132,6 +132,11 @@ pub(crate) struct RTCTurnRelayer {
     pending_resolution: Option<(u64, Vec<PendingServer>)>,
     /// The candidate errors the last gathering reported, in order, at most one per URL.
     reported_errors: Vec<RTCPeerConnectionIceErrorEvent>,
+    /// The ICE generation (local ufrag) the host last gathered for; see
+    /// [`set_ice_generation`](Self::set_ice_generation).
+    ice_generation: Option<String>,
+    /// The ICE generation `reported_errors` were last reported to the application for.
+    errors_generation: Option<String>,
 }
 
 impl RTCTurnRelayer {
@@ -164,6 +169,8 @@ impl RTCTurnRelayer {
             events: VecDeque::new(),
             pending_resolution: None,
             reported_errors: Vec::new(),
+            ice_generation: None,
+            errors_generation: None,
         }
     }
 
@@ -417,6 +424,14 @@ impl RTCTurnRelayer {
         Err(RTCIceCandidateErrorCause::UnsupportedServerUrl)
     }
 
+    /// Tells the relayer which ICE generation, named by the local ufrag, the next
+    /// [`begin_gather`](Self::begin_gather) gathers for. A gathering replayed from `Complete`
+    /// reports the last gathering's candidate errors again only for a generation that has not
+    /// heard them: an ICE restart, not a renegotiation.
+    pub(crate) fn set_ice_generation(&mut self, ufrag: Option<String>) {
+        self.ice_generation = ufrag;
+    }
+
     /// Start gathering and return the TURN servers that must be resolved before any
     /// allocation can start, if there are any.
     ///
@@ -430,12 +445,19 @@ impl RTCTurnRelayer {
         }
 
         if self.state == RTCIceGatheringState::Complete {
-            self.events.extend(
-                self.reported_errors
-                    .iter()
-                    .cloned()
-                    .map(RTCTurnRelayEventOut::IceCandidateError),
-            );
+            // W3C fires a candidate error "only once per server URL while in the
+            // RTCIceGatheringState of gathering". A renegotiation gathers nothing, so the
+            // application already has these; an ICE restart starts a new gathering, which
+            // would fail the same way, so its generation hears them once more.
+            if self.errors_generation != self.ice_generation {
+                self.events.extend(
+                    self.reported_errors
+                        .iter()
+                        .cloned()
+                        .map(RTCTurnRelayEventOut::IceCandidateError),
+                );
+                self.errors_generation = self.ice_generation.clone();
+            }
             self.emit_existing_candidates()?;
             self.events
                 .push_back(RTCTurnRelayEventOut::TurnGatheringComplete);
@@ -444,6 +466,7 @@ impl RTCTurnRelayer {
 
         self.pending_resolution = None;
         self.reported_errors.clear();
+        self.errors_generation = self.ice_generation.clone();
 
         // Parse and filter every TURN URL before resolving anything, so the lookups run
         // concurrently: one slow or hung resolver bounds the phase by DNS_RESOLUTION_TIMEOUT
@@ -738,8 +761,8 @@ impl RTCTurnRelayer {
 
     /// Reports that gathering from the server `url` failed, reached from `local` if a socket
     /// was involved, then completes gathering if nothing else is under way. Each URL reports
-    /// at most one candidate error per gathering; a gathering that replays from `Complete`
-    /// replays the errors recorded here.
+    /// at most one candidate error per gathering; a gathering that replays from `Complete` for
+    /// a new ICE generation replays the errors recorded here.
     fn fail_server(
         &mut self,
         url: &str,
@@ -3306,6 +3329,8 @@ mod tests {
             .collect()
     }
 
+    /// A gathering replayed for a new ICE generation, as after an ICE restart, reports the
+    /// last gathering's errors once to that generation.
     #[test]
     fn a_replayed_gathering_replays_its_candidate_errors() {
         let (mut relayer, first) = half_failed_gathering();
@@ -3324,7 +3349,8 @@ mod tests {
             ("127.0.0.1", tcp_tuple().local_addr.port())
         );
 
-        for _ in 0..2 {
+        for generation in ["restarted", "restarted again"] {
+            relayer.set_ice_generation(Some(generation.to_owned()));
             assert!(relayer.begin_gather().unwrap().is_none());
             let replayed = events(&mut relayer);
             assert_eq!(kinds(&replayed), ["error", "candidate", "complete"]);
@@ -3348,6 +3374,26 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// A renegotiation gathers again for the same ICE generation: its candidates are replayed,
+    /// but the application has had the errors, and W3C fires one per URL per gathering.
+    #[test]
+    fn a_renegotiation_does_not_report_the_errors_again() {
+        let (mut relayer, first) = half_failed_gathering();
+        assert_eq!(candidate_errors(&first).len(), 1);
+        for _ in 0..2 {
+            assert!(relayer.begin_gather().unwrap().is_none());
+            assert_eq!(kinds(&events(&mut relayer)), ["candidate", "complete"]);
+        }
+        relayer.set_ice_generation(Some("restarted".to_owned()));
+        assert!(relayer.begin_gather().unwrap().is_none());
+        assert_eq!(
+            kinds(&events(&mut relayer)),
+            ["error", "candidate", "complete"]
+        );
+        assert!(relayer.begin_gather().unwrap().is_none());
+        assert_eq!(kinds(&events(&mut relayer)), ["candidate", "complete"]);
     }
 
     #[test]

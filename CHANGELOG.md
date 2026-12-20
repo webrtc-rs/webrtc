@@ -61,8 +61,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Each failure to gather from a
   TURN server (unsupported URL, name resolution, connection, allocation) now reaches
   `PeerConnectionEventHandler::on_ice_candidate_error` as one `RTCPeerConnectionIceErrorEvent`,
-  and gathering continues with the other servers. Its new `cause()` method returns the typed
-  cause, an `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported as
+  and gathering continues with the other servers. Each server URL is reported once per
+  gathering: a renegotiation does not report it again, and an ICE restart, which keeps a failed
+  server's outcome, reports it once more. Its new `cause()` method returns the typed cause, an
+  `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported as
   `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C fields: `error_code`
   is the server's STUN error code for a rejected allocation (`AllocationRejected`) and 701
   otherwise, and `error_text` is the server's reason phrase for a rejected allocation and a

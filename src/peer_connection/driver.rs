@@ -2392,6 +2392,16 @@ where
                     }
                 }
                 if self.turn_relayer.state() != RTCIceGatheringState::Gathering {
+                    // The local ufrag names the ICE generation: it changes on an ICE restart and
+                    // not on a renegotiation, which must not report candidate errors again.
+                    let ufrag = {
+                        let core = self.inner.core.lock().await;
+                        core.local_description()
+                            .as_ref()
+                            .and_then(super::ice_credentials)
+                            .map(|(ufrag, _)| ufrag)
+                    };
+                    self.turn_relayer.set_ice_generation(ufrag);
                     match self.turn_relayer.begin_gather() {
                         Ok(Some(request)) => {
                             self.resolve_ice_servers(IceServerGatherer::Turn, request)
@@ -3278,6 +3288,96 @@ mod tests {
                     .is_err()
             );
             assert!(driver.poll_timeout().await >= unrelated);
+        }));
+    }
+
+    /// A renegotiation keeps the local ufrag and must not report a TURN server's candidate error
+    /// again; an ICE restart changes it and gathers anew, so the error comes once more.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn only_an_ice_restart_reports_a_candidate_error_again() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+
+        #[derive(Default)]
+        struct CountingHandler(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for CountingHandler {
+            async fn on_ice_candidate_error(&self, _event: RTCPeerConnectionIceErrorEvent) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(CountingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner.clone(),
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                vec![RTCIceServer {
+                    urls: vec!["turn:127.0.0.1:3478?transport=sctp".to_owned()],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+            );
+            let negotiate = |restart: bool| {
+                let inner = inner.clone();
+                async move {
+                    let mut core = inner.core.lock().await;
+                    if restart {
+                        core.restart_ice();
+                    }
+                    let offer = core.create_offer(None).unwrap();
+                    core.set_local_description(Instant::now(), offer).unwrap();
+                }
+            };
+            let errors = || handler.0.load(Ordering::SeqCst);
+
+            inner
+                .core
+                .lock()
+                .await
+                .create_data_channel("probe", None)
+                .unwrap();
+            negotiate(false).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(errors(), 1, "the first gathering reports the server");
+
+            negotiate(false).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(errors(), 1, "a renegotiation does not report it again");
+
+            negotiate(true).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(
+                errors(),
+                2,
+                "an ICE restart gathers anew and reports it once"
+            );
         }));
     }
 
