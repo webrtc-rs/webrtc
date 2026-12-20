@@ -1098,11 +1098,14 @@ mod stream_framing_tests {
 ))]
 mod tls_stream_tests {
     use super::*;
-    use crate::peer_connection::transport::turn_stream::test_support::{MemoryStream, established};
+    use crate::peer_connection::transport::turn_stream::test_support::{
+        MemoryStream, SERVER_NAME, established,
+    };
     use rtc::turn::tls::rustls::AlertDescription;
     use rtc::turn::tls::test_support::{
         CORRUPT_APPLICATION_DATA_RECORD, TestCa, TestTlsClientState, TestTlsServer,
     };
+    use rtc::turn::tls::{HandshakeProgress, TurnTlsHandshake, TurnTlsServerName};
 
     /// A STUN header with no attributes.
     const STUN: [u8; 20] = [
@@ -1260,6 +1263,39 @@ mod tls_stream_tests {
         let observed = server.observe(&stream.take_written());
         assert_eq!(observed.plaintext, STUN);
         assert_eq!(observed.client, TestTlsClientState::Open);
+    }
+
+    /// A server that closes right behind its handshake flight: the session answers the close
+    /// as the handshake completes, so the answer leaves with the client's Finished (RFC 8446
+    /// §6.1), and the stream is reported closed as it is registered, with nothing left to send.
+    #[test]
+    fn a_close_that_came_with_the_handshake_ends_the_stream_as_it_is_registered() {
+        let ca = TestCa::generate();
+        let mut server = ca.server(&[SERVER_NAME]);
+        let name = TurnTlsServerName::parse(SERVER_NAME).unwrap();
+        let mut handshake = TurnTlsHandshake::start(&ca.config(), &name).unwrap();
+        server.receive(&handshake.take_outgoing());
+        server.close();
+        let HandshakeProgress::Established(mut session) =
+            handshake.advance(&server.take_outgoing()).unwrap()
+        else {
+            panic!("TLS 1.3 completes in one round trip");
+        };
+        assert_eq!(
+            server.observe(&session.take_outgoing()).client,
+            TestTlsClientState::ClosedCleanly,
+            "the answer leaves with Finished"
+        );
+
+        let mut transport = RTCTcpTransport::default();
+        transport.register_turn_stream(
+            four_tuple(),
+            MemoryStream::silent(),
+            TurnStreamSecurity::Secured(Box::new(session)),
+        );
+        assert_eq!(transport.take_closed_turn_streams(), vec![four_tuple()]);
+        assert!(!transport.has_stream_for(&four_tuple()));
+        assert!(transport.take_tls_outgoing().is_empty());
     }
 
     #[test]
