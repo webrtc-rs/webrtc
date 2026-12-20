@@ -35,4 +35,5 @@ macro_rules! example_test {
 // Cases, grouped by what the examples exercise.
 mod data_channels;
 mod ice;
+mod media_routing;
 mod playback_recording;
