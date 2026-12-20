@@ -6,6 +6,9 @@
 //!
 //! When the send buffer exceeds MAX_BUFFERED_AMOUNT the sender pauses; it resumes once
 //! the buffer drains below BUFFERED_AMOUNT_LOW_THRESHOLD.
+//!
+//! `--role requester` or `--role responder` runs only that side and exchanges its SDP as
+//! base64 through stdin and stdout, so another peer, such as a browser, takes the other side.
 
 use bytes::BytesMut;
 use clap::Parser;
@@ -18,11 +21,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::{
-    MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState, Registry,
-    register_default_interceptors,
+    MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, register_default_interceptors,
 };
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
-use webrtc::runtime::{Runtime, Sender, channel};
+use webrtc::runtime::{Receiver, Runtime, Sender, channel};
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -186,6 +189,11 @@ struct Cli {
     log_level: String,
     #[arg(short, long, default_value_t = format!(""))]
     output_log_file: String,
+    /// Run only one side and exchange its SDP as base64 through stdin and
+    /// stdout, so another peer can take the other side. Both sides run in
+    /// this process by default.
+    #[arg(long, value_parser = ["requester", "responder"])]
+    role: Option<String>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -220,12 +228,24 @@ fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    block_on(async_main())
+    block_on(async_main(cli.role))
 }
 
-async fn async_main() -> anyhow::Result<()> {
-    let (done_tx, mut done_rx) = channel::<()>(1);
-    let (ctrlc_tx, mut ctrlc_rx) = channel::<()>(1);
+/// Print a local description as one base64 line.
+fn print_description(desc: &RTCSessionDescription) -> anyhow::Result<()> {
+    println!("{}", signal::encode(&serde_json::to_string(desc)?));
+    Ok(())
+}
+
+/// Read a base64 remote description from stdin.
+fn read_description() -> anyhow::Result<RTCSessionDescription> {
+    let line = signal::must_read_stdin()?;
+    Ok(serde_json::from_str(&signal::decode(&line)?)?)
+}
+
+async fn async_main(role: Option<String>) -> anyhow::Result<()> {
+    let (done_tx, done_rx) = channel::<()>(1);
+    let (ctrlc_tx, ctrlc_rx) = channel::<()>(1);
     ctrlc::set_handler(move || {
         let _ = ctrlc_tx.try_send(());
     })?;
@@ -235,6 +255,42 @@ async fn async_main() -> anyhow::Result<()> {
     // Opt into the dedicated per-connection reactor thread (issue #101) via env.
     let dedicated_reactor = std::env::var("FLOW_DEDICATED_REACTOR").is_ok();
     let dedicated_reactor_pool_size = if dedicated_reactor { 1 } else { 0 };
+
+    // In-process peers talk over loopback; a single side must be reachable by its remote peer.
+    let udp_addrs = vec![
+        if role.is_some() {
+            "0.0.0.0:0"
+        } else {
+            "127.0.0.1:0"
+        }
+        .to_string(),
+    ];
+    let mut peers = vec![];
+
+    if role.as_deref() == Some("responder") {
+        let (resp_gather_tx, mut resp_gather_rx) = channel::<()>(1);
+        let responder = build_responder(
+            runtime.clone(),
+            resp_gather_tx,
+            done_tx.clone(),
+            udp_addrs,
+            dedicated_reactor_pool_size,
+        )
+        .await?;
+        responder
+            .set_remote_description(read_description()?)
+            .await?;
+        let answer = responder.create_answer(None).await?;
+        responder.set_local_description(answer).await?;
+        resp_gather_rx.recv().await;
+        let answer_sdp = responder
+            .local_description()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("responder has no local description"))?;
+        print_description(&answer_sdp)?;
+        peers.push(Box::new(responder) as Box<dyn PeerConnection>);
+        return wait_and_close(done_rx, ctrlc_rx, peers).await;
+    }
 
     // ── Build requester peer connection ──────────────────────────────────────
     let (req_gather_tx, mut req_gather_rx) = channel::<()>(1);
@@ -251,7 +307,7 @@ async fn async_main() -> anyhow::Result<()> {
             done_tx: done_tx.clone(),
         }))
         .with_runtime(runtime.clone())
-        .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+        .with_udp_addrs(udp_addrs.clone())
         .with_dedicated_reactor_pool_size(dedicated_reactor_pool_size)
         .build()
         .await?;
@@ -346,26 +402,25 @@ async fn async_main() -> anyhow::Result<()> {
         .await
         .ok_or_else(|| anyhow::anyhow!("requester has no local description"))?;
 
+    if role.is_some() {
+        print_description(&offer_sdp)?;
+        requester
+            .set_remote_description(read_description()?)
+            .await?;
+        peers.push(Box::new(requester) as Box<dyn PeerConnection>);
+        return wait_and_close(done_rx, ctrlc_rx, peers).await;
+    }
+
     // ── Build responder peer connection ──────────────────────────────────────
     let (resp_gather_tx, mut resp_gather_rx) = channel::<()>(1);
-    let mut resp_media = MediaEngine::default();
-    resp_media.register_default_codecs()?;
-    let resp_registry = register_default_interceptors(Registry::new(), &mut resp_media)?;
-
-    let responder = PeerConnectionBuilder::new()
-        .with_configuration(RTCConfigurationBuilder::new().build())
-        .with_media_engine(resp_media)
-        .with_interceptor_registry(resp_registry)
-        .with_handler(Arc::new(ResponderHandler {
-            runtime: runtime.clone(),
-            gather_complete_tx: resp_gather_tx,
-            done_tx: done_tx.clone(),
-        }))
-        .with_runtime(runtime.clone())
-        .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
-        .with_dedicated_reactor_pool_size(dedicated_reactor_pool_size)
-        .build()
-        .await?;
+    let responder = build_responder(
+        runtime.clone(),
+        resp_gather_tx,
+        done_tx.clone(),
+        udp_addrs,
+        dedicated_reactor_pool_size,
+    )
+    .await?;
 
     // In-process signaling: set the offer, create an answer, wait for ICE
     responder.set_remote_description(offer_sdp).await?;
@@ -379,7 +434,43 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Complete the offer/answer exchange
     requester.set_remote_description(answer_sdp).await?;
+    peers.push(Box::new(requester));
+    peers.push(Box::new(responder));
+    wait_and_close(done_rx, ctrlc_rx, peers).await
+}
 
+async fn build_responder(
+    runtime: Arc<dyn Runtime>,
+    gather_complete_tx: Sender<()>,
+    done_tx: Sender<()>,
+    udp_addrs: Vec<String>,
+    dedicated_reactor_pool_size: usize,
+) -> anyhow::Result<impl PeerConnection> {
+    let mut resp_media = MediaEngine::default();
+    resp_media.register_default_codecs()?;
+    let resp_registry = register_default_interceptors(Registry::new(), &mut resp_media)?;
+
+    Ok(PeerConnectionBuilder::new()
+        .with_configuration(RTCConfigurationBuilder::new().build())
+        .with_media_engine(resp_media)
+        .with_interceptor_registry(resp_registry)
+        .with_handler(Arc::new(ResponderHandler {
+            runtime: runtime.clone(),
+            gather_complete_tx,
+            done_tx,
+        }))
+        .with_runtime(runtime)
+        .with_udp_addrs(udp_addrs)
+        .with_dedicated_reactor_pool_size(dedicated_reactor_pool_size)
+        .build()
+        .await?)
+}
+
+async fn wait_and_close(
+    mut done_rx: Receiver<()>,
+    mut ctrlc_rx: Receiver<()>,
+    peers: Vec<Box<dyn PeerConnection>>,
+) -> anyhow::Result<()> {
     println!("Press ctrl-c to stop");
     futures::select! {
         _ = done_rx.recv().fuse() => {
@@ -390,8 +481,9 @@ async fn async_main() -> anyhow::Result<()> {
         }
     }
 
-    requester.close().await?;
-    responder.close().await?;
+    for peer in peers {
+        peer.close().await?;
+    }
 
     Ok(())
 }
