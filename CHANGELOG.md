@@ -65,10 +65,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cause, an `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly re-exported as
   `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C fields: `error_code`
   is the server's STUN error code for a rejected allocation (`AllocationRejected`) and 701
-  otherwise, and `error_text` is a fixed description. The event's fields, `Default` and struct
-  literal are unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code, reason }`
-  for a TURN server that answers an Allocate with an error; no webrtc call returns it, and it
-  reaches the application as the candidate error's `AllocationRejected` cause.
+  otherwise, and `error_text` is the server's reason phrase for a rejected allocation and a
+  fixed description otherwise. The event's fields, `Default` and struct literal are unchanged.
+  `webrtc::error::Error` gains `ErrTurnAllocateRejected { code, reason }` for a TURN server that
+  answers an Allocate with an error; no webrtc call returns it, and it reaches the application
+  as the candidate error's `AllocationRejected` cause.
 - **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
   silently.** A relay candidate reached over UDP or TCP now reports relay protocol `Udp` or
   `Tcp` in its local candidate stats; the protocol's type is newly re-exported as

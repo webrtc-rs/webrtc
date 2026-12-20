@@ -746,8 +746,25 @@ impl RTCTurnRelayer {
         local: Option<SocketAddr>,
         cause: RTCIceCandidateErrorCause,
     ) {
+        self.fail_server_with_text(url, local, cause, None);
+    }
+
+    /// [`fail_server`](Self::fail_server), with the server's reason phrase as the error text
+    /// when it gave one: W3C's `errorText` is "the STUN reason text returned by the STUN or
+    /// TURN server", and [`cause`](RTCPeerConnectionIceErrorEvent::cause) still reads a
+    /// rejection from its STUN code whatever the text.
+    fn fail_server_with_text(
+        &mut self,
+        url: &str,
+        local: Option<SocketAddr>,
+        cause: RTCIceCandidateErrorCause,
+        server_text: Option<String>,
+    ) {
         if !self.reported_errors.iter().any(|error| error.url == url) {
-            let error = RTCPeerConnectionIceErrorEvent::new(url.to_owned(), local, cause);
+            let mut error = RTCPeerConnectionIceErrorEvent::new(url.to_owned(), local, cause);
+            if let Some(text) = server_text.filter(|text| !text.is_empty()) {
+                error.error_text = text;
+            }
             self.reported_errors.push(error.clone());
             self.events
                 .push_back(RTCTurnRelayEventOut::IceCandidateError(error));
@@ -1271,10 +1288,11 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 key.local_addr, key.peer_addr, err
                             );
                             allocation_outcome = Some(match err {
-                                Error::ErrTurnAllocateRejected { code, .. } => {
-                                    RTCIceCandidateErrorCause::AllocationRejected(ErrorCode(code))
-                                }
-                                _ => RTCIceCandidateErrorCause::Internal,
+                                Error::ErrTurnAllocateRejected { code, reason } => (
+                                    RTCIceCandidateErrorCause::AllocationRejected(ErrorCode(code)),
+                                    Some(reason),
+                                ),
+                                _ => (RTCIceCandidateErrorCause::Internal, None),
                             });
                         }
                         TurnEvent::CreatePermissionResponse(tid, peer_addr) => {
@@ -1317,7 +1335,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 pending_drop.push((pending.relay_addr, pending.peer_addr));
                             } else if managed_client.allocation.is_pending_on(&tid) {
                                 allocation_outcome =
-                                    Some(RTCIceCandidateErrorCause::AllocationTimedOut);
+                                    Some((RTCIceCandidateErrorCause::AllocationTimedOut, None));
                             }
                         }
                         TurnEvent::BindingResponse(_, _) | TurnEvent::BindingError(_, _) => {}
@@ -1352,18 +1370,18 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                 }
                 Some(Err(err)) => {
                     error!("failed to build relay candidate after allocation: {}", err);
-                    allocation_outcome = Some(RTCIceCandidateErrorCause::Internal);
+                    allocation_outcome = Some((RTCIceCandidateErrorCause::Internal, None));
                 }
                 None => {}
             }
-            if let Some(cause) = allocation_outcome
+            if let Some((cause, server_text)) = allocation_outcome
                 && let Some(url) = self.clients.get(&key).map(|client| client.url.clone())
             {
                 // The client handles authentication challenges internally. A terminal
                 // error or timeout leaves no allocation to refresh or release; an
                 // allocation whose candidate could not be built is released.
                 self.remove_client(key, true);
-                self.fail_server(&url, Some(key.local_addr), cause);
+                self.fail_server_with_text(&url, Some(key.local_addr), cause, server_text);
             }
         }
 
@@ -3081,7 +3099,37 @@ mod tests {
             ))
         );
         assert_eq!(error.error_code, 486);
+        assert_eq!(error.error_text, "rejected", "the server's reason phrase");
         assert_eq!(error.url, udp_url());
+    }
+
+    /// A rejection without a reason phrase keeps the cause's description, so the event still
+    /// says what went wrong.
+    #[test]
+    fn a_rejection_without_a_reason_phrase_keeps_the_description() {
+        let mut relayer = tcp_relayer(&udp_url());
+        gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
+        let transport = udp_transport(local_udp_addr());
+        let retry = pass_the_challenge(&mut relayer, transport);
+        let rejection = build_signed(vec![
+            Box::new(retry.transaction_id),
+            Box::new(MessageType::new(
+                rtc::stun::message::METHOD_ALLOCATE,
+                CLASS_ERROR_RESPONSE,
+            )),
+            Box::new(rtc::stun::error_code::ErrorCodeAttribute {
+                code: rtc::stun::error_code::ErrorCode(486),
+                reason: Vec::new(),
+            }),
+        ]);
+        relayer
+            .handle_read(reply_on(transport, &rejection.raw))
+            .unwrap();
+        let error = only_candidate_error(&events(&mut relayer));
+        let cause =
+            RTCIceCandidateErrorCause::AllocationRejected(rtc::stun::error_code::ErrorCode(486));
+        assert_eq!(error.cause(), Some(cause));
+        assert_eq!(error.error_text, cause.error_text());
     }
 
     #[test]
@@ -3090,6 +3138,10 @@ mod tests {
         assert_eq!(
             error.cause(),
             Some(RTCIceCandidateErrorCause::AllocationTimedOut)
+        );
+        assert_eq!(
+            error.error_text,
+            RTCIceCandidateErrorCause::AllocationTimedOut.error_text()
         );
         assert_eq!(error.url, udp_url());
         assert_eq!(error.port, local_udp_addr().port());

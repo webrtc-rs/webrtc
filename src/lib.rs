@@ -125,9 +125,10 @@
 //! `turn:turn.example.com:3478?transport=udp`); a server entry whose URLs fail to parse or
 //! validate reports each `turn:`/`turns:` URL as configured. The W3C fields follow from the
 //! cause: `error_code` is that STUN code for a rejected allocation and 701 otherwise, and
-//! `error_text` is a fixed description, and `cause()` reads the cause back from them. It
-//! returns `None` for an event this library did not build. The enum is `#[non_exhaustive]`, so
-//! match it with a catch-all arm:
+//! `error_text` is the server's reason phrase for a rejected allocation (the cause's fixed
+//! description when the server gave none) and that description otherwise. `cause()` reads the
+//! cause back from them, and returns `None` for an event this library did not build. The enum
+//! is `#[non_exhaustive]`, so match it with a catch-all arm:
 //!
 //! ```
 //! use webrtc::peer_connection::{
