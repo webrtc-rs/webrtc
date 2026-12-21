@@ -299,3 +299,7 @@ required-features = ["runtime-tokio"]
 [[test]]
 name = "chrome_examples"
 path = "tests-chrome/examples/main.rs"
+
+[[test]]
+name = "chrome_integration"
+path = "tests-chrome/main.rs"
