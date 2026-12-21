@@ -2489,10 +2489,7 @@ where
                     // ICE checks, require an eligible TCP candidate on that IP.
                     // Active ports are ephemeral and differ from listener ports.
                     let ip = four_tuple.local_addr.ip();
-                    if !self.filters.is_empty()
-                        && !self.tcp_transport.has_listener_on(ip)
-                        && !self.tcp_mux_addrs.iter().any(|bind| bind.addr.ip() == ip)
-                    {
+                    if !self.allows_active_tcp_source(ip) {
                         trace!("Ignoring active TCP stream on filtered IP {ip}");
                         return false;
                     }
@@ -2573,6 +2570,12 @@ where
                 }
             }
         }
+    }
+
+    fn allows_active_tcp_source(&self, ip: IpAddr) -> bool {
+        self.filters.is_empty()
+            || self.tcp_transport.has_listener_on(ip)
+            || self.tcp_mux_addrs.iter().any(|bind| bind.addr.ip() == ip)
     }
 
     /// A shared listener supplies local TCP candidates too. Active checks still
@@ -3297,34 +3300,56 @@ mod tests {
     use crate::runtime::channel;
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    #[test]
-    fn active_tcp_checks_require_an_eligible_source_ip() {
+    async fn filtered_tcp_driver() -> PeerConnectionDriver<SocketAddr> {
         use crate::peer_connection::new_test_peer_connection;
         use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        let (inner, _events) = new_test_peer_connection().await;
+        let settings = SettingEngineBuilder::new()
+            .with_ip_filter(|ip| ip.is_loopback())
+            .build();
+        PeerConnectionDriver::<SocketAddr>::new(
+            inner,
+            vec![],
+            vec!["127.0.0.1:0".parse().unwrap()],
+            None,
+            None,
+            None,
+            MulticastDNS::default(),
+            settings.ice_candidate_filters().clone(),
+            vec![],
+            RTCIceTransportPolicy::All,
+            rtc::crypto::default_provider().unwrap(),
+            false,
+            None,
+            crate::peer_connection::transport::turn_stream::turn_tls_setting(&Default::default()),
+        )
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn active_tcp_source_must_match_an_eligible_mux_address() {
         let runtime = crate::runtime::default_runtime().unwrap();
         runtime.block_on(Box::pin(async {
-            let (inner, _events) = new_test_peer_connection().await;
-            let settings = SettingEngineBuilder::new()
-                .with_ip_filter(|ip| ip.is_loopback())
-                .build();
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
-                inner,
-                vec![],
-                vec!["127.0.0.1:0".parse().unwrap()],
-                None,
-                None,
-                None,
-                MulticastDNS::default(),
-                settings.ice_candidate_filters().clone(),
-                vec![],
-                RTCIceTransportPolicy::All,
-                rtc::crypto::default_provider().unwrap(),
-                false,
-                None,
-                crate::peer_connection::transport::turn_stream::turn_tls_setting(
-                    &Default::default(),
-                ),
-            );
+            let mut driver = filtered_tcp_driver().await;
+            let local: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+            let tunnel: SocketAddr = "100.64.0.1:8443".parse().unwrap();
+            assert!(!driver.allows_active_tcp_source(local.ip()));
+            driver.tcp_mux_addrs = select_bind_addrs(&[local, tunnel], &[], &driver.filters);
+            assert!(driver.allows_active_tcp_source(local.ip()));
+            assert!(!driver.allows_active_tcp_source(tunnel.ip()));
+        }));
+    }
+
+    // MockRuntime has no TCP listener or dial support.
+    #[cfg(all(
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"),
+        any(feature = "runtime-tokio", feature = "runtime-smol")
+    ))]
+    #[test]
+    fn active_tcp_checks_require_an_eligible_source_ip() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
             let rt = driver.inner.runtime.clone();
             driver.bind_tcp_listeners(&rt).unwrap();
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
