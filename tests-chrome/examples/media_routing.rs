@@ -1155,9 +1155,8 @@ async fn stats(args: &[&str], input: Input) -> Result<()> {
     // Two reports during traffic, with Chrome's counters at each. The
     // example reports on a timer from the start, so the first reports can
     // come before any media.
-    let inbound_streams = |r: &Vec<(String, Value)>| {
-        r.iter().filter(|(_, v)| v["type"] == "inbound-rtp").count()
-    };
+    let inbound_streams =
+        |r: &Vec<(String, Value)>| r.iter().filter(|(_, v)| v["type"] == "inbound-rtp").count();
     let mut samples = vec![];
     let mut next = 0;
     let started = std::time::Instant::now();
@@ -1189,7 +1188,11 @@ async fn stats(args: &[&str], input: Input) -> Result<()> {
             .iter()
             .filter(|(_, v)| v["type"] == "inbound-rtp")
             .collect();
-        ensure!(inbound.len() == 2, "{} inbound streams in {report:?}", inbound.len());
+        ensure!(
+            inbound.len() == 2,
+            "{} inbound streams in {report:?}",
+            inbound.len()
+        );
         for (heading, v) in &inbound {
             let kind = v["kind"].as_str().unwrap_or("");
             let sent = &chrome[kind];
@@ -1355,7 +1358,10 @@ async fn simulcast() -> Result<()> {
             "layer {rid}: sent {out}, came back {back}"
         );
         ensure!(
-            s.ex.count(&format!("Simulcast track opened with rid={rid}, ssrc={}", out["ssrc"])) == 1,
+            s.ex.count(&format!(
+                "Simulcast track opened with rid={rid}, ssrc={}",
+                out["ssrc"]
+            )) == 1,
             "no track for {rid} on its SSRC {}",
             out["ssrc"]
         );
