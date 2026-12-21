@@ -47,9 +47,9 @@ const PAGE: &str = r#"
 
 /// Chrome as every pair's requester: offers, sends with flow control, and the
 /// example measures.
-async fn chrome_requests(ex: &mut Example, page: &Page) -> Result<()> {
+async fn chrome_requests(ex: &mut Example, page: &Page, pairs: usize) -> Result<()> {
     let mut from = 0;
-    for n in 0..PAIRS {
+    for n in 0..pairs {
         let offer = page
             .run(&format!(
                 r#"
@@ -80,10 +80,16 @@ async fn chrome_requests(ex: &mut Example, page: &Page) -> Result<()> {
 
 /// Chrome as every pair's responder: answers the example's offers and counts
 /// what arrives, closing each pair at the goal.
-async fn chrome_responds(ex: &mut Example, page: &Page, goal: usize) -> Result<()> {
+async fn chrome_responds(
+    ex: &mut Example,
+    page: &Page,
+    pairs: usize,
+    goal: usize,
+    ordered: bool,
+) -> Result<()> {
     page.eval(&format!("window.__goal = {goal}; true")).await?;
     let mut from = 0;
-    for n in 0..PAIRS {
+    for n in 0..pairs {
         let (at, offer) = ex.wait_sdp_after(from, "offer", 30).await?;
         from = at + 1;
         let answer = page
@@ -100,15 +106,22 @@ async fn chrome_responds(ex: &mut Example, page: &Page, goal: usize) -> Result<(
         ex.write_line(&encode_sdp(&answer)).await?;
     }
     page.wait(
-        &format!("window.__got.length === {PAIRS} && window.__got.every(n => n >= {goal})"),
+        &format!("window.__got.length === {pairs} && window.__got.every(n => n >= {goal})"),
         "every pair delivering its goal",
         60,
     )
     .await?;
     let channels = page.eval("window.__channel").await?;
     for c in channels.as_array().into_iter().flatten() {
+        let expected_retransmits = if ordered {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(0)
+        };
         ensure!(
-            c["label"] == "data" && c["ordered"] == false && c["maxRetransmits"] == 0,
+            c["label"] == "data"
+                && c["ordered"] == ordered
+                && c["maxRetransmits"] == expected_retransmits,
             "channel {c}"
         );
     }
@@ -147,7 +160,7 @@ async fn flow_multi_responder() -> Result<()> {
         ("FLOW_STOP_MB", "4"),
     ];
     let (mut ex, page, _chrome) = start("f03r", "data-channels-flow-control-multi", &env).await?;
-    chrome_requests(&mut ex, &page).await?;
+    chrome_requests(&mut ex, &page, PAIRS).await?;
     let at = ex
         .wait_line(&format!(" Mbps aggregate over {PAIRS} pairs"), 60)
         .await?;
@@ -178,7 +191,7 @@ async fn flow_multi_requester() -> Result<()> {
     let pairs = PAIRS.to_string();
     let env = [("FLOW_ROLE", "requester"), ("FLOW_PAIRS", pairs.as_str())];
     let (mut ex, page, _chrome) = start("f03q", "data-channels-flow-control-multi", &env).await?;
-    chrome_responds(&mut ex, &page, 8 << 20).await?;
+    chrome_responds(&mut ex, &page, PAIRS, 8 << 20, false).await?;
     ex.wait_line(
         &format!("FINAL requester: the remote peer closed all {PAIRS} pairs"),
         30,
@@ -187,18 +200,45 @@ async fn flow_multi_requester() -> Result<()> {
     finish(ex, &page).await
 }
 
-/// F04 with the example counting what Chrome sends.
-async fn stress_responder() -> Result<()> {
-    let pairs = PAIRS.to_string();
+/// F03 with ordered/reliable 64 KiB messages and shared reactor (`FLOW_DEDICATED_REACTOR=0`).
+async fn flow_multi_ordered_64k_shared() -> Result<()> {
+    let pairs = 2usize;
+    let pairs_s = pairs.to_string();
     let env = [
+        ("FLOW_ROLE", "requester"),
+        ("FLOW_PAIRS", pairs_s.as_str()),
+        ("FLOW_ORDERED", "1"),
+        ("FLOW_MSG_KB", "64"),
+        ("FLOW_DEDICATED_REACTOR", "0"),
+    ];
+    let (mut ex, page, _chrome) = start("f03o", "data-channels-flow-control-multi", &env).await?;
+    chrome_responds(&mut ex, &page, pairs, 4 << 20, true).await?;
+    ex.wait_line(
+        &format!("FINAL requester: the remote peer closed all {pairs} pairs"),
+        30,
+    )
+    .await?;
+    finish(ex, &page).await
+}
+
+/// F04 with the example counting what Chrome sends.
+async fn stress_responder(case: &str, pairs: usize, dedicated: bool) -> Result<()> {
+    let pairs_s = pairs.to_string();
+    let mut env = vec![
         ("STRESS_ROLE", "responder"),
-        ("STRESS_PAIRS", pairs.as_str()),
+        ("STRESS_PAIRS", pairs_s.as_str()),
         ("STRESS_MB_PER_PAIR", "4"),
     ];
-    let (mut ex, page, _chrome) = start("f04r", "data-channels-stress-bench", &env).await?;
-    chrome_requests(&mut ex, &page).await?;
+    if !dedicated {
+        env.push(("STRESS_DEDICATED_REACTOR", "0"));
+    }
+    let (mut ex, page, _chrome) = start(case, "data-channels-stress-bench", &env).await?;
+    chrome_requests(&mut ex, &page, pairs).await?;
     let at = ex
-        .wait_line(&format!("STRESS pairs={PAIRS} mb_per_pair=4 "), 60)
+        .wait_line(
+            &format!("STRESS pairs={pairs} mb_per_pair=4 dedicated={dedicated} "),
+            60,
+        )
         .await?;
     let line = ex.lines()[at].text.clone();
     let total: f64 = line
@@ -206,7 +246,7 @@ async fn stress_responder() -> Result<()> {
         .and_then(|(_, v)| v.split(' ').next())
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0);
-    ensure!(total >= (PAIRS * 4) as f64, "{line}");
+    ensure!(total >= (pairs * 4) as f64, "{line}");
     finish(ex, &page).await
 }
 
@@ -228,7 +268,7 @@ async fn stress_requester(case: &str, naive: bool) -> Result<()> {
         ]);
     }
     let (mut ex, page, _chrome) = start(case, "data-channels-stress-bench", &env).await?;
-    chrome_responds(&mut ex, &page, 4 << 20).await?;
+    chrome_responds(&mut ex, &page, PAIRS, 4 << 20, false).await?;
     ex.wait_line(
         &format!("STRESS requester pairs={PAIRS} mb_per_pair=4 "),
         30,
@@ -239,7 +279,21 @@ async fn stress_requester(case: &str, naive: bool) -> Result<()> {
 
 example_test!(f03_flow_multi_example_responds, 90, flow_multi_responder());
 example_test!(f03_flow_multi_example_requests, 90, flow_multi_requester());
-example_test!(f04_stress_example_responds, 90, stress_responder());
+example_test!(
+    f03_flow_multi_ordered_64k_shared,
+    90,
+    flow_multi_ordered_64k_shared()
+);
+example_test!(
+    f04_stress_example_responds,
+    90,
+    stress_responder("f04r", PAIRS, true)
+);
+example_test!(
+    f04_stress_shared_reactor,
+    90,
+    stress_responder("f04s", 2, false)
+);
 example_test!(
     f04_stress_example_requests,
     90,

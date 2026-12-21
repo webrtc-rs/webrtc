@@ -27,6 +27,7 @@ macro_rules! chrome_test {
 mod chrome_data_channels;
 mod chrome_ice_restart;
 mod chrome_media;
+mod chrome_transceiver_stop;
 
 /// Page state every case starts from: one peer connection and a record of
 /// the data channel it uses.
@@ -44,11 +45,11 @@ const PAGE: &str = r#"
     };
     window.answer = async sdp => {
         await pc.setRemoteDescription({type: 'offer', sdp});
-        await pc.setLocalDescription();
+        await pc.setLocalDescription(await pc.createAnswer());
         return (await gathered(pc)).sdp;
     };
     window.offer = async () => {
-        await pc.setLocalDescription();
+        await pc.setLocalDescription(await pc.createOffer());
         return (await gathered(pc)).sdp;
     };
     window.accept = sdp => pc.setRemoteDescription({type: 'answer', sdp});
@@ -57,15 +58,14 @@ const PAGE: &str = r#"
         'icegatheringstatechange', () => pc.iceGatheringState === 'complete' && r()));
     window.restart = async () => {
         const done = regathered();
-        pc.restartIce();
-        await pc.setLocalDescription();
+        await pc.setLocalDescription(await pc.createOffer({iceRestart: true}));
         await done;
         return pc.localDescription.sdp;
     };
     window.reanswer = async sdp => {
         const done = regathered();
         await pc.setRemoteDescription({type: 'offer', sdp});
-        await pc.setLocalDescription();
+        await pc.setLocalDescription(await pc.createAnswer());
         await done;
         return pc.localDescription.sdp;
     };

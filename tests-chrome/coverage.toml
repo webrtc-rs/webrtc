@@ -20,6 +20,7 @@ target = "data-channels-close"
 tests = [
     "data_channels::a03_data_channels_close_by_browser",
     "data_channels::a03_data_channels_close_default",
+    "data_channels::a03_data_channels_close_file",
 ]
 
 [A04]
@@ -286,6 +287,7 @@ target = "data-channels-flow-control-multi"
 tests = [
     "benches::f03_flow_multi_example_requests",
     "benches::f03_flow_multi_example_responds",
+    "benches::f03_flow_multi_ordered_64k_shared",
 ]
 
 [F04]
@@ -294,6 +296,7 @@ tests = [
     "benches::f04_stress_example_requests",
     "benches::f04_stress_example_requests_naive",
     "benches::f04_stress_example_responds",
+    "benches::f04_stress_shared_reactor",
 ]
 
 [F05]

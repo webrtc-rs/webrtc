@@ -70,6 +70,7 @@ jobs:
               --ignore='C:/**' \
               --ignore='../**' \
               --ignore='rtc/**' \
+              --ignore='tests-chrome/**' \
               --ignore-not-existing \
               --excl-line "#\\[derive\\(" \
               --excl-br-line "#\\[derive\\(" \

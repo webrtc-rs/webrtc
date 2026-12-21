@@ -3,10 +3,11 @@
 use crate::{
     cdp::{Chrome, Page},
     flows::{js, no_errors},
-    http::wait_listening,
+    http::{post, wait_listening},
     process::Example,
 };
 use anyhow::{Result, ensure};
+use serde_json::json;
 use std::time::Duration;
 
 const PORT: u16 = 9002;
@@ -75,6 +76,100 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
             ex.count(&format!("[session {id}] data channel 'chat' open"))
         );
     }
+
+    // Exercise HTTP validation on `/offer` and `/candidate`: invalid session
+    // IDs are rejected with 400, and a duplicate live session ID is rejected
+    // without disturbing the existing session.
+    let overlong = "a".repeat(129);
+    for bad_id in ["", "bad\nid", overlong.as_str()] {
+        let offer_body = json!({
+            "session_id": bad_id,
+            "offer": {"type": "offer", "sdp": "v=0\r\n"}
+        })
+        .to_string();
+        let (status, _) = post("http://127.0.0.1:8080/offer", &offer_body).await?;
+        ensure!(status == 400, "/offer with {bad_id:?} returned {status}");
+
+        let cand_body = json!({
+            "session_id": bad_id,
+            "candidate": {"candidate": ""}
+        })
+        .to_string();
+        let (status, _) = post("http://127.0.0.1:8080/candidate", &cand_body).await?;
+        ensure!(
+            status == 400,
+            "/candidate with {bad_id:?} returned {status}"
+        );
+    }
+    let dup_body = json!({
+        "session_id": ids[0],
+        "offer": {"type": "offer", "sdp": "v=0\r\n"}
+    })
+    .to_string();
+    let (status, body) = post("http://127.0.0.1:8080/offer", &dup_body).await?;
+    ensure!(
+        status == 500 && body.contains("session ID already exists"),
+        "duplicate /offer returned {status}: {body}"
+    );
+
+    // Candidate-before-offer: queue a Chrome peer's real candidate on a fresh
+    // session ID before posting its offer, then verify the session connects.
+    let early = chrome.open_local(&format!("{case}-early"), "").await?;
+    let early_data = early
+        .run(
+            r#"
+            window.t = {messages: [], candidates: []};
+            const pc = window.pc = new RTCPeerConnection();
+            pc.onicecandidate = e => {
+                if (e.candidate && e.candidate.candidate) t.candidates.push(e.candidate.toJSON());
+            };
+            const dc = window.dc = pc.createDataChannel("chat");
+            dc.onmessage = e => t.messages.push(e.data);
+            await pc.setLocalDescription(await pc.createOffer());
+            const desc = await gathered(pc);
+            const strip = s => s.replace(/^a=(?:candidate:.*|end-of-candidates)\r\n/gm, "");
+            return {offer: {type: desc.type, sdp: strip(desc.sdp)}, candidates: t.candidates};
+            "#,
+        )
+        .await?;
+    let early_id = format!("{case}-early-session");
+    let early_candidates = early_data["candidates"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    ensure!(
+        !early_candidates.is_empty(),
+        "Chrome gathered no candidates for early-candidate check"
+    );
+    for cand in &early_candidates {
+        let body = json!({"session_id": early_id, "candidate": cand}).to_string();
+        let (status, _) = post("http://127.0.0.1:8080/candidate", &body).await?;
+        ensure!(status == 202, "early /candidate returned {status}");
+    }
+    let offer_body = json!({"session_id": early_id, "offer": early_data["offer"]}).to_string();
+    let (status, answer_body) = post("http://127.0.0.1:8080/offer", &offer_body).await?;
+    ensure!(
+        status == 200,
+        "early-candidate /offer returned {status}: {answer_body}"
+    );
+    early
+        .run(&format!("await pc.setRemoteDescription({answer_body});"))
+        .await?;
+    early
+        .wait(
+            &format!("t.messages.includes({})", js(greeting)),
+            "greeting on candidate-before-offer session",
+            20,
+        )
+        .await?;
+    early.eval("dc.send('early-candidate-hello'); true").await?;
+    ex.wait_line(
+        &format!("[session {early_id}] 'chat': early-candidate-hello"),
+        10,
+    )
+    .await?;
+    early.check_clean(&[])?;
+    early.eval("pc.close(); true").await?;
 
     // One session leaving does not disturb the others.
     let gone = tabs.remove(0);

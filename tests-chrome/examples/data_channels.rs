@@ -142,7 +142,7 @@ example_test!(a02_data_channels_create, 60, data_channels_create("a02"));
 /// string every five seconds and closes after five sends. With
 /// `browser_close`, Chrome closes after the first message instead. Either
 /// close ends the example.
-async fn data_channels_close(case: &str, browser_close: bool) -> Result<()> {
+async fn data_channels_close(case: &str, browser_close: bool, input: Input) -> Result<()> {
     let chrome = Chrome::launch(case, &[]).await?;
     let page = chrome.open_local(case, "").await?;
     let offer = page
@@ -161,13 +161,8 @@ async fn data_channels_close(case: &str, browser_close: bool) -> Result<()> {
             "#,
         )
         .await?;
-    let mut ex = start_with_offer(
-        "data-channels-close",
-        &[],
-        Input::Stdin,
-        offer.as_str().unwrap(),
-    )
-    .await?;
+    let mut ex =
+        start_with_offer("data-channels-close", &[], input, offer.as_str().unwrap()).await?;
     let answer = ex.wait_sdp("answer", 20).await?;
     page.eval(&format!("pc.setRemoteDescription({answer})"))
         .await?;
@@ -207,12 +202,17 @@ async fn data_channels_close(case: &str, browser_close: bool) -> Result<()> {
 example_test!(
     a03_data_channels_close_default,
     75,
-    data_channels_close("a03", false)
+    data_channels_close("a03", false, Input::Stdin)
 );
 example_test!(
     a03_data_channels_close_by_browser,
     45,
-    data_channels_close("a03b", true)
+    data_channels_close("a03b", true, Input::Stdin)
+);
+example_test!(
+    a03_data_channels_close_file,
+    45,
+    data_channels_close("a03f", true, Input::File)
 );
 
 /// The requester's latest buffer event: `High` or `Low`.
