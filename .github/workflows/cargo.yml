@@ -172,6 +172,40 @@ jobs:
       - name: Run doc tests with TURN over TLS
         run: cargo test --doc --verbose --features turn-tls
 
+  # The example binaries with headless Chrome as the peer. Default runtime and crypto provider
+  # only: these cases test the async public API, and the feature jobs above cover the rest.
+  headless_chrome_examples:
+    name: Example Tests with Headless Chrome (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ["A", "B", "C", "D", "E", "G"]
+    steps:
+      - uses: actions/checkout@v3
+        with:
+          submodules: recursive
+      - name: Record versions
+        run: |
+          echo "webrtc $(git rev-parse HEAD), rtc $(git -C rtc rev-parse HEAD)"
+          google-chrome --version
+          if ! command -v ffmpeg; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -1
+      - name: Verify inventory and exercise example binaries
+        shell: bash
+        run: |
+          set -o pipefail
+          python3 tests-chrome/examples/inventory.py --run ${{ matrix.group }} 2>&1 | tee "$RUNNER_TEMP/examples.log"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: chrome-examples-${{ matrix.group }}
+          path: ${{ runner.temp }}/examples.log
+
   rustfmt_and_clippy:
     name: Check rustfmt style && run clippy
     runs-on: ubuntu-latest
