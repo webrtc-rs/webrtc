@@ -2050,6 +2050,8 @@ where
                     RTCTrackEvent::OnError(id) => id,
                     RTCTrackEvent::OnClosing(id) => id,
                     RTCTrackEvent::OnClose(id) => id,
+                    RTCTrackEvent::OnMute(id) => id,
+                    RTCTrackEvent::OnUnmute(id) => id,
                     _ => {
                         warn!("Ignoring unknown RTCTrackEvent variant");
                         return;
@@ -2174,10 +2176,32 @@ where
                             "OnEnding",
                             evt_tx.try_send(TrackRemoteEvent::OnEnding),
                         ),
-                        RTCTrackEvent::OnClose(track_id) => (
+                        RTCTrackEvent::OnClose(track_id) => {
+                            // An ended track never resumes: drop the connection's sender too, so
+                            // `TrackRemote::poll` returns `None` once `OnEnded` is read.
+                            self.inner
+                                .track_remote_events_tx
+                                .lock()
+                                .await
+                                .remove(&track_id);
+                            (
+                                track_id,
+                                "OnEnded",
+                                // overflow: DROPS — accepted residual, as above.
+                                evt_tx.try_send(TrackRemoteEvent::OnEnded),
+                            )
+                        }
+                        RTCTrackEvent::OnMute(track_id) => (
                             track_id,
-                            "OnEnded",
-                            evt_tx.try_send(TrackRemoteEvent::OnEnded),
+                            "OnMute",
+                            // overflow: DROPS — accepted residual, as above.
+                            evt_tx.try_send(TrackRemoteEvent::OnMute),
+                        ),
+                        RTCTrackEvent::OnUnmute(track_id) => (
+                            track_id,
+                            "OnUnmute",
+                            // overflow: DROPS — accepted residual, as above.
+                            evt_tx.try_send(TrackRemoteEvent::OnUnmute),
                         ),
                         _ => {
                             warn!("Ignoring unknown RTCTrackEvent variant");

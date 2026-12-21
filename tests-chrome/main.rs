@@ -27,6 +27,7 @@ macro_rules! chrome_test {
 mod chrome_data_channels;
 mod chrome_ice_restart;
 mod chrome_media;
+mod chrome_track_lifecycle;
 mod chrome_transceiver_stop;
 
 /// Page state every case starts from: one peer connection and a record of

@@ -6,6 +6,9 @@ chrome_ice_restart::chrome_restarts_ice
 chrome_ice_restart::webrtc_restarts_ice
 chrome_media::on_track_exposes_ssrcs_and_codec
 chrome_media::simulcast_from_chrome
+chrome_track_lifecycle::chrome_pauses_and_resumes_a_track
+chrome_track_lifecycle::chrome_stops_a_track
+chrome_track_lifecycle::closing_ends_a_remote_track
 chrome_transceiver_stop::before
 chrome_transceiver_stop::hold
 chrome_transceiver_stop::recycle
