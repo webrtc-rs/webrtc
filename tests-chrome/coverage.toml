@@ -79,6 +79,9 @@ tests = [
     "ice::b05_trickle_ice_hsr",
     "ice::b05_trickle_ice_r",
     "ice::b05_trickle_ice_s",
+    "ice::b05_trickle_ice_hs",
+    "ice::b05_trickle_ice_hr",
+    "ice::b05_trickle_ice_sr",
 ]
 
 [B06]
@@ -87,6 +90,7 @@ tests = [
     "ice::b06_mdns_query_and_gather",
     "ice::b06_mdns_query_and_gather_client",
     "ice::b06_mdns_query_only",
+    "ice::b06_mdns_query_only_client_file",
 ]
 
 [B07]
@@ -117,6 +121,7 @@ tests = [
     "playback_recording::c01_play_vp8_opus",
     "playback_recording::c01_play_vp9_only",
     "playback_recording::c01_play_vp9_opus",
+    "playback_recording::c01_play_vp8_opus_file",
 ]
 
 [C02]
@@ -127,6 +132,7 @@ tests = [
     "playback_recording::c02_play_hevc_only",
     "playback_recording::c02_play_hevc_opus",
     "playback_recording::c02_play_opus_only",
+    "playback_recording::c02_play_h264_opus_file",
 ]
 
 [C03]
@@ -137,6 +143,7 @@ tests = [
     "playback_recording::c03_save_vp8_opus",
     "playback_recording::c03_save_vp9_only",
     "playback_recording::c03_save_vp9_opus",
+    "playback_recording::c03_save_audio_only_file",
 ]
 
 [C04]
@@ -147,6 +154,7 @@ tests = [
     "playback_recording::c04_save_h264_opus",
     "playback_recording::c04_save_hevc_only",
     "playback_recording::c04_save_hevc_opus",
+    "playback_recording::c04_save_audio_only_file",
 ]
 
 [C05]
@@ -155,6 +163,7 @@ tests = [
     "playback_recording::c05_save_av1",
     "playback_recording::c05_save_av1_default_path",
     "playback_recording::c05_save_codec_mismatch",
+    "playback_recording::c05_save_av1_client_file",
 ]
 
 [C06]
@@ -176,6 +185,7 @@ target = "insertable-streams"
 tests = [
     "playback_recording::c08_insertable_decrypt",
     "playback_recording::c08_insertable_no_decrypt",
+    "playback_recording::c08_insertable_file",
 ]
 
 [D01]
@@ -199,6 +209,7 @@ tests = [
 target = "swap-tracks"
 tests = [
     "media_routing::d03_swap_tracks",
+    "media_routing::d03_swap_tracks_file",
 ]
 
 [D04]
@@ -212,12 +223,14 @@ tests = [
 target = "rtp-to-webrtc"
 tests = [
     "media_routing::d05_rtp_to_webrtc",
+    "media_routing::d05_rtp_to_webrtc_file",
 ]
 
 [D06]
 target = "rtcp-processing"
 tests = [
     "media_routing::d06_rtcp_processing",
+    "media_routing::d06_rtcp_processing_file",
 ]
 
 [D07]
@@ -231,6 +244,7 @@ tests = [
 target = "simulcast"
 tests = [
     "media_routing::d08_simulcast",
+    "media_routing::d08_simulcast_file",
 ]
 
 [E01]
@@ -286,6 +300,7 @@ tests = [
 target = "simulcast_add_transceiver_from_kind"
 tests = [
     "media_routing::f05_simulcast_add_transceiver_from_kind",
+    "media_routing::f05_simulcast_add_transceiver_from_kind_file",
 ]
 
 [F06]

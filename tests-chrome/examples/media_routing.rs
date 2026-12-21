@@ -513,10 +513,10 @@ async fn swap_runs(
 }
 
 /// D03 swap-tracks through its demo page.
-async fn swap_tracks() -> Result<()> {
+async fn swap_tracks(input: Input) -> Result<()> {
     let init = "window.__ontracks = 0; addEventListener('DOMContentLoaded', () => \
                 window.__pcs[0] && window.__pcs[0].addEventListener('track', () => window.__ontracks++));";
-    let s = fiddle_offer("d03", "swap-tracks", &[], Input::Stdin, init).await?;
+    let s = fiddle_offer("d03", "swap-tracks", &[], input, init).await?;
     s.connected().await?;
     s.page
         .wait(
@@ -570,7 +570,8 @@ async fn swap_tracks() -> Result<()> {
     s.finish(&[]).await
 }
 
-example_test!(d03_swap_tracks, 90, swap_tracks());
+example_test!(d03_swap_tracks, 90, swap_tracks(Input::Stdin));
+example_test!(d03_swap_tracks_file, 90, swap_tracks(Input::File));
 
 /// One RTP packet as a sink received it.
 #[derive(Clone, Debug)]
@@ -963,13 +964,13 @@ fn vp8_sender(
 /// and a gap. The example forwards the input's payload type unchanged, so the
 /// input uses 96, the type it negotiates for VP8 and the one the README's
 /// GStreamer and ffmpeg pipelines send.
-async fn rtp_to_webrtc() -> Result<()> {
+async fn rtp_to_webrtc(input: Input) -> Result<()> {
     let setup = r#"
         const pc = new RTCPeerConnection();
         pc.addTransceiver("video", {direction: "recvonly"});
         pc.ontrack = e => { window.__rx = {video: sink(e.track)}; };
     "#;
-    let s = local_offer("d05", "rtp-to-webrtc", &[], Input::Stdin, setup, &[]).await?;
+    let s = local_offer("d05", "rtp-to-webrtc", &[], input, setup, &[]).await?;
     s.ex.wait_line("Listening for RTP on 127.0.0.1:5004", 5)
         .await?;
     let gap = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1045,7 +1046,8 @@ async fn rtp_to_webrtc() -> Result<()> {
     s.finish(&[]).await
 }
 
-example_test!(d05_rtp_to_webrtc, 60, rtp_to_webrtc());
+example_test!(d05_rtp_to_webrtc, 60, rtp_to_webrtc(Input::Stdin));
+example_test!(d05_rtp_to_webrtc_file, 60, rtp_to_webrtc(Input::File));
 
 /// D06 rtcp-processing: the example's interceptor hands the application only
 /// keyframe requests (PLI and FIR) and leaves every other inbound RTCP packet
@@ -1053,8 +1055,8 @@ example_test!(d05_rtp_to_webrtc, 60, rtp_to_webrtc());
 /// requests only for streams it receives (RFC 4585 section 6.3.1), so Chrome's
 /// RTCP here is sender reports: they must drive the example's receiver
 /// reports, and none of them may reach the application.
-async fn rtcp_processing() -> Result<()> {
-    let s = fiddle_offer("d06", "rtcp-processing", &[], Input::Stdin, "").await?;
+async fn rtcp_processing(input: Input) -> Result<()> {
+    let s = fiddle_offer("d06", "rtcp-processing", &[], input, "").await?;
     s.connected().await?;
     for (kind, codec) in [("audio", "audio/opus"), ("video", "video/VP8")] {
         s.ex.wait_line(&format!("Kind: {kind}, Codec: {codec}"), 15)
@@ -1099,7 +1101,8 @@ async fn rtcp_processing() -> Result<()> {
     crate::flows::no_errors(&s.ex)
 }
 
-example_test!(d06_rtcp_processing, 90, rtcp_processing());
+example_test!(d06_rtcp_processing, 90, rtcp_processing(Input::Stdin));
+example_test!(d06_rtcp_processing_file, 90, rtcp_processing(Input::File));
 
 /// The stats example's reports: each a list of (heading, JSON object).
 fn printed_stats(lines: &[String]) -> Vec<Vec<(String, Value)>> {
@@ -1339,7 +1342,7 @@ enum Layer {
 
 /// D08 simulcast and F05 simulcast_add_transceiver_from_kind through the
 /// simulcast demo page.
-async fn simulcast(case: &str, example: &str, layer: Layer) -> Result<()> {
+async fn simulcast(case: &str, example: &str, layer: Layer, input: Input) -> Result<()> {
     let layer_of = match layer {
         Layer::ByStream => {
             "x => (window.__streamOf[x.trackIdentifier] || '').replace('webrtc-rs_', '')"
@@ -1352,7 +1355,7 @@ async fn simulcast(case: &str, example: &str, layer: Layer) -> Result<()> {
          window.__pcs[0].addEventListener('track', e => \
          window.__streamOf[e.track.id] = e.streams[0] && e.streams[0].id));"
     );
-    let s = fiddle_offer(case, example, &[], Input::Stdin, &init).await?;
+    let s = fiddle_offer(case, example, &[], input, &init).await?;
     let offer = s.offer["sdp"].as_str().unwrap_or("");
     let answer = s.answer["sdp"].as_str().unwrap_or("");
     ensure!(
@@ -1457,10 +1460,13 @@ async fn simulcast(case: &str, example: &str, layer: Layer) -> Result<()> {
 example_test!(
     d08_simulcast,
     90,
-    simulcast("d08", "simulcast", Layer::ByStream)
+    simulcast("d08", "simulcast", Layer::ByStream, Input::Stdin)
 );
 example_test!(
     f05_simulcast_add_transceiver_from_kind,
     90,
-    simulcast("f05", "simulcast_add_transceiver_from_kind", Layer::ByMid)
+    simulcast("f05", "simulcast_add_transceiver_from_kind", Layer::ByMid, Input::Stdin)
 );
+
+example_test!(d08_simulcast_file, 90, simulcast("d08f","simulcast",Layer::ByStream, Input::File));
+example_test!(f05_simulcast_add_transceiver_from_kind_file, 90, simulcast("f05f","simulcast_add_transceiver_from_kind",Layer::ByMid, Input::File));

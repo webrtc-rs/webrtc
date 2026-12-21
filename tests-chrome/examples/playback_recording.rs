@@ -136,14 +136,14 @@ async fn finish_at_eof(mut s: Session) -> Result<()> {
 }
 
 /// C01 play-from-disk-vpx through its demo page.
-async fn play_vpx(case: &str, play: Play) -> Result<()> {
+async fn play_vpx(case: &str, play: Play, input: Input) -> Result<()> {
     let scratch = Scratch::new()?;
     let mut args = play_args(play, &scratch)?;
     if matches!(play.video, Some(("video/vp9", _))) {
         args.push("--vp9".into());
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let s = fiddle_offer(case, "play-from-disk-vpx", &args, Input::Stdin, "").await?;
+    let s = fiddle_offer(case, "play-from-disk-vpx", &args, input, "").await?;
     s.connected().await?;
     check_playback(&s.page, play).await?;
     finish_at_eof(s).await
@@ -164,7 +164,7 @@ macro_rules! play_case {
                 Play {
                     video: $video,
                     audio: $audio
-                }
+                }, Input::Stdin
             )
         );
     };
@@ -199,7 +199,7 @@ async fn chrome_hevc() -> Result<bool> {
 }
 
 /// C02 play-from-disk-h26x through a local page.
-async fn play_h26x(case: &str, play: Play) -> Result<()> {
+async fn play_h26x(case: &str, play: Play, input: Input) -> Result<()> {
     let scratch = Scratch::new()?;
     let mut args = play_args(play, &scratch)?;
     let hevc = matches!(play.video, Some(("video/h265", _)));
@@ -213,7 +213,7 @@ async fn play_h26x(case: &str, play: Play) -> Result<()> {
             case,
             "play-from-disk-h26x",
             &args,
-            Input::Stdin,
+            input,
             RECV_AV,
             &[],
         )
@@ -241,7 +241,7 @@ async fn play_h26x(case: &str, play: Play) -> Result<()> {
         case,
         "play-from-disk-h26x",
         &args,
-        Input::Stdin,
+        input,
         RECV_AV,
         &[],
     )
@@ -358,6 +358,28 @@ fn check_recorded_ivf(path: &Path, fourcc: &[u8; 4], sent: &Value) -> Result<()>
     eprintln!("{}: {frames} frames of {encoded}", path.display());
     Ok(())
 }
+
+/// Send only Opus. The async recorders enable tracks from the supplied paths.
+async fn audio_only(case: &str, target: &str) -> Result<()> {
+    let dir = Scratch::new()?;
+    let audio = dir.path("audio.ogg");
+    let path = audio.to_str().context("invalid audio path")?;
+    let mut s = local_offer(case, target, &["--audio", path], Input::File, r#"
+        const pc = new RTCPeerConnection();
+        const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+        pc.addTrack(stream.getAudioTracks()[0], stream);
+    "#, &[]).await?;
+    let sent = record(&s, false, true).await?;
+    ensure!(sent["frames"] == 0 && !s.answer["sdp"].as_str().unwrap().contains("m=video"));
+    s.ex.wait_line("Got Opus track", 5).await?;
+    stop_recording(&mut s).await?;
+    s.ex.wait_line("Audio track ended, file closed.", 1).await?;
+    ensure!(media::check_ogg_opus(&audio)? > 1.0);
+    decode_recording(path).await
+}
+
+example_test!(c03_save_audio_only_file, 60, audio_only("c03a", "save-to-disk-vpx"));
+example_test!(c04_save_audio_only_file, 60, audio_only("c04a", "save-to-disk-h26x"));
 
 /// C03 save-to-disk-vpx through its demo page (fake camera and microphone).
 async fn save_vpx(case: &str, vp9: bool, audio: bool) -> Result<()> {
@@ -592,28 +614,30 @@ fn obu_types(mut tu: &[u8]) -> Vec<u8> {
 /// C05 save-to-disk-av1: Chrome must send AV1, and the IVF must start with a
 /// sequence header. Without `--video` the example writes output.ivf in its
 /// working directory.
-async fn save_av1(case: &str, default_path: bool) -> Result<()> {
+async fn save_av1(case: &str, default_path: bool, client: bool) -> Result<()> {
     if !chrome_sends("video/AV1").await? {
         eprintln!("{case}: this Chrome cannot send AV1; checking rejection only");
         return reject_vp8(case, "save-to-disk-av1", &[]).await;
     }
     let scratch = Scratch::new()?;
     let video = scratch.path("video.av1").display().to_string();
-    let args: Vec<&str> = if default_path {
+    let mut args: Vec<&str> = if default_path {
         vec![]
     } else {
         vec!["--video", video.as_str()]
     };
+    if client { args.push("--client"); }
     let mut s = local_offer(
         case,
         "save-to-disk-av1",
         &args,
-        Input::Stdin,
+        if client { Input::File } else { Input::Stdin },
         &send_page("video/AV1", false),
         &[],
     )
     .await?;
     let sent = record(&s, true, false).await?;
+    s.check_dtls_role(client).await?;
     s.ex.wait_line("Got AV1 track, saving to disk", 5).await?;
     stop_recording(&mut s).await?;
     s.ex.wait_line("Video track ended, file closed.", 1).await?;
@@ -637,8 +661,10 @@ async fn save_av1(case: &str, default_path: bool) -> Result<()> {
     decode_recording(path.to_str().unwrap()).await
 }
 
-example_test!(c05_save_av1, 60, save_av1("c05", false));
-example_test!(c05_save_av1_default_path, 60, save_av1("c05d", true));
+example_test!(c05_save_av1, 60, save_av1("c05", false, false));
+example_test!(c05_save_av1_default_path, 60, save_av1("c05d", true, false));
+
+example_test!(c05_save_av1_client_file, 60, save_av1("c05c", false, true));
 
 /// Counts answers the renegotiation page applies, as a signaling barrier.
 const RENEG_INIT: &str = r#"
@@ -1215,14 +1241,14 @@ async fn encoded(page: &Page, frames: usize) -> Result<(Vec<u32>, Vec<u32>)> {
 
 /// C08 insertable-streams through its demo page, which reverses the XOR.
 /// Without the page's decryption Chrome cannot decode anything.
-async fn insertable(case: &str, decrypt: bool) -> Result<()> {
+async fn insertable(case: &str, decrypt: bool, input: Input) -> Result<()> {
     let video = fixture("output_vp8.ivf").display().to_string();
     let args = ["--video", video.as_str()];
     let mut s = fiddle_offer(
         case,
         "insertable-streams",
         &args,
-        Input::Stdin,
+        input,
         ENCODED_INIT,
     )
     .await?;
@@ -1279,5 +1305,9 @@ async fn insertable(case: &str, decrypt: bool) -> Result<()> {
     crate::flows::no_errors(&s.ex)
 }
 
-example_test!(c08_insertable_decrypt, 60, insertable("c08", true));
-example_test!(c08_insertable_no_decrypt, 60, insertable("c08n", false));
+example_test!(c08_insertable_decrypt, 60, insertable("c08", true, Input::Stdin));
+example_test!(c08_insertable_no_decrypt, 60, insertable("c08n", false, Input::Stdin));
+
+example_test!(c08_insertable_file, 60, insertable("c08f", true, Input::File));
+example_test!(c01_play_vp8_opus_file, 60, play_vpx("c01f", Play { video: VP8, audio: true }, Input::File));
+example_test!(c02_play_h264_opus_file, 60, play_h26x("c02f", Play { video: H264, audio: true }, Input::File));

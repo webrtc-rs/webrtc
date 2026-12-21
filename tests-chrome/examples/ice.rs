@@ -407,6 +407,9 @@ async fn trickle_flags(case: &str, flags: &str) -> Result<()> {
 example_test!(b05_trickle_ice_h, 60, trickle_flags("b05h", "H"));
 example_test!(b05_trickle_ice_s, 60, trickle_flags("b05s", "S"));
 example_test!(b05_trickle_ice_r, 60, trickle_flags("b05r", "R"));
+example_test!(b05_trickle_ice_hs, 60, trickle_flags("b05hs", "HS"));
+example_test!(b05_trickle_ice_hr, 60, trickle_flags("b05hr", "HR"));
+example_test!(b05_trickle_ice_sr, 60, trickle_flags("b05sr", "SR"));
 example_test!(b05_trickle_ice_hsr, 60, trickle_flags("b05hsr", "HSR"));
 
 /// No flags at all falls back to host candidates.
@@ -443,14 +446,14 @@ fn local_names(sdp: &str) -> Vec<String> {
 /// B06 mdns-query-and-gather against the mDNS demo page, which echoes like
 /// the data-channels demo. Chrome hides its hosts behind .local names; the
 /// queries and answers are captured on the multicast group.
-async fn mdns(case: &str, args: &[&str]) -> Result<()> {
+async fn mdns(case: &str, args: &[&str], input: Input) -> Result<()> {
     let query_only = args.contains(&"--query-only");
     let sniffer = MdnsSniffer::start()?;
     let s = fiddle_offer_in(
         case,
         "mdns-query-and-gather",
         args,
-        Input::Stdin,
+        input,
         "",
         &[NO_FAKE_MEDIA],
     )
@@ -471,6 +474,7 @@ async fn mdns(case: &str, args: &[&str]) -> Result<()> {
         "answer host candidates {candidates:?}"
     );
     s.connected().await?;
+    s.check_dtls_role(args.contains(&"--client")).await?;
     let msg = format!("{case}-echo");
     s.page.set_value("#message", &msg).await?;
     s.page.click("[onclick*='sendMessage']").await?;
@@ -522,13 +526,14 @@ async fn mdns(case: &str, args: &[&str]) -> Result<()> {
     s.finish(&[]).await
 }
 
-example_test!(b06_mdns_query_and_gather, 60, mdns("b06", &[]));
+example_test!(b06_mdns_query_and_gather, 60, mdns("b06", &[], Input::Stdin));
 example_test!(
     b06_mdns_query_and_gather_client,
     60,
-    mdns("b06c", &["--client"])
+    mdns("b06c", &["--client"], Input::Stdin)
 );
-example_test!(b06_mdns_query_only, 60, mdns("b06q", &["--query-only"]));
+example_test!(b06_mdns_query_only_client_file, 60, mdns("b06f", &["--client", "--query-only"], Input::File));
+example_test!(b06_mdns_query_only, 60, mdns("b06q", &["--query-only"], Input::Stdin));
 
 /// Keeps every data channel the page creates in `window.__dcs`.
 const KEEP_CHANNELS: &str = r#"

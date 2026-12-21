@@ -173,6 +173,16 @@ impl Session {
             .await
     }
 
+    /// Verify both the signaled answer and the role of Chrome's live transport.
+    pub async fn check_dtls_role(&self, example_client: bool) -> Result<()> {
+        let (setup, role) = if example_client { ("active", "server") } else { ("passive", "client") };
+        let actual = crate::process::setup(self.answer["sdp"].as_str().context("missing answer SDP")?);
+        ensure!(actual == setup, "expected setup {setup}, got {actual}");
+        let live = self.page.eval_str("__stats('transport').then(t => t[0].dtlsRole)").await?;
+        ensure!(live == role, "expected Chrome DTLS role {role}, got {live}");
+        Ok(())
+    }
+
     /// Stop the example with Ctrl-C and require a clean exit.
     pub async fn finish(mut self, allowed: &[&str]) -> Result<()> {
         self.page.check_clean(allowed)?;
