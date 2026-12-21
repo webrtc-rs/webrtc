@@ -175,10 +175,18 @@ impl Session {
 
     /// Verify both the signaled answer and the role of Chrome's live transport.
     pub async fn check_dtls_role(&self, example_client: bool) -> Result<()> {
-        let (setup, role) = if example_client { ("active", "server") } else { ("passive", "client") };
-        let actual = crate::process::setup(self.answer["sdp"].as_str().context("missing answer SDP")?);
+        let (setup, role) = if example_client {
+            ("active", "server")
+        } else {
+            ("passive", "client")
+        };
+        let actual =
+            crate::process::setup(self.answer["sdp"].as_str().context("missing answer SDP")?);
         ensure!(actual == setup, "expected setup {setup}, got {actual}");
-        let live = self.page.eval_str("__stats('transport').then(t => t[0].dtlsRole)").await?;
+        let live = self
+            .page
+            .eval_str("__stats('transport').then(t => t[0].dtlsRole)")
+            .await?;
         ensure!(live == role, "expected Chrome DTLS role {role}, got {live}");
         Ok(())
     }

@@ -526,14 +526,26 @@ async fn mdns(case: &str, args: &[&str], input: Input) -> Result<()> {
     s.finish(&[]).await
 }
 
-example_test!(b06_mdns_query_and_gather, 60, mdns("b06", &[], Input::Stdin));
+example_test!(
+    b06_mdns_query_and_gather,
+    60,
+    mdns("b06", &[], Input::Stdin)
+);
 example_test!(
     b06_mdns_query_and_gather_client,
     60,
     mdns("b06c", &["--client"], Input::Stdin)
 );
-example_test!(b06_mdns_query_only_client_file, 60, mdns("b06f", &["--client", "--query-only"], Input::File));
-example_test!(b06_mdns_query_only, 60, mdns("b06q", &["--query-only"], Input::Stdin));
+example_test!(
+    b06_mdns_query_only_client_file,
+    60,
+    mdns("b06f", &["--client", "--query-only"], Input::File)
+);
+example_test!(
+    b06_mdns_query_only,
+    60,
+    mdns("b06q", &["--query-only"], Input::Stdin)
+);
 
 /// Keeps every data channel the page creates in `window.__dcs`.
 const KEEP_CHANNELS: &str = r#"

@@ -1465,8 +1465,26 @@ example_test!(
 example_test!(
     f05_simulcast_add_transceiver_from_kind,
     90,
-    simulcast("f05", "simulcast_add_transceiver_from_kind", Layer::ByMid, Input::Stdin)
+    simulcast(
+        "f05",
+        "simulcast_add_transceiver_from_kind",
+        Layer::ByMid,
+        Input::Stdin
+    )
 );
 
-example_test!(d08_simulcast_file, 90, simulcast("d08f","simulcast",Layer::ByStream, Input::File));
-example_test!(f05_simulcast_add_transceiver_from_kind_file, 90, simulcast("f05f","simulcast_add_transceiver_from_kind",Layer::ByMid, Input::File));
+example_test!(
+    d08_simulcast_file,
+    90,
+    simulcast("d08f", "simulcast", Layer::ByStream, Input::File)
+);
+example_test!(
+    f05_simulcast_add_transceiver_from_kind_file,
+    90,
+    simulcast(
+        "f05f",
+        "simulcast_add_transceiver_from_kind",
+        Layer::ByMid,
+        Input::File
+    )
+);
