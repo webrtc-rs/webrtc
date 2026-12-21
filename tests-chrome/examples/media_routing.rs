@@ -1337,7 +1337,7 @@ enum Layer {
     ByMid,
 }
 
-/// D08 simulcast and G05 simulcast_add_transceiver_from_kind through the
+/// D08 simulcast and F05 simulcast_add_transceiver_from_kind through the
 /// simulcast demo page.
 async fn simulcast(case: &str, example: &str, layer: Layer) -> Result<()> {
     let layer_of = match layer {
@@ -1460,7 +1460,7 @@ example_test!(
     simulcast("d08", "simulcast", Layer::ByStream)
 );
 example_test!(
-    g05_simulcast_add_transceiver_from_kind,
+    f05_simulcast_add_transceiver_from_kind,
     90,
-    simulcast("g05", "simulcast_add_transceiver_from_kind", Layer::ByMid)
+    simulcast("f05", "simulcast_add_transceiver_from_kind", Layer::ByMid)
 );

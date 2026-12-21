@@ -1,4 +1,4 @@
-//! G03 data-channels-flow-control-multi and G04 data-channels-stress-bench
+//! F03 data-channels-flow-control-multi and F04 data-channels-stress-bench
 //! with Chrome taking one side of every pair. The benches run both sides in
 //! process by default; their role knob leaves one side to Chrome, with one
 //! base64 SDP line per pair each way.
@@ -124,7 +124,7 @@ async fn finish(mut ex: Example, page: &Page) -> Result<()> {
     no_errors(&ex)
 }
 
-/// G03 with the example measuring what Chrome sends.
+/// F03 with the example measuring what Chrome sends.
 async fn flow_multi_responder() -> Result<()> {
     let pairs = PAIRS.to_string();
     let env = [
@@ -133,7 +133,7 @@ async fn flow_multi_responder() -> Result<()> {
         ("FLOW_WARMUP_MB", "1"),
         ("FLOW_STOP_MB", "4"),
     ];
-    let (mut ex, page, _chrome) = start("g03r", "data-channels-flow-control-multi", &env).await?;
+    let (mut ex, page, _chrome) = start("f03r", "data-channels-flow-control-multi", &env).await?;
     chrome_requests(&mut ex, &page).await?;
     let at = ex
         .wait_line(&format!(" Mbps aggregate over {PAIRS} pairs"), 60)
@@ -160,11 +160,11 @@ async fn flow_multi_responder() -> Result<()> {
     finish(ex, &page).await
 }
 
-/// G03 with the example's flow-controlled requesters sending to Chrome.
+/// F03 with the example's flow-controlled requesters sending to Chrome.
 async fn flow_multi_requester() -> Result<()> {
     let pairs = PAIRS.to_string();
     let env = [("FLOW_ROLE", "requester"), ("FLOW_PAIRS", pairs.as_str())];
-    let (mut ex, page, _chrome) = start("g03q", "data-channels-flow-control-multi", &env).await?;
+    let (mut ex, page, _chrome) = start("f03q", "data-channels-flow-control-multi", &env).await?;
     chrome_responds(&mut ex, &page, 8 << 20).await?;
     ex.wait_line(
         &format!("FINAL requester: the remote peer closed all {PAIRS} pairs"),
@@ -174,7 +174,7 @@ async fn flow_multi_requester() -> Result<()> {
     finish(ex, &page).await
 }
 
-/// G04 with the example counting what Chrome sends.
+/// F04 with the example counting what Chrome sends.
 async fn stress_responder() -> Result<()> {
     let pairs = PAIRS.to_string();
     let env = [
@@ -182,7 +182,7 @@ async fn stress_responder() -> Result<()> {
         ("STRESS_PAIRS", pairs.as_str()),
         ("STRESS_MB_PER_PAIR", "4"),
     ];
-    let (mut ex, page, _chrome) = start("g04r", "data-channels-stress-bench", &env).await?;
+    let (mut ex, page, _chrome) = start("f04r", "data-channels-stress-bench", &env).await?;
     chrome_requests(&mut ex, &page).await?;
     let at = ex
         .wait_line(&format!("STRESS pairs={PAIRS} mb_per_pair=4 "), 60)
@@ -197,7 +197,7 @@ async fn stress_responder() -> Result<()> {
     finish(ex, &page).await
 }
 
-/// G04 with the example's requesters sending to Chrome, with and without
+/// F04 with the example's requesters sending to Chrome, with and without
 /// their own flow control.
 async fn stress_requester(case: &str, naive: bool) -> Result<()> {
     let pairs = PAIRS.to_string();
@@ -224,16 +224,16 @@ async fn stress_requester(case: &str, naive: bool) -> Result<()> {
     finish(ex, &page).await
 }
 
-example_test!(g03_flow_multi_example_responds, 90, flow_multi_responder());
-example_test!(g03_flow_multi_example_requests, 90, flow_multi_requester());
-example_test!(g04_stress_example_responds, 90, stress_responder());
+example_test!(f03_flow_multi_example_responds, 90, flow_multi_responder());
+example_test!(f03_flow_multi_example_requests, 90, flow_multi_requester());
+example_test!(f04_stress_example_responds, 90, stress_responder());
 example_test!(
-    g04_stress_example_requests,
+    f04_stress_example_requests,
     90,
-    stress_requester("g04q", false)
+    stress_requester("f04q", false)
 );
 example_test!(
-    g04_stress_example_requests_naive,
+    f04_stress_example_requests_naive,
     90,
-    stress_requester("g04n", true)
+    stress_requester("f04n", true)
 );

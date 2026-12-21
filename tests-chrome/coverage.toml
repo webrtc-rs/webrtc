@@ -255,41 +255,41 @@ tests = [
     "adaptation::e03_file",
 ]
 
-[G01]
+[F01]
 target = "udp-mux"
 tests = [
-    "mux::g01_udp_mux",
+    "mux::f01_udp_mux",
 ]
 
-[G02]
+[F02]
 target = "tcp-mux"
 tests = [
-    "mux::g02_tcp_mux",
+    "mux::f02_tcp_mux",
 ]
 
-[G03]
+[F03]
 target = "data-channels-flow-control-multi"
 tests = [
-    "benches::g03_flow_multi_example_requests",
-    "benches::g03_flow_multi_example_responds",
+    "benches::f03_flow_multi_example_requests",
+    "benches::f03_flow_multi_example_responds",
 ]
 
-[G04]
+[F04]
 target = "data-channels-stress-bench"
 tests = [
-    "benches::g04_stress_example_requests",
-    "benches::g04_stress_example_requests_naive",
-    "benches::g04_stress_example_responds",
+    "benches::f04_stress_example_requests",
+    "benches::f04_stress_example_requests_naive",
+    "benches::f04_stress_example_responds",
 ]
 
-[G05]
+[F05]
 target = "simulcast_add_transceiver_from_kind"
 tests = [
-    "media_routing::g05_simulcast_add_transceiver_from_kind",
+    "media_routing::f05_simulcast_add_transceiver_from_kind",
 ]
 
-[G06]
+[F06]
 target = "custom-runtime"
 tests = [
-    "runtime::g06_custom_runtime",
+    "runtime::f06_custom_runtime",
 ]

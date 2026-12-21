@@ -215,7 +215,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: ["A", "B", "C", "D", "E", "G"]
+        group: ["A", "B", "C", "D", "E", "F"]
     steps:
       - uses: actions/checkout@v3
         with:

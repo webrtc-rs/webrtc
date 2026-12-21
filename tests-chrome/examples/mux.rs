@@ -1,4 +1,4 @@
-//! G01/G02 udp-mux and tcp-mux: several Chrome sessions share the one port
+//! F01/F02 udp-mux and tcp-mux: several Chrome sessions share the one port
 //! the example binds, each with its own data channel.
 use crate::{
     cdp::{Chrome, Page},
@@ -120,12 +120,12 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
 }
 
 example_test!(
-    g01_udp_mux,
+    f01_udp_mux,
     120,
-    mux("g01", "udp-mux", "udp", "Hello from the shared UDP port!")
+    mux("f01", "udp-mux", "udp", "Hello from the shared UDP port!")
 );
 example_test!(
-    g02_tcp_mux,
+    f02_tcp_mux,
     120,
-    mux("g02", "tcp-mux", "tcp", "Hello from the shared TCP port!")
+    mux("f02", "tcp-mux", "tcp", "Hello from the shared TCP port!")
 );

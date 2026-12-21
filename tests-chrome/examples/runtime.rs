@@ -1,4 +1,4 @@
-//! G06 custom-runtime: a peer connection on the example's own runtime,
+//! F06 custom-runtime: a peer connection on the example's own runtime,
 //! neither Tokio nor smol, answering Chrome and echoing its data channel.
 use crate::flows::{Input, js, local_offer, no_errors};
 use anyhow::{Result, ensure};
@@ -11,7 +11,7 @@ async fn custom_runtime() -> Result<()> {
         __dc.onmessage = e => window.__echo.push(e.data);
     "#;
     let mut s = local_offer(
-        "g06",
+        "f06",
         "custom-runtime",
         &["--answer"],
         Input::Stdin,
@@ -67,4 +67,4 @@ async fn custom_runtime() -> Result<()> {
     no_errors(&s.ex)
 }
 
-example_test!(g06_custom_runtime, 120, custom_runtime());
+example_test!(f06_custom_runtime, 120, custom_runtime());

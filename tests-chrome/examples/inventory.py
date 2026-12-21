@@ -9,7 +9,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[2]
 CARGO = ["cargo", "test", "-p", "webrtc", "--test", "chrome_examples", "--", "--ignored"]
-GROUPS = list("ABCDEG")
+GROUPS = list("ABCDEF")
 # Chrome cannot take the passive ICE-TCP role, so the active-offer binary is
 # covered only by running it against the passive-answer binary.
 PAIRS = {
