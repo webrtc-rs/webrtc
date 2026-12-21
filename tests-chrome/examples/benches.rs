@@ -17,12 +17,16 @@ const PAIRS: usize = 3;
 const PAGE: &str = r#"
     window.__peers = [];
     window.__got = [];
+    window.__pumps = [];
+    window.__go = false;
     window.__sender = dc => {
         const chunk = new Uint8Array(1024);
         dc.bufferedAmountLowThreshold = 512 * 1024;
         const pump = () => {
+            if (!window.__go) return;
             while (dc.readyState === "open" && dc.bufferedAmount < 1024 * 1024) dc.send(chunk);
         };
+        window.__pumps.push(pump);
         dc.onopen = pump;
         dc.onbufferedamountlow = pump;
     };
@@ -49,10 +53,10 @@ async fn chrome_requests(ex: &mut Example, page: &Page) -> Result<()> {
         let offer = page
             .run(&format!(
                 r#"
-                const pc = new RTCPeerConnection();
+                const pc = new RTCPeerConnection({{certificates: [window.__cert]}});
                 window.__peers[{n}] = pc;
                 __sender(pc.createDataChannel("data", {{ordered: false, maxRetransmits: 0}}));
-                await pc.setLocalDescription();
+                await pc.setLocalDescription(await pc.createOffer());
                 return (await gathered(pc)).toJSON();"#
             ))
             .await?;
@@ -64,6 +68,8 @@ async fn chrome_requests(ex: &mut Example, page: &Page) -> Result<()> {
         ))
         .await?;
     }
+    page.eval("window.__go = true; window.__pumps.forEach(p => p()); true")
+        .await?;
     page.wait(
         "window.__peers.every(pc => pc.connectionState === 'connected')",
         "every pair connected",
@@ -83,11 +89,11 @@ async fn chrome_responds(ex: &mut Example, page: &Page, goal: usize) -> Result<(
         let answer = page
             .run(&format!(
                 r#"
-                const pc = new RTCPeerConnection();
+                const pc = new RTCPeerConnection({{certificates: [window.__cert]}});
                 window.__peers[{n}] = pc;
                 __receiver(pc, {n});
                 await pc.setRemoteDescription({offer});
-                await pc.setLocalDescription();
+                await pc.setLocalDescription(await pc.createAnswer());
                 return (await gathered(pc)).toJSON();"#
             ))
             .await?;
@@ -114,6 +120,13 @@ async fn start(case: &str, example: &str, env: &[(&str, &str)]) -> Result<(Examp
     let ex = Example::spawn_env(example, &[], env).await?;
     let chrome = Chrome::launch(case, &[]).await?;
     let page = chrome.open_local(case, PAGE).await?;
+    // Pre-generate one DTLS certificate up front so later peer connections do
+    // not race Chrome's asynchronous certificate propagation under data-channel load.
+    page.run(
+        "window.__cert = await RTCPeerConnection.generateCertificate(\
+         {name: 'ECDSA', namedCurve: 'P-256'});",
+    )
+    .await?;
     Ok((ex, page, chrome))
 }
 
