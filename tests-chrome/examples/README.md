@@ -1,5 +1,7 @@
 # Testing the example binaries
 
+See [Integration Tests with Headless Chrome](../README.md) for the separate `chrome_integration` suite.
+
 The `chrome_examples` Cargo target exercises the 41 example binaries of the async `webrtc` crate in [examples](../../examples), with Google Chrome as the remote peer. Each case launches the executable Cargo reports, uses an isolated working directory and drives its CLI, page or signaling endpoint. [coverage.toml](../coverage.toml) maps each target to exact test names.
 
 The harness shares its Chrome driver, page helpers, media checks and test fixtures with the [rtc suite](../../rtc/tests-chrome/examples) through the pinned `rtc` submodule, so check out submodules first. Cases run with the default runtime (Tokio) and the default crypto provider (ring): they test the async public API, not the runtime or provider matrix.
