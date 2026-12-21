@@ -1065,7 +1065,19 @@ impl PeerConnectionRef {
     /// sees `closing` and skips.
     pub(crate) async fn end_event_streams(&self) {
         self.data_channel_events_tx.lock().await.clear();
-        self.track_remote_events_tx.lock().await.clear();
+        // Closing the connection ends every remote track (W3C webrtc-pc, "stop sending and
+        // receiving", which fires an event); the driver stops before it would relay the core's
+        // `OnClose`, so say it here. Best effort, as for the driver's own lifecycle sends.
+        for (evt_tx, _) in self
+            .track_remote_events_tx
+            .lock()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+        {
+            // overflow: DROPS — best effort on the way out; the stream ends either way.
+            let _ = evt_tx.try_send(TrackRemoteEvent::OnEnded);
+        }
         self.track_local_events_tx.lock().await.clear();
     }
 
