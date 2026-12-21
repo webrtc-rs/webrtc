@@ -97,12 +97,15 @@ impl RtpSender for RtpSenderImpl {
 
     async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()> {
         let pc = self.peer_connection()?;
-        let mut peer_connection = pc.core.lock().await;
-
-        peer_connection
-            .rtp_sender(self.id)
-            .ok_or(Error::ErrRTPSenderNotExisted)?
-            .replace_track(track.track().await)
+        // The transceiver owns the binding of the sender's track to the driver.
+        let transceiver = pc
+            .rtp_transceivers
+            .lock()
+            .await
+            .get(&self.id.into())
+            .cloned()
+            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
+        transceiver.replace_track(track).await
     }
 
     async fn set_streams(&self, streams: Vec<MediaStreamId>) -> Result<()> {

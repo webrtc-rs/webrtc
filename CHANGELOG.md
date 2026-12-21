@@ -133,6 +133,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `RtpSender::replace_track` binds the replacement track
+  ([#1006](https://github.com/webrtc-rs/webrtc/issues/1006)). The new track can write, and its
+  `TrackLocal::poll` receives the RTCP feedback about the sender; the replaced track is unbound, so
+  writing to it fails and its event stream ends. The replacement used to stay unbound, failing every
+  write with "track is not binding yet", while the old track kept sending. A replacement must have
+  the sender's RIDs and SSRCs, or leave the SSRCs unset to take the sender's: one that differs is
+  refused with `ErrRTPSenderNewTrackHasIncorrectEnvelope`, as it cannot be sent without
+  renegotiation.
+  `RtpSender::track` keeps returning the track the sender was created with. There is no
+  `replace_track(None)`; to stop sending, use `PeerConnection::remove_track`.
 - **Each relay candidate has its own local preference (RFC 8445 §5.1.2.1).** Every relay
   candidate took local preference 65535, so two TURN servers, or one reached from two local
   addresses, gave relay candidates of equal priority, which the RFC forbids. Each now takes the

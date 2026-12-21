@@ -113,7 +113,10 @@ pub trait RtpReceiver: crate::sealed::Sealed + Send + Sync + 'static {
 pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     /// Returns the unique ID of the RTP sender.
     fn id(&self) -> RTCRtpSenderId;
-    /// Returns the local track associated with this sender.
+    /// Returns the local track this sender was created with.
+    ///
+    /// It stays the same after [`replace_track`](RtpSender::replace_track): keep the track you
+    /// pass there to write to it and read its feedback.
     fn track(&self) -> &Arc<dyn TrackLocal>;
     /// Returns the capabilities of the sender for the given codec kind.
     async fn get_capabilities(&self, kind: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>>;
@@ -130,14 +133,59 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     ) -> Result<()>;
     /// Returns the current parameters configured for this sender.
     async fn get_parameters(&self) -> Result<RTCRtpSendParameters>;
-    /// Replaces the track currently being sent by this sender.
+    /// Replaces the track currently being sent by this sender, without renegotiation.
     ///
-    /// Does not trigger renegotiation when the new track is compatible with the negotiated
-    /// codec.
+    /// `track` is bound in place of the track it replaces: from then on `track` writes the
+    /// sender's media and its [`TrackLocal::poll`] receives the RTCP feedback about it, while the
+    /// replaced track is unbound, so writing to it fails and its event stream ends. The new
+    /// track goes out on the RTP streams already negotiated, so it must be of the same kind and
+    /// have the sender's RIDs, and each SSRC, RTX SSRC and FEC SSRC it sets must be the sender's;
+    /// one it leaves unset takes the sender's. The sender's media streams and `a=msid` do not
+    /// change, and [`track`](RtpSender::track) keeps returning the track the sender was created
+    /// with.
+    ///
+    /// # Replacing with no track
+    ///
+    /// There is no `replace_track(None)`: a sender always has a track. To stop sending, as W3C
+    /// `replaceTrack(null)` does, remove the sender with
+    /// [`PeerConnection::remove_track`](crate::peer_connection::PeerConnection::remove_track)
+    /// instead. That unbinds its track and changes the transceiver's direction to `recvonly` (or
+    /// `inactive`), which, unlike `replaceTrack(null)`, takes a renegotiation to reach the remote.
+    /// To send again later,
+    /// [`PeerConnection::add_track`](crate::peer_connection::PeerConnection::add_track) reuses
+    /// that transceiver for a track of the same kind, again followed by a renegotiation.
+    ///
+    /// ```no_run
+    /// # use std::sync::Arc;
+    /// # use webrtc::media_stream::track_local::TrackLocal;
+    /// # use webrtc::peer_connection::PeerConnection;
+    /// # use webrtc::rtp_transceiver::RtpSender;
+    /// # async fn example(
+    /// #     peer_connection: &impl PeerConnection,
+    /// #     sender: Arc<dyn RtpSender>,
+    /// #     track: Arc<dyn TrackLocal>,
+    /// # ) -> webrtc::error::Result<()> {
+    /// // Instead of `replaceTrack(null)`: stop sending, then renegotiate.
+    /// peer_connection.remove_track(&sender).await?;
+    /// let offer = peer_connection.create_offer(None).await?;
+    /// peer_connection.set_local_description(offer).await?;
+    /// // ... send the offer and apply the answer ...
+    ///
+    /// // To send again, add a track of the same kind and renegotiate.
+    /// let sender = peer_connection.add_track(track).await?;
+    /// let offer = peer_connection.create_offer(None).await?;
+    /// peer_connection.set_local_description(offer).await?;
+    /// # let _ = sender;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// # Errors
     ///
-    /// Also returns an error if the new track's kind differs from the current one.
+    /// Also returns `ErrRTPSenderNewTrackHasIncorrectKind` if the new track's kind differs from
+    /// the current one, and `ErrRTPSenderNewTrackHasIncorrectEnvelope` if its RIDs differ or it
+    /// sets another SSRC, RTX or FEC SSRC: it cannot be sent without renegotiation. The current
+    /// track then stays bound.
     async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()>;
     /// Sets the media streams associated with this sender's track.
     async fn set_streams(&self, streams: Vec<MediaStreamId>) -> Result<()>;
@@ -215,6 +263,9 @@ pub(crate) struct RtpTransceiverImpl {
     inner: Weak<PeerConnectionRef>,
 
     sender: Mutex<Option<Arc<dyn RtpSender>>>,
+    /// The local track bound to the driver for the sender: the sender's own track, or the one
+    /// [`RtpSender::replace_track`] last put in its place.
+    bound_track: Mutex<Option<Arc<dyn TrackLocal>>>,
     receiver: Mutex<Option<Arc<dyn RtpReceiver>>>,
 }
 
@@ -231,6 +282,7 @@ impl RtpTransceiverImpl {
             id,
             inner: Arc::downgrade(&inner),
             sender: Mutex::new(None),
+            bound_track: Mutex::new(None),
             receiver: Mutex::new(None),
         }
     }
@@ -250,40 +302,82 @@ impl RtpTransceiverImpl {
         }
 
         let mut sender = self.sender.lock().await;
+        let mut bound_track = self.bound_track.lock().await;
 
-        if let Some(old_sender) = sender.take() {
-            let track_id = old_sender.track().track_id().await;
-            pc.track_local_events_tx.lock().await.remove(&track_id);
-            old_sender.track().unbind().await;
+        sender.take();
+        if let Some(old_track) = bound_track.take() {
+            Self::unbind_track(&pc, &old_track).await;
         }
 
         if let Some(rtp_sender) = rtp_sender {
-            // Wire an event channel so RTCP feedback the remote sends about this track
-            // (Receiver Reports, PLI/FIR) can be read via `TrackLocal::poll`. The driver
-            // routes inbound RTCP tagged with this track id to `evt_tx`.
-            let track_id = rtp_sender.track().track_id().await;
-            let (evt_tx, evt_rx) = channel(DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY);
-            {
-                let mut track_locals = pc.track_local_events_tx.lock().await;
-                // Checked under the map's lock; see `PeerConnectionRef::end_event_streams`.
-                if !pc.is_closing() {
-                    track_locals.insert(track_id, evt_tx);
-                }
-            }
-            rtp_sender
-                .track()
-                .bind(
-                    TrackLocalContext {
-                        rtp_sender_id: self.id.into(),
-                        driver_event_tx: pc.driver_event_tx.clone(),
-                    },
-                    evt_rx,
-                )
-                .await;
+            let track = Arc::clone(rtp_sender.track());
+            self.bind_track(&pc, &track).await;
+            *bound_track = Some(track);
             *sender = Some(rtp_sender);
         }
 
         Ok(())
+    }
+
+    /// Sends `track` in place of the sender's current one (webrtc#1006): the core switches to it,
+    /// then the track it replaces is unbound and `track` is bound, so `track` can write and RTCP
+    /// feedback about the sender reaches it.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::ErrConnectionClosed`] once the owning connection is gone.
+    /// - [`Error::ErrRTPSenderNotExisted`] if the transceiver has no sender that can send.
+    /// - Whatever the core's `replace_track` fails with. Nothing changes in that case: the
+    ///   current track stays bound.
+    pub(crate) async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()> {
+        let pc = self.peer_connection()?;
+        let media_stream_track = track.track().await;
+        let mut bound_track = self.bound_track.lock().await;
+        {
+            let mut core = pc.core.lock().await;
+            core.rtp_sender(self.id.into())
+                .ok_or(Error::ErrRTPSenderNotExisted)?
+                .replace_track(media_stream_track)?;
+        }
+
+        if let Some(old_track) = bound_track.take() {
+            Self::unbind_track(&pc, &old_track).await;
+        }
+        self.bind_track(&pc, &track).await;
+        *bound_track = Some(track);
+        Ok(())
+    }
+
+    /// Wires `track` to the driver: an event channel so RTCP feedback the remote sends about it
+    /// (Receiver Reports, PLI/FIR) can be read via `TrackLocal::poll`, and the context it writes
+    /// through. The driver routes inbound RTCP tagged with the track's id to that channel.
+    async fn bind_track(&self, pc: &PeerConnectionRef, track: &Arc<dyn TrackLocal>) {
+        let track_id = track.track_id().await;
+        let (evt_tx, evt_rx) = channel(DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY);
+        {
+            let mut track_locals = pc.track_local_events_tx.lock().await;
+            // Checked under the map's lock; see `PeerConnectionRef::end_event_streams`.
+            if !pc.is_closing() {
+                track_locals.insert(track_id, evt_tx);
+            }
+        }
+        track
+            .bind(
+                TrackLocalContext {
+                    rtp_sender_id: self.id.into(),
+                    driver_event_tx: pc.driver_event_tx.clone(),
+                },
+                evt_rx,
+            )
+            .await;
+    }
+
+    /// Undoes [`bind_track`](Self::bind_track): the track can no longer write, and its event
+    /// stream ends.
+    async fn unbind_track(pc: &PeerConnectionRef, track: &Arc<dyn TrackLocal>) {
+        let track_id = track.track_id().await;
+        pc.track_local_events_tx.lock().await.remove(&track_id);
+        track.unbind().await;
     }
 
     pub(crate) async fn set_receiver(&self, rtp_receiver: Option<Arc<dyn RtpReceiver>>) {
