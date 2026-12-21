@@ -3,6 +3,8 @@
 
 use anyhow::Result;
 use rtc::ice::mdns::MulticastDnsMode;
+use rtc::shared::ifaces::ifaces;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
@@ -172,9 +174,24 @@ fn an_invalid_mapping_fails_construction() {
     })
 }
 
+/// Whether a `0.0.0.0` bind has an interface to expand into on this machine.
+fn has_usable_ipv4_interface() -> bool {
+    ifaces()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| interface.addr.map(|addr| addr.ip()))
+        .any(|ip| {
+            matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_link_local())
+        })
+}
+
 /// Reproduce #985 with the wildcard bind used by the reporter.
 #[test]
 fn wildcard_mapping_replaces_every_ipv4_host() -> Result<()> {
+    if !has_usable_ipv4_interface() {
+        eprintln!("skipping: no usable IPv4 interface on this host");
+        return Ok(());
+    }
     block_on(async {
         let (candidates, sdp) =
             gather("0.0.0.0:0", mapping(EXTERNAL_IP, RTCIceCandidateType::Host)).await?;
