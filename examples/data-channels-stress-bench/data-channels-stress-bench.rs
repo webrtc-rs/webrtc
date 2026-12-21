@@ -20,6 +20,11 @@
 //! * `STRESS_DRAIN_CHECK=1` — after the transfer, poll each channel's
 //!   `outstanding_bytes()` and print it, verifying the send counter drains to ~0
 //!   (conservation, including `max_retransmits: 0` abandonment).
+//! * `STRESS_ROLE=requester` or `STRESS_ROLE=responder` — run only that side of every
+//!   pair, so a remote peer such as a browser takes the other. Each pair's SDP is
+//!   exchanged as one base64 line: the requester prints an offer and reads an answer,
+//!   the responder reads an offer and prints an answer. A requester runs until the
+//!   remote peer closes every channel.
 //!
 //! ## A/B'ing the send-buffer limit
 //! `STRESS_SEND_BUFFER_LIMIT` sets the per-channel send-buffer limit in bytes (`0` or
@@ -45,7 +50,9 @@ use webrtc::peer_connection::{
     MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, Registry,
     register_default_interceptors,
 };
-use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCSessionDescription,
+};
 use webrtc::runtime::{Runtime, Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -156,23 +163,65 @@ impl PeerConnectionEventHandler for ResponderHandler {
 
 // ── Pair setup ────────────────────────────────────────────────────────────────
 
-async fn build_pc(
+/// Which side of every pair this process runs.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Both,
+    Requester,
+    Responder,
+}
+
+fn role(var: &str) -> anyhow::Result<Role> {
+    match std::env::var(var).as_deref() {
+        Err(_) => Ok(Role::Both),
+        Ok("requester") => Ok(Role::Requester),
+        Ok("responder") => Ok(Role::Responder),
+        Ok(other) => anyhow::bail!("{var}={other}: expected requester or responder"),
+    }
+}
+
+/// Print a local description as one base64 line.
+fn print_description(desc: &RTCSessionDescription) -> anyhow::Result<()> {
+    println!("{}", signal::encode(&serde_json::to_string(desc)?));
+    Ok(())
+}
+
+/// Read a base64 remote description from stdin.
+fn read_description() -> anyhow::Result<RTCSessionDescription> {
+    let line = signal::must_read_stdin()?;
+    Ok(serde_json::from_str(&signal::decode(&line)?)?)
+}
+
+/// What every pair shares.
+#[derive(Clone)]
+struct Bench {
     runtime: Arc<dyn Runtime>,
-    dedicated_reactor: bool,
+    dedicated: bool,
+    /// Loopback for in-process pairs; every interface when the other side is remote.
+    udp_addr: &'static str,
+    target: usize,
+    received_total: Arc<AtomicUsize>,
+    done_tx: Sender<()>,
+    /// One message per send loop when it ends.
+    ended_tx: Sender<()>,
+}
+
+async fn build_pc(
+    bench: &Bench,
     handler: Arc<dyn PeerConnectionEventHandler>,
 ) -> anyhow::Result<Arc<dyn PeerConnection>> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
-    let dedicated_reactor_pool_size = if dedicated_reactor { 1 } else { 0 };
+    let dedicated_reactor_pool_size = if bench.dedicated { 1 } else { 0 };
 
     let mut builder = PeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(media)
         .with_interceptor_registry(registry)
         .with_handler(handler)
-        .with_runtime(runtime.clone())
-        .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+        .with_runtime(bench.runtime.clone())
+        .with_udp_addrs(vec![bench.udp_addr.to_string()])
         .with_dedicated_reactor_pool_size(dedicated_reactor_pool_size);
     // A/B knob for the send-buffer cap: `STRESS_SEND_BUFFER_LIMIT` (bytes; `0` = unbounded).
     // Unset ⇒ the library default (16 MiB). This is what toggles the two arms of the bench.
@@ -185,22 +234,18 @@ async fn build_pc(
     Ok(Arc::new(pc) as Arc<dyn PeerConnection>)
 }
 
-/// Build + connect one pair; spawn its flow-controlled send loop and receive-count
-/// loop. Returns both peer connections so the caller keeps them alive.
-async fn run_pair(
-    runtime: Arc<dyn Runtime>,
-    dedicated: bool,
-    target: usize,
-    received_total: Arc<AtomicUsize>,
-    done_tx: Sender<()>,
-) -> anyhow::Result<([Arc<dyn PeerConnection>; 2], Arc<dyn DataChannel>)> {
-    let stop = Arc::new(AtomicBool::new(false));
-
-    // Requester
+/// Build the requester and spawn its send loop. Returns it with its channel and offer.
+async fn start_requester(
+    bench: &Bench,
+    stop: Arc<AtomicBool>,
+) -> anyhow::Result<(
+    Arc<dyn PeerConnection>,
+    Arc<dyn DataChannel>,
+    RTCSessionDescription,
+)> {
     let (req_gather_tx, mut req_gather_rx) = channel::<()>(1);
     let requester = build_pc(
-        runtime.clone(),
-        dedicated,
+        bench,
         Arc::new(GatherHandler {
             gather_tx: req_gather_tx,
         }),
@@ -232,8 +277,8 @@ async fn run_pair(
     //    send the same total work, so peak RSS isolates the queue bound.
     let naive = std::env::var("STRESS_NAIVE_SENDER").is_ok();
     {
-        let stop = stop.clone();
-        runtime.spawn(Box::pin(async move {
+        let ended_tx = bench.ended_tx.clone();
+        bench.runtime.spawn(Box::pin(async move {
             let buf = BytesMut::from(vec![0u8; CHUNK].as_slice());
             let mut dc_open = false;
             let mut paused = false;
@@ -284,6 +329,7 @@ async fn run_pair(
                     }
                 }
             }
+            let _ = ended_tx.try_send(());
         }));
     }
 
@@ -294,24 +340,30 @@ async fn run_pair(
         .local_description()
         .await
         .ok_or_else(|| anyhow::anyhow!("requester has no local description"))?;
+    Ok((requester, dc_handle, offer_sdp))
+}
 
-    // Responder
+/// Build the counting responder for `offer`. Returns it with its answer.
+async fn start_responder(
+    bench: &Bench,
+    stop: Arc<AtomicBool>,
+    offer: RTCSessionDescription,
+) -> anyhow::Result<(Arc<dyn PeerConnection>, RTCSessionDescription)> {
     let (resp_gather_tx, mut resp_gather_rx) = channel::<()>(1);
     let responder = build_pc(
-        runtime.clone(),
-        dedicated,
+        bench,
         Arc::new(ResponderHandler {
-            runtime: runtime.clone(),
+            runtime: bench.runtime.clone(),
             gather_tx: resp_gather_tx,
-            target,
-            received_total,
+            target: bench.target,
+            received_total: bench.received_total.clone(),
             stop,
-            done_tx,
+            done_tx: bench.done_tx.clone(),
         }),
     )
     .await?;
 
-    responder.set_remote_description(offer_sdp).await?;
+    responder.set_remote_description(offer).await?;
     let answer = responder.create_answer(None).await?;
     responder.set_local_description(answer).await?;
     resp_gather_rx.recv().await;
@@ -319,9 +371,38 @@ async fn run_pair(
         .local_description()
         .await
         .ok_or_else(|| anyhow::anyhow!("responder has no local description"))?;
-    requester.set_remote_description(answer_sdp).await?;
+    Ok((responder, answer_sdp))
+}
 
-    Ok(([requester, responder], dc_handle))
+/// Build + connect one pair, or the side of it `role` names; spawn its flow-controlled send
+/// loop and receive-count loop. Returns the peer connections so the caller keeps them alive,
+/// and the sending channel if this process sends.
+async fn run_pair(
+    bench: &Bench,
+    role: Role,
+) -> anyhow::Result<(Vec<Arc<dyn PeerConnection>>, Option<Arc<dyn DataChannel>>)> {
+    let stop = Arc::new(AtomicBool::new(false));
+    Ok(match role {
+        Role::Both => {
+            let (requester, dc, offer) = start_requester(bench, stop.clone()).await?;
+            let (responder, answer) = start_responder(bench, stop, offer).await?;
+            requester.set_remote_description(answer).await?;
+            (vec![requester, responder], Some(dc))
+        }
+        Role::Requester => {
+            let (requester, dc, offer) = start_requester(bench, stop).await?;
+            print_description(&offer)?;
+            requester
+                .set_remote_description(read_description()?)
+                .await?;
+            (vec![requester], Some(dc))
+        }
+        Role::Responder => {
+            let (responder, answer) = start_responder(bench, stop, read_description()?).await?;
+            print_description(&answer)?;
+            (vec![responder], None)
+        }
+    })
 }
 
 fn main() -> anyhow::Result<()> {
@@ -336,9 +417,24 @@ async fn async_main() -> anyhow::Result<()> {
         .unwrap_or(true);
     let target = mb_per_pair * 1024 * 1024;
 
-    let runtime = runtime();
+    let role = role("STRESS_ROLE")?;
+
     let received_total = Arc::new(AtomicUsize::new(0));
     let (done_tx, mut done_rx) = channel::<()>(pairs.max(1));
+    let (ended_tx, mut ended_rx) = channel::<()>(pairs.max(1));
+    let bench = Bench {
+        runtime: runtime(),
+        dedicated,
+        udp_addr: if role == Role::Both {
+            "127.0.0.1:0"
+        } else {
+            "0.0.0.0:0"
+        },
+        target,
+        received_total: received_total.clone(),
+        done_tx,
+        ended_tx,
+    };
 
     let start = Instant::now();
 
@@ -346,17 +442,23 @@ async fn async_main() -> anyhow::Result<()> {
     let mut held: Vec<Arc<dyn PeerConnection>> = Vec::with_capacity(pairs * 2);
     let mut senders: Vec<Arc<dyn DataChannel>> = Vec::with_capacity(pairs);
     for _ in 0..pairs {
-        let ([a, b], dc) = run_pair(
-            runtime.clone(),
-            dedicated,
-            target,
-            received_total.clone(),
-            done_tx.clone(),
-        )
-        .await?;
-        held.push(a);
-        held.push(b);
-        senders.push(dc);
+        let (peers, dc) = run_pair(&bench, role).await?;
+        held.extend(peers);
+        senders.extend(dc);
+    }
+
+    if role == Role::Requester {
+        // The remote peer counts; it ends each pair by closing its channel.
+        for _ in 0..pairs {
+            ended_rx.recv().await;
+        }
+        let secs = start.elapsed().as_secs_f64();
+        eprintln!(
+            "STRESS requester pairs={pairs} mb_per_pair={mb_per_pair} dedicated={dedicated} \
+             secs={secs:.3}: the remote peer closed every channel"
+        );
+        drop(held);
+        return Ok(());
     }
 
     // Wait for every pair to receive its full target.
