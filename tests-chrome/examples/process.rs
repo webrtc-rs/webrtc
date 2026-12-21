@@ -98,13 +98,27 @@ impl Example {
         Self::spawn_in(name, args, dir).await
     }
 
+    /// Start the example from a fresh working directory with extra
+    /// environment variables, for examples configured through them.
+    pub async fn spawn_env(name: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Self> {
+        let dir = std::env::temp_dir().join(format!("webrtc-run-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&dir)?;
+        Self::start(name, args, env, dir).await
+    }
+
     /// Start the example in `dir`, which is removed when the example is dropped.
     pub async fn spawn_in(name: &str, args: &[&str], dir: PathBuf) -> Result<Self> {
+        Self::start(name, args, &[], dir).await
+    }
+
+    async fn start(name: &str, args: &[&str], env: &[(&str, &str)], dir: PathBuf) -> Result<Self> {
         let exe = build(name).await?;
-        eprintln!("running {name} {}", args.join(" "));
+        let shown: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        eprintln!("running {} {name} {}", shown.join(" "), args.join(" "));
         let mut child = Command::new(&exe)
             // Readiness and application assertions depend on the example's default log level.
             .env_remove("RUST_LOG")
+            .envs(env.iter().copied())
             .args(args)
             .current_dir(&dir)
             .stdin(Stdio::piped())
