@@ -139,9 +139,10 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     /// sender's media and its [`TrackLocal::poll`] receives the RTCP feedback about it, while the
     /// replaced track is unbound, so writing to it fails and its event stream ends. The new
     /// track goes out on the RTP streams already negotiated, so it must be of the same kind and
-    /// carry the same SSRCs, RTX and FEC SSRCs and RIDs as the current one. The sender's media
-    /// streams and `a=msid` do not change, and [`track`](RtpSender::track) keeps returning the
-    /// track the sender was created with.
+    /// have the sender's RIDs, and each SSRC, RTX SSRC and FEC SSRC it sets must be the sender's;
+    /// one it leaves unset takes the sender's. The sender's media streams and `a=msid` do not
+    /// change, and [`track`](RtpSender::track) keeps returning the track the sender was created
+    /// with.
     ///
     /// # Replacing with no track
     ///
@@ -182,9 +183,9 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     /// # Errors
     ///
     /// Also returns `ErrRTPSenderNewTrackHasIncorrectKind` if the new track's kind differs from
-    /// the current one, and `ErrRTPSenderNewTrackHasIncorrectEnvelope` if its SSRCs, RTX or FEC
-    /// SSRCs, or RIDs differ: it cannot be sent without renegotiation. The current track then
-    /// stays bound.
+    /// the current one, and `ErrRTPSenderNewTrackHasIncorrectEnvelope` if its RIDs differ or it
+    /// sets another SSRC, RTX or FEC SSRC: it cannot be sent without renegotiation. The current
+    /// track then stays bound.
     async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()>;
     /// Sets the media streams associated with this sender's track.
     async fn set_streams(&self, streams: Vec<MediaStreamId>) -> Result<()>;

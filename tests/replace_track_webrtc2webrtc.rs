@@ -16,7 +16,9 @@ use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
     Registry, register_default_interceptors,
 };
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_VP8, MediaEngine};
+use rtc::peer_connection::configuration::media_engine::{
+    MIME_TYPE_RTX, MIME_TYPE_VP8, MediaEngine,
+};
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
@@ -199,6 +201,22 @@ async fn build_peer(
             RtpCodecKind::Video,
         )
         .expect("register VP8");
+    // With RTX the sender mints an RTX SSRC the tracks do not name, as with the default codecs.
+    media_engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: RTCRtpCodec {
+                    mime_type: MIME_TYPE_RTX.to_owned(),
+                    clock_rate: 90000,
+                    channels: 0,
+                    sdp_fmtp_line: "apt=96".to_owned(),
+                    rtcp_feedback: vec![],
+                },
+                payload_type: 97,
+            },
+            RtpCodecKind::Video,
+        )
+        .expect("register RTX");
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .expect("default interceptors")
         .with(Slot::from(14_000), DeliverAllRtcp::default());
