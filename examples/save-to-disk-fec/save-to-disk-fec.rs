@@ -282,7 +282,10 @@ impl PeerConnectionEventHandler for Handler {
         // differently. That is the point.
         let video_writer = Arc::clone(&self.video_writer);
         self.runtime.spawn(Box::pin(async move {
-            while let Some(TrackRemoteEvent::OnRtpPacket(packet)) = track.poll().await {
+            while let Some(evt) = track.poll().await {
+                let TrackRemoteEvent::OnRtpPacket(packet) = evt else {
+                    continue;
+                };
                 let mut guard = video_writer.lock().unwrap();
                 if let Some(ref mut writer) = *guard
                     && let Err(err) = writer.write_rtp(&packet)
