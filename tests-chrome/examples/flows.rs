@@ -52,9 +52,14 @@ pub async fn start_with_offer(
 /// pinned rtc revision.
 pub async fn open_demo(chrome: &Chrome, example: &str, init: &str) -> Result<Page> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Examples whose README sends the reader to another example's page.
+    let demo = match example {
+        "simulcast_add_transceiver_from_kind" => "simulcast",
+        other => other,
+    };
     let src = [root.join("examples"), root.join("rtc/examples")]
         .into_iter()
-        .map(|d| d.join(example).join("jsfiddle"))
+        .map(|d| d.join(demo).join("jsfiddle"))
         .find(|d| d.join("demo.html").exists())
         .with_context(|| format!("no jsfiddle demo for {example}"))?;
     let read = |f: &str| std::fs::read_to_string(src.join(f));

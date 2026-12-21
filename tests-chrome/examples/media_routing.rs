@@ -1316,7 +1316,7 @@ async fn layers(page: &Page) -> Result<Value> {
             if (x.type === "outbound-rtp" && x.rid)
                 out[x.rid] = {ssrc: x.ssrc, width: x.frameWidth, active: x.active, frames: x.framesEncoded};
             if (x.type === "inbound-rtp" && x.kind === "video") {
-                const rid = (window.__streamOf[x.trackIdentifier] || "").replace("webrtc-rs_", "");
+                const rid = window.__layer(x);
                 back[rid] = {width: x.frameWidth, decoded: x.framesDecoded || 0, ssrc: x.ssrc};
             }
         }
@@ -1326,12 +1326,33 @@ async fn layers(page: &Page) -> Result<Value> {
     .await
 }
 
-/// D08 simulcast through its demo page.
-async fn simulcast() -> Result<()> {
-    let init = "window.__streamOf = {}; addEventListener('DOMContentLoaded', () => \
-                window.__pcs[0].addEventListener('track', e => \
-                window.__streamOf[e.track.id] = e.streams[0] && e.streams[0].id));";
-    let s = fiddle_offer("d08", "simulcast", &[], Input::Stdin, init).await?;
+/// How the page tells which layer came back on an inbound stream `x`.
+#[derive(Clone, Copy)]
+enum Layer {
+    /// simulcast labels each returned layer's stream `webrtc-rs_<rid>`.
+    ByStream,
+    /// simulcast_add_transceiver_from_kind sends the layers from transceivers
+    /// without streams, added in q, h, f order after the receiving one, so
+    /// they answer the demo page's three receive m-lines in that order.
+    ByMid,
+}
+
+/// D08 simulcast and G05 simulcast_add_transceiver_from_kind through the
+/// simulcast demo page.
+async fn simulcast(case: &str, example: &str, layer: Layer) -> Result<()> {
+    let layer_of = match layer {
+        Layer::ByStream => {
+            "x => (window.__streamOf[x.trackIdentifier] || '').replace('webrtc-rs_', '')"
+        }
+        Layer::ByMid => "x => ({'1': 'q', '2': 'h', '3': 'f'})[x.mid] || ''",
+    };
+    let init = format!(
+        "window.__streamOf = {{}}; window.__layer = {layer_of}; \
+         addEventListener('DOMContentLoaded', () => \
+         window.__pcs[0].addEventListener('track', e => \
+         window.__streamOf[e.track.id] = e.streams[0] && e.streams[0].id));"
+    );
+    let s = fiddle_offer(case, example, &[], Input::Stdin, &init).await?;
     let offer = s.offer["sdp"].as_str().unwrap_or("");
     let answer = s.answer["sdp"].as_str().unwrap_or("");
     ensure!(
@@ -1424,7 +1445,7 @@ async fn simulcast() -> Result<()> {
     s.page
         .wait(
             &format!(
-                "__stats('inbound-rtp').then(s => s.some(x => window.__streamOf[x.trackIdentifier] === 'webrtc-rs_h' && x.framesDecoded > {resumed}))"
+                "__stats('inbound-rtp').then(s => s.some(x => window.__layer(x) === 'h' && x.framesDecoded > {resumed}))"
             ),
             "the resumed layer decoding",
             15,
@@ -1433,4 +1454,13 @@ async fn simulcast() -> Result<()> {
     s.finish(&[]).await
 }
 
-example_test!(d08_simulcast, 90, simulcast());
+example_test!(
+    d08_simulcast,
+    90,
+    simulcast("d08", "simulcast", Layer::ByStream)
+);
+example_test!(
+    g05_simulcast_add_transceiver_from_kind,
+    90,
+    simulcast("g05", "simulcast_add_transceiver_from_kind", Layer::ByMid)
+);
