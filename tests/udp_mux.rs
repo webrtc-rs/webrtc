@@ -867,3 +867,35 @@ fn mux_rejects_remote_restart_before_mutating_a_partially_pinned_session() {
     })
     .unwrap();
 }
+
+#[test]
+fn test_udp_mux_honors_interface_filter() {
+    block_on(async {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+
+        struct NoopHandler;
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for NoopHandler {}
+
+        let result = PeerConnectionBuilder::<String>::new()
+            .with_handler(Arc::new(NoopHandler))
+            .with_runtime(runtime())
+            .with_setting_engine(
+                rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder::new()
+                    .with_interface_filter(|_| false)
+                    .build(),
+            )
+            .with_udp_mux(mux.clone())
+            .build()
+            .await;
+
+        assert!(
+            result.is_err(),
+            "excluded mux must not count as a transport"
+        );
+        mux.close();
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}

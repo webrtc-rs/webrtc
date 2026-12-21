@@ -75,7 +75,7 @@ use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtc::ice::candidate::Candidate;
 use rtc::ice::tcp_type::TcpType;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
-use rtc::peer_connection::configuration::setting_engine::MulticastDNS;
+use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
 use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
@@ -283,8 +283,15 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// candidates — a wildcard socket's local address is `0.0.0.0`, which no peer can dial — and
     /// what lets an ICE restart after a network handover pick up the interfaces the device has
     /// *now* rather than the ones it had when the connection was built. Pass a concrete address
-    /// to bind exactly one interface. If no usable interface exists, the wildcard is bound as
-    /// given, so the connection can still come up over a relay.
+    /// to bind exactly one address. Without filters, if no usable interface exists,
+    /// the wildcard is bound as given so the connection can still use a relay.
+    ///
+    /// The setting engine's IP and interface filters apply to wildcard, explicit
+    /// and DNS-resolved addresses on each bind. A name filter requires a matching
+    /// local interface. With either filter set, an empty selection never falls
+    /// back to an unrestricted wildcard. Building fails if no transport remains.
+    /// For shared muxes the filters restrict candidate addresses per connection.
+    /// They cannot change an existing listener or the OS routing table.
     ///
     /// Port `0` picks an ephemeral port per socket, freshly on every rebind.
     pub fn with_udp_addrs(mut self, udp_addrs: Vec<A>) -> Self {
@@ -453,6 +460,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         let udp_mux = self.udp_mux;
         let tcp_mux = self.tcp_mux;
 
+        let filters = self.setting_engine.ice_candidate_filters().clone();
         let mdns = self.setting_engine.multicast_dns().clone();
         let turn_allocation_refresh_interval_cap =
             self.setting_engine.turn_allocation_refresh_interval_cap();
@@ -486,6 +494,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             self.handler
                 .ok_or_else(|| std::io::Error::other("no event handler found"))?,
             mdns,
+            filters,
             discard_local_candidates_during_ice_restart,
             self.udp_addrs,
             self.tcp_addrs,
@@ -1124,6 +1133,7 @@ impl PeerConnectionImpl {
         runtime: Arc<dyn Runtime>,
         handler: Arc<dyn PeerConnectionEventHandler>,
         mdns: MulticastDNS,
+        filters: IceCandidateFilters,
         discard_local_candidates_during_ice_restart: bool,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
@@ -1195,6 +1205,7 @@ impl PeerConnectionImpl {
                 tcp_mux,
                 mux_pinned_credentials,
                 mdns,
+                filters,
                 ice_servers,
                 ice_gather_policy,
                 crypto_provider,
