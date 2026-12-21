@@ -37,5 +37,6 @@ mod adaptation;
 mod data_channels;
 mod ice;
 mod media_routing;
+mod mux;
 mod playback_recording;
 mod recovery;
