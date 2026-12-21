@@ -443,6 +443,12 @@ pub trait AsyncTcpListener: Send + Sync + Debug + 'static {
 
 /// Abstract implementation of a TCP stream for runtime independence.
 pub trait AsyncTcpStream: Send + Sync + Debug + 'static {
+    /// Inspect the owned socket directly in runtime conformance tests.
+    #[cfg(test)]
+    fn tcp_nodelay(&self) -> io::Result<bool> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
     /// Read bytes from the stream.
     fn read<'a, 'b>(
         &'a self,
@@ -640,6 +646,75 @@ mod default_impl_tests {
             })
             .is_none(),
             "pending socket yields None instead of parking"
+        );
+    }
+}
+
+/// Nagle has to be off on every stream a runtime makes, connected or accepted: ICE-TCP and
+/// TURN-over-TCP put each packet in its own small write, and Nagle would hold one back until the
+/// previous one is acknowledged.
+#[cfg(all(test, any(feature = "runtime-smol", feature = "runtime-tokio")))]
+mod nodelay_tests {
+    use super::*;
+
+    /// Nagle on the stream `runtime.connect_tcp` opens.
+    async fn connected_nodelay(runtime: &dyn Runtime) -> Option<bool> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let addr = listener.local_addr().expect("its address");
+        let stream = runtime.connect_tcp(addr).await.expect("the connection");
+        stream.tcp_nodelay().ok()
+    }
+
+    /// Nagle on the stream a listener wrapped by `runtime` accepts.
+    async fn accepted_nodelay(runtime: &dyn Runtime) -> Option<bool> {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listener");
+        let listen_addr = std_listener.local_addr().expect("its address");
+        std_listener.set_nonblocking(true).expect("non-blocking");
+        let listener = runtime
+            .wrap_tcp_listener(std_listener)
+            .expect("the runtime wraps it");
+        let client = std::net::TcpStream::connect(listen_addr).expect("a connection");
+        let (stream, from) = listener.accept().await.expect("the accepted stream");
+        assert_eq!(from, client.local_addr().unwrap());
+        stream.tcp_nodelay().ok()
+    }
+
+    #[cfg(feature = "runtime-tokio")]
+    fn on_tokio<T>(future: impl Future<Output = T>) -> T {
+        ::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a tokio runtime")
+            .block_on(future)
+    }
+
+    #[cfg(feature = "runtime-tokio")]
+    #[test]
+    fn tokio_streams_have_nagle_off() {
+        assert_eq!(
+            on_tokio(connected_nodelay(&TokioRuntime)),
+            Some(true),
+            "connected"
+        );
+        assert_eq!(
+            on_tokio(accepted_nodelay(&TokioRuntime)),
+            Some(true),
+            "accepted"
+        );
+    }
+
+    #[cfg(feature = "runtime-smol")]
+    #[test]
+    fn smol_streams_have_nagle_off() {
+        assert_eq!(
+            ::smol::block_on(connected_nodelay(&SmolRuntime)),
+            Some(true),
+            "connected"
+        );
+        assert_eq!(
+            ::smol::block_on(accepted_nodelay(&SmolRuntime)),
+            Some(true),
+            "accepted"
         );
     }
 }

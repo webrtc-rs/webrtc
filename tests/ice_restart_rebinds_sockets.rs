@@ -575,9 +575,14 @@ async fn ice_restart_rebinds_udp_and_tcp() -> Result<()> {
             connected_tx: a_conn_tx,
         }))
         .with_runtime(runtime.clone())
-        .with_setting_engine(setting_engine())
-        .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
-        .with_tcp_addrs(vec!["127.0.0.1:0".to_string()])
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_discard_local_candidates_during_ice_restart(true)
+                .with_ip_filter(|ip| ip.is_loopback())
+                .build(),
+        )
+        .with_udp_addrs(vec!["127.0.0.1:0".to_string(), "0.0.0.0:0".to_string()])
+        .with_tcp_addrs(vec!["127.0.0.1:0".to_string(), "0.0.0.0:0".to_string()])
         .build()
         .await?;
 
@@ -643,6 +648,10 @@ async fn ice_restart_rebinds_udp_and_tcp() -> Result<()> {
     let b_udp_after = udp_socket_ports(&pc_b).await?;
     let a_tcp_after = tcp_listener_ports(&pc_a).await?;
     let b_tcp_after = tcp_listener_ports(&pc_b).await?;
+    // Only the explicit loopback binds survive on the offerer in either generation.
+    for ports in [&a_udp_before, &a_udp_after, &a_tcp_before, &a_tcp_after] {
+        assert_eq!(ports.len(), 1);
+    }
     assert!(
         a_udp_before.is_disjoint(&a_udp_after),
         "offerer: UDP sockets replaced, before={a_udp_before:?} after={a_udp_after:?}"
@@ -810,4 +819,35 @@ fn test_ice_restart_rebinds_udp_sockets_when_enabled() {
 #[test]
 fn test_ice_restart_reuses_sockets_by_default() {
     block_on(ice_restart_rebinds(false)).unwrap();
+}
+
+#[test]
+fn filters_reject_all_transports_before_gathering() {
+    block_on(async {
+        struct NoopHandler;
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for NoopHandler {}
+
+        for address in ["127.0.0.1:0", "0.0.0.0:0"] {
+            for settings in [
+                SettingEngineBuilder::new()
+                    .with_ip_filter(|_| false)
+                    .build(),
+                SettingEngineBuilder::new()
+                    .with_interface_filter(|_| false)
+                    .build(),
+            ] {
+                let result = PeerConnectionBuilder::new()
+                    .with_handler(Arc::new(NoopHandler))
+                    .with_runtime(runtime())
+                    .with_setting_engine(settings)
+                    .with_udp_addrs(vec![address.to_string()])
+                    .with_tcp_addrs(vec![address.to_string()])
+                    .build()
+                    .await;
+                let err = result.err().expect("no permitted UDP or TCP bind");
+                assert!(err.to_string().contains("no udp_sockets"), "{err}");
+            }
+        }
+    });
 }

@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtc::shared::turn_framing::TurnStreamDecoder;
 use rtc::stun::attributes::{ATTR_NONCE, ATTR_REALM, ATTR_USERNAME};
 use rtc::stun::error_code::CODE_UNAUTHORIZED;
 use rtc::stun::integrity::MessageIntegrity;
@@ -32,7 +33,9 @@ use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy,
 };
-use webrtc::runtime::{AsyncUdpSocket, Mutex, Receiver, Sender, channel};
+use webrtc::runtime::{
+    AsyncTcpListener, AsyncTcpStream, AsyncUdpSocket, Mutex, Receiver, Runtime, Sender, channel,
+};
 
 mod common;
 use common::{block_on, runtime, sleep, timeout};
@@ -48,6 +51,8 @@ const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 struct Counts {
     allocations: AtomicUsize,
     releases: AtomicUsize,
+    /// TCP connections the client has closed (TCP mock only).
+    closes: AtomicUsize,
 }
 
 /// Signs a response with the long-term credentials of the request, as TURN servers have to.
@@ -68,6 +73,62 @@ fn sign_turn_response(response: &mut StunMessage, request: &StunMessage, passwor
     .expect("failed to sign TURN response");
 }
 
+/// The mock server's answer to one request: every authenticated Allocate is granted, and a
+/// Refresh(LIFETIME=0) is counted as a release. `None` for anything it does not answer.
+fn answer(msg: &StunMessage, relay_addr: SocketAddr, counts: &Counts) -> Option<StunMessage> {
+    let mut response = StunMessage::new();
+    let built = match msg.typ.method {
+        METHOD_ALLOCATE if msg.get(ATTR_NONCE).is_err() => response.build(&[
+            Box::new(msg.transaction_id),
+            Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+            Box::new(CODE_UNAUTHORIZED),
+            Box::new(Realm::new(ATTR_REALM, "webrtc.rs".to_owned())),
+            Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
+        ]),
+        METHOD_ALLOCATE => {
+            counts.allocations.fetch_add(1, Ordering::SeqCst);
+            response.build(&[
+                Box::new(msg.transaction_id),
+                Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
+                Box::new(RelayedAddress {
+                    ip: relay_addr.ip(),
+                    port: relay_addr.port(),
+                }),
+                Box::new(Lifetime(Duration::from_secs(600))),
+            ])
+        }
+        METHOD_REFRESH => {
+            let mut lifetime = Lifetime::default();
+            let release = lifetime.get_from(&msg).is_ok() && lifetime.0.is_zero();
+            if release {
+                counts.releases.fetch_add(1, Ordering::SeqCst);
+            }
+            response.build(&[
+                Box::new(msg.transaction_id),
+                Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
+                Box::new(Lifetime(if release {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(600)
+                })),
+            ])
+        }
+        METHOD_CREATE_PERMISSION => response.build(&[
+            Box::new(msg.transaction_id),
+            Box::new(MessageType::new(
+                METHOD_CREATE_PERMISSION,
+                CLASS_SUCCESS_RESPONSE,
+            )),
+        ]),
+        _ => return None,
+    };
+    built.ok()?;
+    if response.typ.class == CLASS_SUCCESS_RESPONSE {
+        sign_turn_response(&mut response, msg, "pass");
+    }
+    Some(response)
+}
+
 /// A TURN server that grants every authenticated Allocate and counts Refresh(LIFETIME=0).
 async fn run_mock_turn_server(
     socket: Arc<dyn AsyncUdpSocket>,
@@ -84,63 +145,59 @@ async fn run_mock_turn_server(
         if msg.decode().is_err() {
             continue;
         }
-
-        let mut response = StunMessage::new();
-        let built = match msg.typ.method {
-            METHOD_ALLOCATE if msg.get(ATTR_NONCE).is_err() => response.build(&[
-                Box::new(msg.transaction_id),
-                Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
-                Box::new(CODE_UNAUTHORIZED),
-                Box::new(Realm::new(ATTR_REALM, "webrtc.rs".to_owned())),
-                Box::new(Nonce::new(ATTR_NONCE, "nonce".to_owned())),
-            ]),
-            METHOD_ALLOCATE => {
-                counts.allocations.fetch_add(1, Ordering::SeqCst);
-                response.build(&[
-                    Box::new(msg.transaction_id),
-                    Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
-                    Box::new(RelayedAddress {
-                        ip: relay_addr.ip(),
-                        port: relay_addr.port(),
-                    }),
-                    Box::new(Lifetime(Duration::from_secs(600))),
-                ])
-            }
-            METHOD_REFRESH => {
-                let mut lifetime = Lifetime::default();
-                let release = lifetime.get_from(&msg).is_ok() && lifetime.0.is_zero();
-                if release {
-                    counts.releases.fetch_add(1, Ordering::SeqCst);
-                }
-                response.build(&[
-                    Box::new(msg.transaction_id),
-                    Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
-                    Box::new(Lifetime(if release {
-                        Duration::ZERO
-                    } else {
-                        Duration::from_secs(600)
-                    })),
-                ])
-            }
-            METHOD_CREATE_PERMISSION => response.build(&[
-                Box::new(msg.transaction_id),
-                Box::new(MessageType::new(
-                    METHOD_CREATE_PERMISSION,
-                    CLASS_SUCCESS_RESPONSE,
-                )),
-            ]),
-            _ => continue,
-        };
-        if built.is_err() {
+        let Some(response) = answer(&msg, relay_addr, &counts) else {
             continue;
-        }
-        if response.typ.class == CLASS_SUCCESS_RESPONSE {
-            sign_turn_response(&mut response, &msg, "pass");
-        }
+        };
         if socket.send_to(&response.raw, peer_addr).await.is_err() {
             break;
         }
     }
+}
+
+/// The same server over TCP (RFC 8656 §3.1): any number of connections, each counted in
+/// `closes` once the client ends it.
+async fn run_mock_tcp_turn_server(
+    runtime: Arc<dyn Runtime>,
+    listener: Arc<dyn AsyncTcpListener>,
+    relay_addr: SocketAddr,
+    counts: Arc<Counts>,
+) {
+    while let Ok((stream, _)) = listener.accept().await {
+        runtime.spawn(Box::pin(serve_tcp_turn_connection(
+            stream,
+            relay_addr,
+            counts.clone(),
+        )));
+    }
+}
+
+async fn serve_tcp_turn_connection(
+    stream: Arc<dyn AsyncTcpStream>,
+    relay_addr: SocketAddr,
+    counts: Arc<Counts>,
+) {
+    let mut decoder = TurnStreamDecoder::new();
+    let mut buf = vec![0u8; 2048];
+    loop {
+        let n = match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        decoder.extend_from_slice(&buf[..n]);
+        while let Ok(Some(raw)) = decoder.next_message() {
+            let mut msg = StunMessage::new();
+            msg.raw = raw;
+            if msg.decode().is_err() {
+                continue;
+            }
+            if let Some(response) = answer(&msg, relay_addr, &counts)
+                && stream.write_all(&response.raw).await.is_err()
+            {
+                break;
+            }
+        }
+    }
+    counts.closes.fetch_add(1, Ordering::SeqCst);
 }
 
 /// Signals when ICE gathering completes, and optionally closes the connection from inside that
@@ -385,6 +442,114 @@ fn ice_restart_rebind_releases_the_previous_allocation() {
         pc.close().await.expect("close");
         server.abort();
     });
+}
+
+/// The same over TCP (webrtc#848): a restart that rebinds must release the allocation made over
+/// the previous TURN connection and close that connection, not leave both until `close()`.
+/// TCP-only peers too, which have no UDP socket for the old release path to key on.
+#[test]
+fn ice_restart_rebind_releases_and_closes_a_turn_tcp_connection() {
+    for with_udp in [true, false] {
+        block_on(async {
+            let runtime = runtime();
+            let std_listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock TURN server");
+            let turn_addr = std_listener.local_addr().expect("mock TURN address");
+            let listener = runtime
+                .wrap_tcp_listener(std_listener)
+                .expect("wrap mock TURN listener");
+            let counts = Arc::new(Counts::default());
+            let relay_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
+            let server = runtime.spawn(Box::pin(run_mock_tcp_turn_server(
+                runtime.clone(),
+                listener,
+                relay_addr,
+                counts.clone(),
+            )));
+
+            let mut media_engine = MediaEngine::default();
+            media_engine
+                .register_default_codecs()
+                .expect("register default codecs");
+            let config = RTCConfigurationBuilder::new()
+                .with_ice_servers(vec![RTCIceServer {
+                    urls: vec![format!("turn:{turn_addr}?transport=tcp")],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }])
+                .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
+                .build();
+            let (gathered_tx, mut gathered_rx) = channel(4);
+            let (close_duration_tx, _close_duration_rx) = channel(4);
+            let builder = PeerConnectionBuilder::new()
+                .with_configuration(config)
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_discard_local_candidates_during_ice_restart(true)
+                        .build(),
+                )
+                .with_media_engine(media_engine)
+                .with_handler(Arc::new(Handler {
+                    gathered: gathered_tx,
+                    close_in_callback: Mutex::new(None),
+                    close_duration: close_duration_tx,
+                }));
+            let builder = if with_udp {
+                builder.with_udp_addrs(vec!["127.0.0.1:0"])
+            } else {
+                builder.with_tcp_addrs(vec!["127.0.0.1:0"])
+            };
+            let pc = builder.build().await.expect("build peer connection");
+
+            let _ = pc
+                .create_data_channel("data", None)
+                .await
+                .expect("create data channel");
+            let offer = pc.create_offer(None).await.expect("create offer");
+            pc.set_local_description(offer)
+                .await
+                .expect("set local description");
+            timeout(Duration::from_secs(5), gathered_rx.recv())
+                .await
+                .expect("first gathering completes");
+            assert_eq!(1, counts.allocations.load(Ordering::SeqCst));
+
+            pc.restart_ice().await.expect("restart ICE");
+            let offer = pc.create_offer(None).await.expect("create restart offer");
+            pc.set_local_description(offer)
+                .await
+                .expect("set restart local description");
+            timeout(Duration::from_secs(5), gathered_rx.recv())
+                .await
+                .expect("restart gathering completes");
+
+            let deadline = Instant::now() + RELEASE_TIMEOUT;
+            while (counts.releases.load(Ordering::SeqCst) < 1
+                || counts.closes.load(Ordering::SeqCst) < 1)
+                && Instant::now() < deadline
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                2,
+                counts.allocations.load(Ordering::SeqCst),
+                "with_udp={with_udp}: the restart allocated over a new connection"
+            );
+            assert_eq!(
+                1,
+                counts.releases.load(Ordering::SeqCst),
+                "with_udp={with_udp}: the rebind released the previous allocation"
+            );
+            assert_eq!(
+                1,
+                counts.closes.load(Ordering::SeqCst),
+                "with_udp={with_udp}: the rebind closed the previous TURN connection"
+            );
+
+            pc.close().await.expect("close");
+            server.abort();
+        });
+    }
 }
 
 /// Signals when ICE gathering completes, then blocks the driver in that callback for good.

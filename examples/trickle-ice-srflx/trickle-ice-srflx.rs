@@ -23,6 +23,9 @@ struct Cli {
     log_level: String,
     #[arg(short, long, default_value_t = format!(""))]
     output_log_file: String,
+    /// The STUN server that reports the server reflexive address.
+    #[arg(long, default_value_t = format!("stun.l.google.com:19302"))]
+    stun_server: String,
 }
 
 fn main() -> Result<()> {
@@ -42,7 +45,7 @@ async fn async_main() -> Result<()> {
         TrickleExampleConfig {
             name: "trickle-ice-srflx",
             ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_owned()],
+                urls: vec![format!("stun:{}", cli.stun_server)],
                 ..Default::default()
             }],
             ice_transport_policy: RTCIceTransportPolicy::All,

@@ -9,6 +9,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **TURN over TLS (`turns:` URLs, RFC 7065)**
+  ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
+  [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Behind the new `turn-tls` Cargo
+  feature, off by default. A `turns:` server is reached over TLS on TCP and gathered alongside
+  `turn:` servers. The new `webrtc::peer_connection::turn_tls` module, present only with the
+  feature, re-exports the TURN TLS configuration types (`TurnTlsConfig`, `TurnTlsTrust` and
+  `TurnTlsConfigError`) and, as `turn_tls::rustls`, the rustls they take, so an application
+  needs neither an `rtc` nor a `rustls` dependency to configure TURN over TLS. Nothing is
+  trusted by default: the application builds `TurnTlsConfig::new` from trust anchors
+  (`TurnTlsTrust::Roots`) or its own verifier (`TurnTlsTrust::Verifier`) and passes it with
+  `SettingEngineBuilder::with_turn_tls`; the certificate is checked against the URL's host.
+  `TurnTlsConfig::new` needs `crypto-ring` or `crypto-aws-lc-rs`; without either,
+  `TurnTlsConfig::with_crypto_provider` takes the application's own rustls provider. A relay
+  reached over TLS reports relay protocol `Tls` in its local candidate stats and ranks below UDP
+  and TCP relays (see Fixed for how relays rank); the protocol's type is newly re-exported as
+  `webrtc::peer_connection::RTCIceServerTransportProtocol`. With the feature off no TURN TLS
+  client is compiled in (rustls stays, for DTLS) and a `turns:` URL is reported as a candidate
+  error with cause `UnsupportedServerUrl` while gathering continues. With it on, a `turns:` URL
+  over a transport other than TCP gets `UnsupportedServerUrl`; with no configuration given, one
+  over TCP gets `TlsNotConfigured`, whatever its host; with one given, a host that is not a
+  valid server name gets `UnsupportedServerUrl`. `turn-tls-test-support` adds an in-memory CA
+  and TLS server for tests; `tests/turn_over_tls.rs` runs against a real TURN server when
+  environment variables name one. CI compiles it but runs no TURN server, so there it skips.
+- **TCP multiplexing: many peer connections over one shared ICE-TCP listener** — the TCP
+  sibling of the UDP mux: new `webrtc::peer_connection::transport::tcp_mux` module with a
+  `TCPMux` trait, the built-in `TCPMuxDefault`, and `PeerConnectionBuilder::with_tcp_mux`.
+  The mux accepts on one listener and dispatches each stream to its connection by the ufrag in
+  the first framed STUN message (replaying the peeked frame), so a whole deployment can share
+  one passive ICE-TCP port. Only the passive side is multiplexed; active dials need no mux.
+  A connection may use both muxes; one credential pair is registered on each and rotates on
+  both at an ICE restart. Streams awaiting their first frame are bounded, and a failing
+  `accept` backs off. Custom muxes build their handles with `TCPMuxConnHandle::new` and
+  `TcpMuxedConn::channel`. `tests/tcp_mux.rs` runs two connections on one fixed TCP port end
+  to end (ICE-TCP-only peers, data-channel echo), an ICE restart, and one connection on both
+  muxes.
+- **UDP multiplexing: many peer connections over one shared UDP socket** — new
+  `webrtc::peer_connection::transport::udp_mux` module with a `UDPMux` trait and the built-in
+  `UDPMuxDefault`. Handing one mux to every `PeerConnectionBuilder::with_udp_mux` serves any
+  number of connections from a single fixed UDP port (the SRS/mediamtx deployment shape),
+  where a pinned `with_udp_addrs` port fails the second connection's bind with `EADDRINUSE`.
+  The mux's reader demultiplexes inbound datagrams by the local ICE ufrag in each STUN check,
+  trusted only when its `MESSAGE-INTEGRITY` verifies against that connection's ICE password,
+  and by learnt peer address for ufrag-less traffic (DTLS/SRTP/SRTCP). Candidates are
+  advertised per interface on the mux's port, with inbound packets attributed to an interface
+  via `RecvMeta::dst_ip` (packet info) and outbound ones pinned with `Transmit::src_ip` on a
+  wildcard listen. Muxed connections gather host candidates only (the restriction Pion's
+  `ICEUDPMux` documents). A connection registers the ICE credentials its local description
+  carries, at each gathering phase, so an ICE restart rotates the mux's routing ufrag as
+  RFC 8445 §9 requires; the previous ufrag stays routable for a grace period (30 s by
+  default). A fully pinned pair is registered at `build`, so a duplicate pinned ufrag
+  fails `build`. Muxed connections reject ICE restarts when either credential is pinned.
+  The mux verifies STUN checks with the crypto provider the application passes to
+  `UDPMuxDefault::new`. Socket readiness wakes all waiting senders. `tests/udp_mux.rs` runs two connections on one
+  fixed port end to end, including an ICE restart.
 - **Crypto provider selection** ([webrtc#839](https://github.com/webrtc-rs/webrtc/issues/839),
   [rtc#128](https://github.com/webrtc-rs/rtc/issues/128)). New `crypto-ring` (default) and `crypto-aws-lc-rs`
   Cargo features forward to `rtc`. They are additive: enabling both compiles both providers and
@@ -40,6 +94,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Closing a peer connection raises the ICE connection state change to `Closed` in the core again;
   it had been dropped since 0.21. The driver usually stops before it polls that event, so a handler
   should not rely on seeing it.
+- **TURN gathering failures are reported as typed candidate errors**
+  ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
+  [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Each failure to gather from a
+  TURN server (unsupported URL, name resolution, connection, TLS handshake, allocation) now
+  reaches `PeerConnectionEventHandler::on_ice_candidate_error` as one
+  `RTCPeerConnectionIceErrorEvent`, and gathering continues with the other servers. Each server
+  URL is reported once per gathering: a renegotiation does not report it again, and an ICE
+  restart, which keeps a failed server's outcome, reports it once more. Its new `cause()` method
+  returns the typed cause, an `RTCIceCandidateErrorCause` (`#[non_exhaustive]`, newly
+  re-exported as `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C
+  fields: `error_code` is the server's STUN error code for a rejected allocation
+  (`AllocationRejected`) and 701 otherwise, and `error_text` is the server's reason phrase for a
+  rejected allocation and a fixed description otherwise. The event's fields, `Default` and
+  struct literal are unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code,
+  reason }` for a TURN server that answers an Allocate with an error; no webrtc call returns it,
+  and it reaches the application as the candidate error's `AllocationRejected` cause.
+- **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
+  silently, in every build.** A relay candidate reached over UDP or TCP now reports relay
+  protocol `Udp` or `Tcp` in its local candidate stats. With `turn-tls` off, a `turns:` URL
+  raises a candidate error with cause `UnsupportedServerUrl` where it was skipped without one.
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
   connection (`RTCPeerConnection::crypto_provider()`) rather than constructing one, so a
   connection uses exactly one provider throughout. A CI check asserts `webrtc` depends on no
@@ -74,6 +148,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Each relay candidate has its own local preference (RFC 8445 §5.1.2.1).** Every relay
+  candidate took local preference 65535, so two TURN servers, or one reached from two local
+  addresses, gave relay candidates of equal priority, which the RFC forbids. Each now takes the
+  next local preference down in a band for how its server is reached: over UDP from 65535, over
+  TCP from 64535 (it ranked with UDP before), over TLS from 63535. A single relay over UDP keeps
+  65535.
+- **ICE server hostnames resolve concurrently, off the driver loop, with a per-server timeout,
+  and one invalid TURN server entry no longer aborts the gather** (surfaced by
+  [live777#499](https://github.com/binbat/live777/issues/499)). Both gatherers resolved server
+  hostnames one at a time with no bound, inside the driver's event loop, so a slow or
+  black-holed resolver froze the whole peer — candidate delivery, media, consent checks —
+  unboundedly, and N slow servers cost N times the delay. Resolutions now run concurrently in a
+  task of their own, each capped at a 5 s `DNS_RESOLUTION_TIMEOUT`, and report back to the
+  driver when done; literal addresses still resolve inline. Host candidates go out at once,
+  and a STUN or TURN server that never answers is skipped with a warning while the rest gather
+  normally.
+  Separately, `RTCTurnRelayer::gather` propagated `RTCIceServer::urls()` validation errors, so
+  one entry that fails validation — a `turn:` URL without credentials, a malformed URL — cost
+  the relay candidates of *every* entry; the entry is now skipped, matching the STUN
+  gatherer's per-URL behavior. Crate-internal DNS hooks on `MockRuntime` (delayed and
+  never-answering resolutions) test this on virtual time; they are not public API.
 - STUN Binding requests sent while gathering server-reflexive candidates now use a random
   transaction ID instead of an all-zero one, as RFC 8489 section 5 requires
   ([rtc#283](https://github.com/webrtc-rs/rtc/issues/283)).
@@ -87,6 +182,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are dialed again when an ICE restart replaces the transports. A connection without a TCP listener,
   which has no TCP candidate of its own to pair them with, dials none of them, trickled ones
   included, and at most 64 are kept.
+- A failure to open the mDNS socket no longer fails `PeerConnectionBuilder::build()` or an ICE
+  restart ([webrtc#989](https://github.com/webrtc-rs/webrtc/issues/989)). Joining `224.0.0.251`
+  on the default interface can fail, for example with `WSAEHOSTUNREACH` (10065) on Windows hosts
+  with no usable default multicast interface, and the error used to abort the bind before any
+  UDP or TCP socket existed. The UDP and TCP sockets are now bound first. In `QueryAndGather`
+  mode, mDNS tries the configured local IPv4 address first and answers only on that interface
+  (RFC 6762 §14). Queries can fall back to the default interface and then other bound IPv4
+  addresses. If every attempt fails, the connection continues without
+  mDNS, as `rtc-ice` already does, and still offers its `.local` candidates
+  (draft-ietf-mmusic-mdns-ice-candidates §3.1).
+- `close()` on a connection whose selected pair is relayed through TURN, UDP relays included,
+  now sends its SCTP ABORT and DTLS `close_notify` before releasing the allocations. They used
+  to be dropped, because the release removes the relayed addresses first, so the remote
+  noticed the close only through ICE consent: in the mock reproduction its data channel had
+  still not closed 60 s after `close()`. The remote now receives the ABORT and `close_notify`
+  at once, so its data channels close immediately, and the TURN Refresh with lifetime 0
+  follows. The remote's ICE connection state still changes only when consent expires.
 
 ### Security
 
