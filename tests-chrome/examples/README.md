@@ -24,7 +24,7 @@ Allow loopback TCP and UDP and local multicast for mDNS. Several examples listen
 
 The suite supplies its own STUN and TURN endpoints, fake camera and Web Audio source. It needs no public signaling service or capture hardware.
 
-From the repository root, use Python 3.11 or newer for the inventory helper. It checks Cargo targets against the manifest and compares the registered cases with libtest discovery. With `--run`, it builds the selected binaries before case deadlines start and verifies the final test count.
+From the repository root, use Python 3.11 or newer for the inventory helper. It checks Cargo targets against the manifest and compares the registered cases with libtest discovery. With `--run`, it builds the selected binaries before case deadlines start and validates each result against the selected scenario IDs.
 
 ```bash
 python3 tests-chrome/examples/inventory.py
@@ -54,7 +54,7 @@ Ordinary Cargo runs leave these cases ignored.
 | E | E01–E03 | FlexFEC with induced loss in both directions, and bitrate transitions across a shaped link |
 | F | F01–F06 | Several sessions on one UDP or TCP port, multi-pair data-channel benches, simulcast through `add_transceiver_from_kind`, and a peer connection on a third-party runtime |
 
-When a demo includes a page the harness drives its controls through the Chrome DevTools Protocol. Other cases use local pages that implement the demo's signaling contract. Every case uses Chrome as a peer except one: Chrome cannot take the passive ICE-TCP role, so `ice-tcp-active-offer` is run against `ice-tcp-passive-answer`.
+When a demo includes a page the harness drives its controls through the Chrome DevTools Protocol. Other cases use local pages that implement the demo's signaling contract. Chrome cannot take the passive ICE-TCP role, so `ice-tcp-active-offer` is run against `ice-tcp-passive-answer`.
 
 Some examples only ran both peers in one process. They now take a switch that leaves one side to a remote peer, and the cases give that side to Chrome:
 
@@ -76,8 +76,35 @@ Codec support varies by host. Without HEVC reception the playback test checks re
 | rtp-to-webrtc | Forwards the input's payload type unchanged. | D05 sends VP8 as payload type 96, the type it negotiates and its README pipelines use. |
 | broadcast, custom-runtime `--answer`, udp-mux, tcp-mux | They stop a session on `failed` or `closed`. A remote hang-up closes the data channel at once but leaves the connection to ICE consent expiry (RFC 7675), so this takes about 30 seconds. | D02, F01, F02 and F06 allow that long. |
 
-## CI and maintenance
+## Regression checks
 
-The cargo workflow runs each group, A to F, in its own Ubuntu job. Check the failing case and child output in the job log or download the failure artifact. Reproduce a case with its fully qualified name and `--exact`. For timing failures check the browser version, machine load and local port use.
+The manifest describes the intended coverage. The runner writes actual results to `target/chrome/report.json` by default. Supply a different `--report` for each run you want to keep. The commands below use Python 3.11 or later from the repository root.
 
-When adding an example, add its Cargo target, a positive case prefixed with the lowercase group ID and an entry in the manifest. The inventory rejects missing or unlisted targets and tests. Only the ICE-TCP active/passive pair shares a test between entries.
+```bash
+# Compare both Cargo test targets and every example with the checked-in inventory.
+python3 tests-chrome/examples/inventory.py
+python3 tests-chrome/examples/inventory.py --api
+python3 tests-chrome/examples/inventory.py --portable
+python3 tests-chrome/examples/inventory.py --only A01/data_channels B07/ice_tcp
+python3 tests-chrome/examples/inventory.py --capability mdns
+python3 tests-chrome/examples/inventory.py --capability hevc
+python3 tests-chrome/examples/inventory.py --risk --seed 417 --repeat 3
+```
+
+- `--portable` selects API and example cases without a specialist capability tag. The PR jobs cover a larger set. Use `--run A B C D E F` for all example cases.
+- `--capability` selects one of `av1`, `h264`, `hevc`, `mdns`, `ice-tcp`, `nat`, `turn` or `loss`. The selected capability is mandatory. `--strict` applies that policy to any other selection. An empty selection fails.
+- `--risk` exercises transitions and longer sessions. The seed controls case order and ICE-TCP message sizes. Browser timing and real ICE traffic remain nondeterministic. Use `--extended` with `--only` to reproduce the scheduled load for one case.
+
+Each exact test runs in a separate process. The JSON records both revisions, browser and OS, selection, elapsed seconds, scenario IDs, results and any nested variant checks. Outcomes separate direct browser passes, page-controlled demos, negative checks, native peers, unsupported capabilities, blocked starts and failures. B08 and B09 share one native execution and retain both IDs. Unsupported HEVC runs still exercise rejection. They never count as direct playback or recording evidence. See [local gap records](../GAPS.md) for constraints and expiry dates.
+
+### CI
+
+**Integration Tests with Headless Chrome** runs the API cases. Six example jobs run groups A through F with at most four concurrent workers, one serial test stream per runner. Each uploads its report and log even on failure. **Chrome coverage** checks all seven reports at the expected revision and requires every upstream job to succeed. Use this status for branch protection. To audit downloaded reports locally, place `api.json` and `A.json` through `F.json` in one directory and pass it to `--aggregate` at the matching commit.
+
+**Extended Chrome coverage** runs on Mondays, version tags and manual dispatch. Run it manually on the release candidate before tagging. Stable and Beta repeat high-risk cases. Network jobs use isolated Ubuntu runners by default. Set the repository variable `CHROME_NETWORK_RUNNER` to a dedicated runner label if needed. Set `CHROME_HEVC_RUNNER` to a trusted runner label with working Chrome H.265 send and receive. Without that assignment the workflow reports missing hardware. Dedicated runners need Python 3.11+, Rust, FFmpeg, Chrome and the network access described above.
+
+### Updating coverage
+
+1. Stage example source, fixture, page and documentation changes. Run `python3 tests-chrome/examples/inventory.py --sources` and compare the changed directories with `[sources]` in [coverage.toml](../coverage.toml). Review CLI options, environment switches, routes and demo controls before replacing the affected digests. For unchanged behavior, record the reason alongside the digest or in the review.
+2. Add a stable scenario ID and exact libtest name for each new case. A case inherits the target's runtime, fixture, role, owner, source, features and evidence. Its ID prefix selects the CI group. Add an explicit verdict marker for each independently checked variant in a loop. Keep API IDs in `[api]` and libtest names in [cases.txt](../cases.txt) synchronized.
+3. Check discovery again and exercise the changed scenarios. Include a failure control. Expired gap records fail validation. Retire a gap when covered or document what is still missing before extending its review date.

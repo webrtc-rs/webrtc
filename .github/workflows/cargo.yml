@@ -176,69 +176,59 @@ jobs:
   headless_chrome_integration:
     name: Integration Tests with Headless Chrome
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 70
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Record versions
-        run: |
-          echo "webrtc $(git rev-parse HEAD), rtc $(git -C rtc rev-parse HEAD)"
-          google-chrome --version
-      - name: Verify Chrome test inventory
-        shell: bash
-        run: |
-          test -s tests-chrome/cases.txt
-          cargo test -p webrtc --test chrome_integration -- --ignored --list |
-            sed -n 's/: test$//p' | LC_ALL=C sort > "$RUNNER_TEMP/discovered.txt"
-          diff -u tests-chrome/cases.txt "$RUNNER_TEMP/discovered.txt"
-      - name: Run all Chrome cases
-        shell: bash
-        run: |
-          set -o pipefail
-          cargo test -p webrtc --test chrome_integration -- --ignored --nocapture --test-threads=1 \
-            2>&1 | tee "$RUNNER_TEMP/chrome.log"
-          grep -F "test result: ok. $(wc -l < tests-chrome/cases.txt) passed;" "$RUNNER_TEMP/chrome.log"
-      - uses: actions/upload-artifact@v4
-        if: failure()
+      - uses: ./rtc/.github/actions/chrome
         with:
-          name: chrome-integration-log
-          path: ${{ runner.temp }}/chrome.log
-          if-no-files-found: ignore
+          lane: api
+          selection: --api
 
-  # The example binaries with headless Chrome as the peer. Default runtime and crypto provider
-  # only: these cases test the async public API, and the feature jobs above cover the rest.
   headless_chrome_examples:
     name: Example Tests with Headless Chrome (${{ matrix.group }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
+      max-parallel: 4
       matrix:
         group: ["A", "B", "C", "D", "E", "F"]
     steps:
-      - uses: actions/checkout@v3
+      - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Record versions
-        run: |
-          echo "webrtc $(git rev-parse HEAD), rtc $(git -C rtc rev-parse HEAD)"
-          google-chrome --version
-          if ! command -v ffmpeg; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ffmpeg
-          fi
-          ffmpeg -version | head -1
-      - name: Verify inventory and exercise example binaries
-        shell: bash
-        run: |
-          set -o pipefail
-          python3 tests-chrome/examples/inventory.py --run ${{ matrix.group }} 2>&1 | tee "$RUNNER_TEMP/examples.log"
-      - uses: actions/upload-artifact@v4
-        if: failure()
+      - uses: ./rtc/.github/actions/chrome
         with:
-          name: chrome-examples-${{ matrix.group }}
-          path: ${{ runner.temp }}/examples.log
+          lane: ${{ matrix.group }}
+          selection: --run ${{ matrix.group }}
+
+  chrome_coverage:
+    name: Chrome coverage
+    if: always()
+    needs: [headless_chrome_integration, headless_chrome_examples]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Check inventory failure controls
+        run: python3 -B rtc/tests-chrome/test_chrome_suite.py
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chrome-evidence-*
+          merge-multiple: true
+          path: evidence
+      - name: Require every scenario at this revision
+        run: python3 tests-chrome/examples/inventory.py --aggregate evidence
+      - name: Require all Chrome jobs
+        if: always()
+        env:
+          EXAMPLES: ${{ needs.headless_chrome_examples.result }}
+          API: ${{ needs.headless_chrome_integration.result }}
+        run: test "$EXAMPLES" = success && test "$API" = success
 
   rustfmt_and_clippy:
     name: Check rustfmt style && run clippy

@@ -1,0 +1,76 @@
+name: Extended Chrome coverage
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  transitions:
+    name: Repeated transitions (${{ matrix.channel }})
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [stable, beta]
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: browser-actions/setup-chrome@v2
+        id: browser
+        with:
+          chrome-version: ${{ matrix.channel }}
+      - uses: ./rtc/.github/actions/chrome
+        env:
+          CHROME_BIN: ${{ steps.browser.outputs.chrome-path }}
+        with:
+          lane: ${{ matrix.channel }}
+          selection: --risk --repeat 3 --seed 417
+
+  capabilities:
+    name: Isolated capability (${{ matrix.capability }})
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        capability: [mdns, ice-tcp, nat, turn, loss, av1, h264]
+    runs-on: ${{ (matrix.capability == 'av1' || matrix.capability == 'h264') && 'ubuntu-latest' || vars.CHROME_NETWORK_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./rtc/.github/actions/chrome
+        with:
+          lane: ${{ matrix.capability }}
+          selection: --capability ${{ matrix.capability }}
+
+  hevc:
+    name: HEVC hardware
+    if: vars.CHROME_HEVC_RUNNER != ''
+    runs-on: ${{ vars.CHROME_HEVC_RUNNER }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ./rtc/.github/actions/chrome
+        with:
+          lane: hevc
+          selection: --capability hevc
+
+  constraints:
+    name: Check hardware assignment
+    runs-on: ubuntu-latest
+    if: vars.CHROME_HEVC_RUNNER == ''
+    steps:
+      - name: Report missing HEVC evidence
+        run: |
+          echo 'HEVC is blocked. Set CHROME_HEVC_RUNNER to a runner with Chrome H.265 encode and decode.' >> "$GITHUB_STEP_SUMMARY"
+          echo '::warning::HEVC browser evidence unavailable'
