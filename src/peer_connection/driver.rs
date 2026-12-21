@@ -38,7 +38,7 @@ use rtc::ice::candidate::Candidate;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::mdns::{MDNS_PORT, MulticastSocket};
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::setting_engine::MulticastDNS;
+use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
 use rtc::peer_connection::event::{
     RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent, RTCTrackEvent,
@@ -49,7 +49,7 @@ use rtc::peer_connection::transport::RTCIceCandidateInit;
 use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtc::sansio::Protocol;
 use rtc::shared::error::{Error, Result};
-use rtc::shared::ifaces::ifaces;
+use rtc::shared::ifaces::{Interface, ifaces};
 use rtc::shared::{FiveTuple, FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use rtc::{rtcp, rtp};
 use std::borrow::Cow;
@@ -403,75 +403,76 @@ struct BindAddr {
 /// changed network (webrtc#874): a host name can point somewhere new, and — the case that matters
 /// on mobile — the set of local interfaces is different. Resolving late is what lets the rebind
 /// follow the handover instead of asking for an address that no longer exists.
-fn resolve_bind_addrs<A: ToSocketAddrs>(addrs: &[A]) -> Result<Vec<BindAddr>> {
-    let mut resolved: Vec<BindAddr> = Vec::new();
+fn resolve_bind_addrs<A: ToSocketAddrs>(
+    addrs: &[A],
+    filters: &IceCandidateFilters,
+) -> Result<Vec<BindAddr>> {
+    let mut addresses = Vec::new();
     for addr in addrs {
-        for addr in addr.to_socket_addrs()? {
-            if addr.ip().is_unspecified() {
-                expand_wildcard(addr, &mut resolved);
-            } else {
-                push_unique(&mut resolved, addr, false);
-            }
-        }
+        addresses.extend(addr.to_socket_addrs()?);
     }
-    Ok(resolved)
+    let need_names = filters.has_interface_filter() && !addresses.is_empty();
+    let interfaces = if need_names || addresses.iter().any(|a| a.ip().is_unspecified()) {
+        ifaces().unwrap_or_else(|err| {
+            warn!("Failed to enumerate local interfaces: {err}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    Ok(select_bind_addrs(&addresses, &interfaces, filters))
 }
 
-/// Expand a wildcard address (`0.0.0.0`, `[::]`) into one address per usable local interface of
-/// the same family, falling back to the wildcard itself when there is none.
-///
-/// A wildcard socket receives on every interface, so binding it verbatim is fine for I/O — but
-/// every host candidate is derived from the socket's local address (see
-/// [`RTCStunGatherer::gather_host_candidates`]), and for a wildcard socket that is `0.0.0.0:port`,
-/// an address no peer can use. Enumerating the interfaces here is what turns a wildcard into real
-/// host candidates, and it is what makes `0.0.0.0` mean "whatever interfaces exist at bind time":
-/// an ICE restart after a Wi-Fi/cellular handover re-enumerates and picks up the new address
-/// rather than rebinding the one that disappeared (webrtc#874).
-///
-/// Skipped: loopback (no peer can reach it), unspecified, and link-local addresses (`169.254/16`,
-/// `fe80::/10` — an IPv6 link-local is meaningless to the peer without its scope id, which does
-/// not survive into a candidate).
-fn expand_wildcard(wildcard: SocketAddr, out: &mut Vec<BindAddr>) {
-    let interfaces = match ifaces() {
-        Ok(interfaces) => interfaces,
-        Err(err) => {
-            // Nothing to enumerate from: bind the wildcard as configured. Host candidates are
-            // then as unusable as they were before this expansion existed, which is the right
-            // failure — the connection still works over srflx/relay.
-            warn!("Failed to enumerate local interfaces for {wildcard}: {err}");
-            push_unique(out, wildcard, false);
-            return;
-        }
-    };
-
-    let port = wildcard.port();
-    // Counts usable interfaces, not pushes: one already listed explicitly by the application is
-    // deduplicated away, and mistaking that for "no interface" would add the wildcard back
-    // alongside it.
-    let mut usable = 0;
-    for interface in interfaces {
-        let Some(addr) = interface.addr else { continue };
-        if addr.is_ipv4() != wildcard.is_ipv4() {
+/// Evaluate policy on the actual address before deduplication or binding.
+/// One IP may appear on more than one interface, including a rejected one.
+fn select_bind_addrs(
+    addresses: &[SocketAddr],
+    interfaces: &[Interface],
+    filters: &IceCandidateFilters,
+) -> Vec<BindAddr> {
+    let mut out = Vec::new();
+    for &addr in addresses {
+        if !addr.ip().is_unspecified() {
+            if filters.allows_ip(addr.ip())
+                && (!filters.has_interface_filter()
+                    || interfaces.iter().any(|iface| {
+                        iface.addr.is_some_and(|a| a.ip() == addr.ip())
+                            && filters.allows_interface(&iface.name)
+                    }))
+            {
+                push_unique(&mut out, addr, false);
+            }
             continue;
         }
-        let ip = addr.ip();
-        if ip.is_loopback() || ip.is_unspecified() || is_link_local(&ip) {
-            continue;
-        }
-        usable += 1;
-        push_unique(out, SocketAddr::new(ip, port), true);
-    }
 
-    if usable == 0 {
-        // A host with no usable interface of this family — a machine that is offline, or one
-        // where only loopback is up. Keep the wildcard so the bind still succeeds and the
-        // connection can come up over a relay.
-        debug!("No usable local interface to expand {wildcard} into; binding it as configured");
-        out.push(BindAddr {
-            addr: wildcard,
-            enumerated: false,
-        });
+        let mut usable = false;
+        for interface in interfaces {
+            let Some(local) = interface.addr else {
+                continue;
+            };
+            let ip = local.ip();
+            // A wildcard means every usable host address of its family.
+            // Link-local IPv6 addresses would lose their scope ID in SDP.
+            if local.is_ipv4() != addr.is_ipv4()
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || is_link_local(&ip)
+                || !filters.allows_interface(&interface.name)
+                || !filters.allows_ip(ip)
+            {
+                continue;
+            }
+            // An address already listed explicitly still counts as usable.
+            usable = true;
+            push_unique(&mut out, SocketAddr::new(ip, addr.port()), true);
+        }
+        // Preserve the relay fallback only when it cannot bypass a filter,
+        // including when interface enumeration failed.
+        if !usable && filters.is_empty() {
+            push_unique(&mut out, addr, false);
+        }
     }
+    out
 }
 
 fn push_unique(out: &mut Vec<BindAddr>, addr: SocketAddr, enumerated: bool) {
@@ -617,6 +618,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     tcp_mux: Option<Arc<dyn TCPMux>>,
     /// Poll the dispatch channel directly so its closure wakes the driver.
     tcp_mux_conn: Option<(TCPMuxConnHandle, Arc<TcpMuxedConn>)>,
+    filters: IceCandidateFilters,
+    /// Eligible listener addresses for the current shared TCP registration.
+    tcp_mux_addrs: Vec<BindAddr>,
     mdns: MulticastDNS,
     ice_servers: Vec<RTCIceServer>,
     ice_gather_policy: RTCIceTransportPolicy,
@@ -648,6 +652,7 @@ where
         tcp_mux: Option<Arc<dyn TCPMux>>,
         mux_pinned_credentials: Option<(String, String)>,
         mdns: MulticastDNS,
+        filters: IceCandidateFilters,
         ice_servers: Vec<RTCIceServer>,
         ice_gather_policy: RTCIceTransportPolicy,
         crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
@@ -693,6 +698,8 @@ where
             mux_active_credentials: None,
             mux_ufrag_expiry: VecDeque::new(),
             tcp_mux_conn: None,
+            tcp_mux_addrs: Vec::new(),
+            filters,
             mdns,
             ice_servers,
             ice_gather_policy,
@@ -751,7 +758,7 @@ where
 
             // Resolve here, not at construction: this runs again on every ICE-restart rebind,
             // which is what makes the rebind follow a network change (webrtc#874).
-            for bind in resolve_bind_addrs(&self.udp_addrs)? {
+            for bind in resolve_bind_addrs(&self.udp_addrs, &self.filters)? {
                 let socket = match std::net::UdpSocket::bind(bind.addr) {
                     Ok(socket) => socket,
                     Err(err) => {
@@ -821,6 +828,13 @@ where
     /// rebind rotates its ufrag through [`sync_mux_credentials`](Self::sync_mux_credentials).
     /// No listener exists per connection: the mux owns it.
     fn bind_muxed_tcp(&mut self, mux: &Arc<dyn TCPMux>) -> Result<()> {
+        self.tcp_mux_addrs = resolve_bind_addrs(&[mux.local_addr()?], &self.filters)?;
+        if self.tcp_mux_addrs.is_empty() {
+            if let Some((handle, _)) = self.tcp_mux_conn.take() {
+                mux.remove_conn(handle);
+            }
+            return Ok(());
+        }
         if self.tcp_mux_conn.is_some() {
             return Ok(());
         }
@@ -899,14 +913,13 @@ where
         // candidate address per usable interface, exactly as a per-connection wildcard bind
         // would be — except that the single socket stays single, and the expansion only names
         // the addresses its datagrams can arrive on.
-        let mut binds = Vec::new();
-        if mux_addr.ip().is_unspecified() {
-            expand_wildcard(mux_addr, &mut binds);
-        } else {
-            binds.push(BindAddr {
-                addr: mux_addr,
-                enumerated: false,
-            });
+        let binds = resolve_bind_addrs(&[mux_addr], &self.filters)?;
+        if binds.is_empty() {
+            self.udp_sockets.clear();
+            if let Some((handle, _)) = self.mux_conn.take() {
+                mux.remove_conn(handle);
+            }
+            return Ok(());
         }
 
         // The unmuxed fallback keeps the wildcard so a relay can still carry the connection.
@@ -1062,7 +1075,7 @@ where
     /// for a configured address) exactly as for UDP.
     fn bind_tcp_listeners(&mut self, runtime: &Arc<dyn Runtime>) -> Result<()> {
         let mut tcp_listeners = HashMap::new();
-        for bind in resolve_bind_addrs(&self.tcp_addrs)? {
+        for bind in resolve_bind_addrs(&self.tcp_addrs, &self.filters)? {
             let listener = match std::net::TcpListener::bind(bind.addr) {
                 Ok(listener) => listener,
                 Err(err) => {
@@ -1189,25 +1202,6 @@ where
                 .map(|local_addr| (local_addr, socket.clone(), false))
         }));
         entries
-    }
-
-    /// TCP candidates for a muxed connection: the mux's one listen address, expanded per
-    /// interface on a wildcard listen — the same expansion the UDP side does for the same
-    /// reason (a wildcard candidate is unusable by a peer).
-    fn gather_muxed_tcp_candidates(mux: &Arc<dyn TCPMux>) -> Vec<RTCIceCandidateInit> {
-        let Ok(mux_addr) = mux.local_addr() else {
-            return Vec::new();
-        };
-        let mut binds = Vec::new();
-        if mux_addr.ip().is_unspecified() {
-            expand_wildcard(mux_addr, &mut binds);
-        } else {
-            binds.push(BindAddr {
-                addr: mux_addr,
-                enumerated: false,
-            });
-        }
-        tcp_transport::tcp_host_candidates(binds.iter().map(|bind| bind.addr))
     }
 
     /// Run the driver event loop
@@ -1538,7 +1532,7 @@ where
                                 // A single recv may return several GRO-coalesced
                                 // datagrams; split `buf[..n]` back into individual
                                 // datagrams by `stride` and deliver each.
-                                self.deliver_udp_batch(&buf, n, stride, local_addr, peer_addr).await;
+                                self.deliver_udp_batch(&buf, n, stride, local_addr, peer_addr, udp_socket_list[idx].2).await;
 
                                 // Immediately create a new future for this socket and reuse the buffer
                                 let (socket_local_addr, socket, attributed) = &udp_socket_list[idx];
@@ -1576,7 +1570,7 @@ where
                                                 }
                                                 _ => socket_local_addr,
                                             };
-                                            self.deliver_udp_batch(&burst_buf, m.len, m.stride, burst_local_addr, m.addr).await;
+                                            self.deliver_udp_batch(&burst_buf, m.len, m.stride, burst_local_addr, m.addr, attributed).await;
                                             burst += 1;
                                         }
                                         _ => break, // would-block (pending) or error
@@ -1625,6 +1619,10 @@ where
                 result = dispatched => {
                     match result {
                         Some(Some(stream)) => match (stream.local_addr(), stream.peer_addr()) {
+                            (Ok(local_addr), Ok(_)) if !self.filters.is_empty()
+                                && !self.tcp_mux_addrs.iter().any(|bind| bind.addr == local_addr) => {
+                                    trace!("Ignoring TCP mux stream on filtered address {local_addr}");
+                                }
                             (Ok(local_addr), Ok(peer_addr)) => self.tcp_transport.register_stream(
                                 FourTuple { local_addr, peer_addr }, stream,
                             ),
@@ -1743,7 +1741,12 @@ where
         stride: usize,
         local_addr: SocketAddr,
         peer_addr: SocketAddr,
+        muxed: bool,
     ) {
+        // A shared wildcard socket receives packets for excluded interfaces too.
+        if muxed && !self.filters.is_empty() && !self.udp_sockets.contains_key(&local_addr) {
+            return;
+        }
         let step = stride.max(1);
         let mut off = 0;
         while off < n {
@@ -2410,7 +2413,9 @@ where
 
                 if ice_gather_policy != RTCIceTransportPolicy::Relay {
                     let candidates = match &self.tcp_mux {
-                        Some(mux) => Self::gather_muxed_tcp_candidates(mux),
+                        Some(_) => tcp_transport::tcp_host_candidates(
+                            self.tcp_mux_addrs.iter().map(|bind| bind.addr),
+                        ),
                         None => self.tcp_transport.gather_candidates(),
                     };
                     let mut core = self.inner.core.lock().await;
@@ -2480,6 +2485,14 @@ where
                 if self.tcp_passive.finished(remote_addr, generation)
                     && let Some((four_tuple, stream)) = stream
                 {
+                    // The OS chose the source of this active open. Before sending
+                    // ICE checks, require an eligible TCP candidate on that IP.
+                    // Active ports are ephemeral and differ from listener ports.
+                    let ip = four_tuple.local_addr.ip();
+                    if !self.allows_active_tcp_source(ip) {
+                        trace!("Ignoring active TCP stream on filtered IP {ip}");
+                        return false;
+                    }
                     trace!("TCP stream connection established: {:?}", four_tuple);
                     self.tcp_transport.register_stream(four_tuple, stream);
                 }
@@ -2557,6 +2570,12 @@ where
                 }
             }
         }
+    }
+
+    fn allows_active_tcp_source(&self, ip: IpAddr) -> bool {
+        self.filters.is_empty()
+            || self.tcp_transport.has_listener_on(ip)
+            || self.tcp_mux_addrs.iter().any(|bind| bind.addr.ip() == ip)
     }
 
     /// A shared listener supplies local TCP candidates too. Active checks still
@@ -3281,6 +3300,85 @@ mod tests {
     use crate::runtime::channel;
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    async fn filtered_tcp_driver() -> PeerConnectionDriver<SocketAddr> {
+        use crate::peer_connection::new_test_peer_connection;
+        use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        let (inner, _events) = new_test_peer_connection().await;
+        let settings = SettingEngineBuilder::new()
+            .with_ip_filter(|ip| ip.is_loopback())
+            .build();
+        PeerConnectionDriver::<SocketAddr>::new(
+            inner,
+            vec![],
+            vec!["127.0.0.1:0".parse().unwrap()],
+            None,
+            None,
+            None,
+            MulticastDNS::default(),
+            settings.ice_candidate_filters().clone(),
+            vec![],
+            RTCIceTransportPolicy::All,
+            rtc::crypto::default_provider().unwrap(),
+            false,
+            None,
+            crate::peer_connection::transport::turn_stream::turn_tls_setting(&Default::default()),
+        )
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn active_tcp_source_must_match_an_eligible_mux_address() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let local: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+            let tunnel: SocketAddr = "100.64.0.1:8443".parse().unwrap();
+            assert!(!driver.allows_active_tcp_source(local.ip()));
+            driver.tcp_mux_addrs = select_bind_addrs(&[local, tunnel], &[], &driver.filters);
+            assert!(driver.allows_active_tcp_source(local.ip()));
+            assert!(!driver.allows_active_tcp_source(tunnel.ip()));
+        }));
+    }
+
+    // MockRuntime has no TCP listener or dial support.
+    #[cfg(all(
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"),
+        any(feature = "runtime-tokio", feature = "runtime-smol")
+    ))]
+    #[test]
+    fn active_tcp_checks_require_an_eligible_source_ip() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let rt = driver.inner.runtime.clone();
+            driver.bind_tcp_listeners(&rt).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote_addr = listener.local_addr().unwrap();
+            for allowed in [false, true] {
+                let stream = rt.connect_tcp(remote_addr).await.unwrap();
+                let mut local_addr = stream.local_addr().unwrap();
+                if !allowed {
+                    // Simulate the OS routing this dial over a tunnel.
+                    local_addr.set_ip("100.64.0.1".parse().unwrap());
+                }
+                let generation = driver.tcp_passive.start(remote_addr).unwrap();
+                let tuple = FourTuple {
+                    local_addr,
+                    peer_addr: remote_addr,
+                };
+                driver
+                    .handle_driver_event(PeerConnectionDriverEvent::TcpDialFinished {
+                        remote_addr,
+                        generation,
+                        stream: Some((tuple, stream)),
+                    })
+                    .await;
+                assert_eq!(driver.tcp_transport.has_stream_to(remote_addr), allowed);
+            }
+        }));
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     #[test]
     fn mux_ufrag_expiry_schedules_its_own_wakeup() {
         use crate::peer_connection::{new_test_peer_connection, transport::udp_mux::UDPMuxDefault};
@@ -3302,6 +3400,7 @@ mod tests {
                 None,
                 None,
                 MulticastDNS::default(),
+                IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
                 provider,
@@ -3370,6 +3469,7 @@ mod tests {
                 None,
                 None,
                 MulticastDNS::default(),
+                IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
@@ -3437,6 +3537,7 @@ mod tests {
                     mode: MulticastDnsMode::Disabled,
                     ..Default::default()
                 },
+                IceCandidateFilters::default(),
                 vec![RTCIceServer {
                     urls: vec!["turn:127.0.0.1:3478?transport=sctp".to_owned()],
                     username: "user".to_owned(),
@@ -3569,6 +3670,7 @@ mod tests {
                     mode: MulticastDnsMode::Disabled,
                     ..Default::default()
                 },
+                IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
@@ -3662,6 +3764,7 @@ mod tests {
                     mode: MulticastDnsMode::Disabled,
                     ..Default::default()
                 },
+                IceCandidateFilters::default(),
                 vec![RTCIceServer {
                     urls: vec![url.to_owned()],
                     username: "user".to_owned(),
@@ -3724,6 +3827,7 @@ mod tests {
                     mode: MulticastDnsMode::Disabled,
                     ..Default::default()
                 },
+                IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
@@ -3810,9 +3914,66 @@ mod tests {
     }
 
     #[test]
+    fn filters_select_explicit_and_wildcard_addresses_before_deduplication() {
+        use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        use rtc::shared::ifaces::Kind;
+        let iface = |name: &str, address: &str| {
+            let addr: SocketAddr = address.parse().unwrap();
+            Interface {
+                name: name.into(),
+                kind: if addr.is_ipv4() {
+                    Kind::Ipv4
+                } else {
+                    Kind::Ipv6
+                },
+                addr: Some(addr),
+                mask: None,
+                hop: None,
+            }
+        };
+        let interfaces = [
+            iface("utun0", "192.0.2.1:0"),
+            iface("en0", "192.0.2.1:0"),
+            iface("tailscale0", "100.64.0.1:0"),
+            iface("utun1", "[2001:db8::1]:0"),
+            iface("en0", "[2001:db8::2]:0"),
+        ];
+        let denied: IpAddr = "100.64.0.1".parse().unwrap();
+        let settings = SettingEngineBuilder::new()
+            .with_interface_filter(|name| !name.starts_with("utun"))
+            .with_ip_filter(move |ip| ip != denied)
+            .build();
+        let filters = settings.ice_candidate_filters();
+        let addresses = [
+            "0.0.0.0:4000",
+            "[::]:5000",
+            "100.64.0.1:9",
+            "[2001:db8::1]:9",
+            "192.0.2.1:9",
+            "192.0.2.99:9",
+        ]
+        .map(|a| a.parse().unwrap());
+        let selected = select_bind_addrs(&addresses, &interfaces, filters);
+        assert_eq!(
+            selected.iter().map(|b| b.addr).collect::<Vec<_>>(),
+            ["192.0.2.1:4000", "[2001:db8::2]:5000", "192.0.2.1:9"]
+                .map(|a| a.parse::<SocketAddr>().unwrap())
+        );
+        assert!(select_bind_addrs(&addresses, &[], filters).is_empty());
+        assert!(select_bind_addrs(&addresses[..2], &interfaces[2..4], filters).is_empty());
+        assert_eq!(
+            select_bind_addrs(&addresses[..2], &[], &IceCandidateFilters::default()).len(),
+            2
+        );
+    }
+
+    #[test]
     fn resolve_bind_addrs_keeps_concrete_addresses_and_deduplicates() {
-        let resolved =
-            resolve_bind_addrs(&["127.0.0.1:4444", "127.0.0.1:4444", "[::1]:0"]).unwrap();
+        let resolved = resolve_bind_addrs(
+            &["127.0.0.1:4444", "127.0.0.1:4444", "[::1]:0"],
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
 
         assert_eq!(
             resolved,
@@ -3832,7 +3993,9 @@ mod tests {
 
     #[test]
     fn resolve_bind_addrs_reports_an_unresolvable_address() {
-        assert!(resolve_bind_addrs(&["not a socket address"]).is_err());
+        assert!(
+            resolve_bind_addrs(&["not a socket address"], &IceCandidateFilters::default()).is_err()
+        );
     }
 
     /// A wildcard never reaches `bind()` as a wildcard while the host has a usable interface —
@@ -3840,7 +4003,8 @@ mod tests {
     /// the machine, so this asserts the properties that must hold on any of them.
     #[test]
     fn resolve_bind_addrs_expands_a_wildcard_into_interface_addresses() {
-        let resolved = resolve_bind_addrs(&["0.0.0.0:5555"]).unwrap();
+        let resolved =
+            resolve_bind_addrs(&["0.0.0.0:5555"], &IceCandidateFilters::default()).unwrap();
         assert!(!resolved.is_empty(), "always at least the wildcard itself");
 
         if resolved.len() == 1 && resolved[0].addr.ip().is_unspecified() {
@@ -3868,7 +4032,9 @@ mod tests {
     fn expand_wildcard_deduplicates_against_configured_addresses() {
         // Whatever the first entry expands to, the second must not add it again: two sockets on
         // one interface is twice the candidates and twice the STUN traffic for one path.
-        let resolved = resolve_bind_addrs(&["0.0.0.0:0", "0.0.0.0:0"]).unwrap();
+        let resolved =
+            resolve_bind_addrs(&["0.0.0.0:0", "0.0.0.0:0"], &IceCandidateFilters::default())
+                .unwrap();
         let mut unique: Vec<SocketAddr> = resolved.iter().map(|bind| bind.addr).collect();
         let total = unique.len();
         unique.sort();
@@ -3888,13 +4054,18 @@ mod tests {
     /// `0.0.0.0` host candidate right next to the real ones.
     #[test]
     fn expand_wildcard_does_not_fall_back_when_deduplicated_away() {
-        let expanded = resolve_bind_addrs(&["0.0.0.0:6666"]).unwrap();
+        let expanded =
+            resolve_bind_addrs(&["0.0.0.0:6666"], &IceCandidateFilters::default()).unwrap();
         if expanded.iter().any(|bind| bind.addr.ip().is_unspecified()) {
             return; // No usable IPv4 interface on this host; nothing to deduplicate against.
         }
 
         let configured = expanded[0].addr.to_string();
-        let resolved = resolve_bind_addrs(&[configured.as_str(), "0.0.0.0:6666"]).unwrap();
+        let resolved = resolve_bind_addrs(
+            &[configured.as_str(), "0.0.0.0:6666"],
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
 
         assert!(
             !resolved.iter().any(|bind| bind.addr.ip().is_unspecified()),

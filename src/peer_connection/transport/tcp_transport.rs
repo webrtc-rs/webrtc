@@ -174,6 +174,10 @@ impl RTCTcpTransport {
         self.listeners.is_empty() && self.streams.is_empty()
     }
 
+    pub(crate) fn has_listener_on(&self, ip: IpAddr) -> bool {
+        self.listeners.keys().any(|addr| addr.ip() == ip)
+    }
+
     pub(crate) fn listener_count(&self) -> usize {
         self.listeners.len()
     }

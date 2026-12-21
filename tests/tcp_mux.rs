@@ -642,3 +642,35 @@ fn both_peers_mux_tcp_only() {
     })
     .unwrap();
 }
+
+#[test]
+fn test_tcp_mux_honors_interface_filter() {
+    block_on(async {
+        struct NoopHandler;
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for NoopHandler {}
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let mux = TCPMuxDefault::new(runtime(), listener)?;
+
+        let result = PeerConnectionBuilder::<String>::new()
+            .with_handler(Arc::new(NoopHandler))
+            .with_runtime(runtime())
+            .with_setting_engine(
+                rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder::new()
+                    .with_interface_filter(|_| false)
+                    .build(),
+            )
+            .with_tcp_mux(mux.clone())
+            .build()
+            .await;
+
+        assert!(
+            result.is_err(),
+            "excluded mux must not count as a transport"
+        );
+        mux.close();
+        Ok::<(), anyhow::Error>(())
+    })
+    .unwrap();
+}
