@@ -28,6 +28,10 @@ runtime-mock = []
 # supply one through `SettingEngine::set_crypto_provider`.
 crypto-ring = ["rtc/crypto-ring"]
 crypto-aws-lc-rs = ["rtc/crypto-aws-lc-rs"]
+# TURN over TLS (`turns:` URLs). Off by default: without it a `turns:` URL is not gathered.
+turn-tls = ["rtc/turn-tls"]
+# An in-memory certificate authority and TLS server, for tests of `turns:` support.
+turn-tls-test-support = ["turn-tls", "rtc/turn-tls-test-support"]
 
 [dependencies]
 rtc = { version = "0.22.0", path = "rtc", default-features = false }
@@ -44,6 +48,9 @@ async-channel = "2.5.0"
 async-broadcast = "0.7.2"
 event-listener = "5.4.1"
 quinn-udp = { version = "0.6.1", default-features = false, features = ["log"] }
+# Socket options std cannot set: the mDNS socket's outgoing multicast interface, and a listen
+# backlog in the smol `connect_tcp` test. Already in the tree through `rtc-mdns`.
+socket2 = "0.6.5"
 
 # Async runtimes (all optional)
 tokio = { version = "1.52.3", features = ["net", "time", "sync", "rt", "rt-multi-thread"], optional = true }
@@ -58,18 +65,21 @@ clap = { version = "4.6.1", features = ["derive"] }
 anyhow = "1.0.103"
 ctrlc = "3.5.2"
 serde_json = "1.0.150"
+serde = { version = "1.0.228", features = ["derive"] }
 hyper = { version = "0.14.32", features = ["full"] }
 rand = "0.10.1"
 base64 = "0.22.1"
+
+# For `tests-chrome/examples`: Chrome control over CDP and example processes.
+tokio = { version = "1.52.3", features = ["full"] }
+tokio-tungstenite = "0.28.0"
+futures-util = "0.3"
 
 # For `examples/custom-runtime`: a third-party runtime built on neither tokio nor smol,
 # proving the `Runtime` trait is pluggable.
 async-executor = "1.14.0"
 async-io = "2.6.0"
 futures-lite = "2.6.1"
-
-# For the smol `connect_tcp` test: a listen backlog, which std cannot set.
-socket2 = "0.6.5"
 
 [[example]]
 name = "custom-runtime"
@@ -274,3 +284,22 @@ required-features = ["runtime-tokio"]
 name = "stats"
 path = "examples/stats/stats.rs"
 bench = false
+
+[[example]]
+name = "udp-mux"
+path = "examples/udp-mux/udp-mux.rs"
+bench = false
+
+[[example]]
+name = "tcp-mux"
+path = "examples/tcp-mux/tcp-mux.rs"
+bench = false
+required-features = ["runtime-tokio"]
+
+[[test]]
+name = "chrome_examples"
+path = "tests-chrome/examples/main.rs"
+
+[[test]]
+name = "chrome_integration"
+path = "tests-chrome/main.rs"

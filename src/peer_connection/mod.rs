@@ -73,9 +73,9 @@ use driver::{
 
 use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtc::ice::candidate::Candidate;
-use rtc::ice::mdns::MulticastDnsMode;
 use rtc::ice::tcp_type::TcpType;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
+use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
 use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
@@ -89,6 +89,7 @@ use crate::media_stream::track_local::TrackLocalEvent;
 use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use crate::media_stream::track_remote::TrackRemoteEvent;
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
+use crate::peer_connection::transport::{tcp_mux, udp_mux};
 use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
 pub use rtc::interceptor::Registry;
 
@@ -114,17 +115,24 @@ pub use rtc::peer_connection::{
         setting_engine::{SettingEngine, SettingEngineBuilder},
     },
     event::{
-        RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent,
-        RTCPeerConnectionIceEvent, RTCTrackEvent,
+        RTCDataChannelEvent, RTCIceCandidateErrorCause, RTCPeerConnectionEvent,
+        RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent, RTCTrackEvent,
     },
     sdp::{RTCSdpType, RTCSessionDescription},
     state::{
         RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState,
     },
     transport::{
-        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters, RTCIceProtocol,
+        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters,
+        RTCIceProtocol, RTCIceServerTransportProtocol,
     },
 };
+/// The TURN over TLS configuration types `SettingEngineBuilder::with_turn_tls` takes, and the
+/// `rustls` that names a `TurnTlsTrust`'s root store or verifier.
+#[cfg(feature = "turn-tls")]
+pub mod turn_tls {
+    pub use rtc::turn::tls::{TurnTlsConfig, TurnTlsConfigError, TurnTlsTrust, rustls};
+}
 
 /// Trait for handling peer connection events asynchronously
 ///
@@ -187,6 +195,8 @@ pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
     handler: Option<Arc<dyn PeerConnectionEventHandler>>,
     udp_addrs: Vec<A>,
     tcp_addrs: Vec<A>,
+    udp_mux: Option<Arc<dyn udp_mux::UDPMux>>,
+    tcp_mux: Option<Arc<dyn tcp_mux::TCPMux>>,
     dedicated_reactor_pool_size: usize,
     data_channel_send_buffer_limit: usize,
     /// Held rather than forwarded immediately, so [`build`](Self::build) can resolve the crypto
@@ -202,6 +212,8 @@ impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
             handler: None,
             udp_addrs: vec![],
             tcp_addrs: vec![],
+            udp_mux: None,
+            tcp_mux: None,
             dedicated_reactor_pool_size: 0,
             setting_engine: SettingEngine::default(),
             // `usize::MAX` = unbounded: no send back-pressure unless the application
@@ -271,8 +283,15 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// candidates — a wildcard socket's local address is `0.0.0.0`, which no peer can dial — and
     /// what lets an ICE restart after a network handover pick up the interfaces the device has
     /// *now* rather than the ones it had when the connection was built. Pass a concrete address
-    /// to bind exactly one interface. If no usable interface exists, the wildcard is bound as
-    /// given, so the connection can still come up over a relay.
+    /// to bind exactly one address. Without filters, if no usable interface exists,
+    /// the wildcard is bound as given so the connection can still use a relay.
+    ///
+    /// The setting engine's IP and interface filters apply to wildcard, explicit
+    /// and DNS-resolved addresses on each bind. A name filter requires a matching
+    /// local interface. With either filter set, an empty selection never falls
+    /// back to an unrestricted wildcard. Building fails if no transport remains.
+    /// For shared muxes the filters restrict candidate addresses per connection.
+    /// They cannot change an existing listener or the OS routing table.
     ///
     /// Port `0` picks an ephemeral port per socket, freshly on every rebind.
     pub fn with_udp_addrs(mut self, udp_addrs: Vec<A>) -> Self {
@@ -285,6 +304,41 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Resolved and expanded exactly like [`with_udp_addrs`](Self::with_udp_addrs).
     pub fn with_tcp_addrs(mut self, tcp_addrs: Vec<A>) -> Self {
         self.tcp_addrs = tcp_addrs;
+        self
+    }
+
+    /// Shares one UDP socket across connections instead of binding per connection.
+    ///
+    /// The mux owns the socket; this connection registers on it under its ICE ufrag and
+    /// receives the datagrams routed to that ufrag. This is the deployment shape of servers
+    /// like SRS or mediamtx: exactly one UDP port to open or forward, however many
+    /// connections the process serves. See [`udp_mux`] for how routing works and the
+    /// constraints (host candidates only).
+    ///
+    /// Mutually exclusive with [`with_udp_addrs`](Self::with_udp_addrs): the mux owns the
+    /// socket, so there is nothing left for a per-connection bind. ICE credentials are not
+    /// pinned by the mux — the driver registers the pair the local description carries at
+    /// each gathering phase, and re-registers under the rotated pair on an ICE restart.
+    /// Leave both ICE credentials unset to support restarts. When either value is pinned,
+    /// the core reuses it, so muxed connections reject local and remote ICE restarts
+    /// before changing the active session (RFC 8445 §9).
+    pub fn with_udp_mux(mut self, udp_mux: Arc<dyn udp_mux::UDPMux>) -> Self {
+        self.udp_mux = Some(udp_mux);
+        self
+    }
+
+    /// Shares one ICE-TCP listener across connections instead of binding per connection.
+    ///
+    /// The TCP sibling of [`with_udp_mux`](Self::with_udp_mux), for networks that block UDP:
+    /// the mux owns the listener and dispatches each accepted stream to its connection by the
+    /// ufrag in its first STUN frame. Only the passive side is multiplexed — active ICE-TCP
+    /// connects are outbound dials and work with or without a mux. See [`tcp_mux`].
+    ///
+    /// Mutually exclusive with [`with_tcp_addrs`](Self::with_tcp_addrs), and combinable with
+    /// [`with_udp_mux`](Self::with_udp_mux): one connection may ride both muxes, and the same
+    /// credentials (pinned or agent-generated) are registered on both.
+    pub fn with_tcp_mux(mut self, tcp_mux: Arc<dyn tcp_mux::TCPMux>) -> Self {
+        self.tcp_mux = Some(tcp_mux);
         self
     }
 
@@ -367,9 +421,50 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         };
         self.setting_engine
             .set_crypto_provider(crypto_provider.clone());
-        let mdns_mode = self.setting_engine.multicast_dns().mode;
+
+        // A muxed connection registers its ICE credentials with the mux once they are
+        // observable: the agent-generated pair is read from the local description at each
+        // gathering phase (see `PeerConnectionDriver::sync_mux_credentials`), so an ICE
+        // restart rotates the mux's routing key per RFC 8445. Credentials the application
+        // pinned on the setting engine are known before any SDP exists, so they are handed to
+        // the driver here and registered eagerly at the first bind — a duplicate pinned ufrag
+        // then fails this `build` the way a failed bind does.
+        // A partial pair is completed by the agent and registered from SDP. Remember
+        // either pinned value because it would be reused on an ICE restart. One pinned pair
+        // covers both muxes.
+        let muxed = self.udp_mux.is_some() || self.tcp_mux.is_some();
+        let mux_pinned_credentials = if muxed {
+            let (ufrag, pwd) = self.setting_engine.ice_credentials();
+            if !ufrag.is_empty() || !pwd.is_empty() {
+                Some((ufrag.to_owned(), pwd.to_owned()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if self.udp_mux.is_some() && !self.udp_addrs.is_empty() {
+            return Err(Error::Other(
+                "`with_udp_addrs` and `with_udp_mux` are mutually exclusive: the mux owns \
+                 the socket, there is nothing left to bind"
+                    .to_owned(),
+            ));
+        }
+        if self.tcp_mux.is_some() && !self.tcp_addrs.is_empty() {
+            return Err(Error::Other(
+                "`with_tcp_addrs` and `with_tcp_mux` are mutually exclusive: the mux owns \
+                 the listener, there is nothing left to bind"
+                    .to_owned(),
+            ));
+        }
+        let udp_mux = self.udp_mux;
+        let tcp_mux = self.tcp_mux;
+
+        let filters = self.setting_engine.ice_candidate_filters().clone();
+        let mdns = self.setting_engine.multicast_dns().clone();
         let turn_allocation_refresh_interval_cap =
             self.setting_engine.turn_allocation_refresh_interval_cap();
+        let turn_tls = transport::turn_stream::turn_tls_setting(&self.setting_engine);
         // One switch, two halves (webrtc#868). The core reads this to drop the previous
         // generation's local candidates on restart; this layer reads the same flag to replace the
         // sockets those candidates named. Exposing a second builder knob here would let the two
@@ -398,13 +493,18 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
             runtime,
             self.handler
                 .ok_or_else(|| std::io::Error::other("no event handler found"))?,
-            mdns_mode,
+            mdns,
+            filters,
             discard_local_candidates_during_ice_restart,
             self.udp_addrs,
             self.tcp_addrs,
+            udp_mux,
+            tcp_mux,
+            mux_pinned_credentials,
             self.dedicated_reactor_pool_size,
             data_channel_send_buffer_limit,
             turn_allocation_refresh_interval_cap,
+            turn_tls,
             crypto_provider,
         )
         .await
@@ -749,6 +849,11 @@ pub(crate) struct PeerConnectionImpl {
     /// left running on a pool thread if the connection is dropped without an explicit
     /// `close()`. (`close()` itself treats both runtimes alike.)
     dedicated_reactor: bool,
+    /// Whether this connection shares a UDP mux. A mux gathers host candidates only, so a
+    /// relay-only ICE policy is rejected at `set_configuration` instead of silently gathering
+    /// nothing.
+    is_muxed: bool,
+    mux_has_pinned_credentials: bool,
 }
 
 pub(crate) struct PeerConnectionRef {
@@ -960,7 +1065,19 @@ impl PeerConnectionRef {
     /// sees `closing` and skips.
     pub(crate) async fn end_event_streams(&self) {
         self.data_channel_events_tx.lock().await.clear();
-        self.track_remote_events_tx.lock().await.clear();
+        // Closing the connection ends every remote track (W3C webrtc-pc, "stop sending and
+        // receiving", which fires an event); the driver stops before it would relay the core's
+        // `OnClose`, so say it here. Best effort, as for the driver's own lifecycle sends.
+        for (evt_tx, _) in self
+            .track_remote_events_tx
+            .lock()
+            .await
+            .drain()
+            .map(|(_, v)| v)
+        {
+            // overflow: DROPS — best effort on the way out; the stream ends either way.
+            let _ = evt_tx.try_send(TrackRemoteEvent::OnEnded);
+        }
         self.track_local_events_tx.lock().await.clear();
     }
 
@@ -1012,19 +1129,33 @@ impl PeerConnectionRef {
 }
 
 impl PeerConnectionImpl {
+    fn check_mux_restart(&self) -> Result<()> {
+        if self.mux_has_pinned_credentials {
+            return Err(Error::Other(
+                "a UDP mux ICE restart requires both ICE credentials to rotate (RFC 8445 §9). Leave both credentials unpinned".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new peer connection with a custom runtime
     #[allow(clippy::too_many_arguments)] // private constructor fanned out from the builder
     async fn new<A: ToSocketAddrs + Send + 'static>(
         core: RTCPeerConnection,
         runtime: Arc<dyn Runtime>,
         handler: Arc<dyn PeerConnectionEventHandler>,
-        mdns_mode: MulticastDnsMode,
+        mdns: MulticastDNS,
+        filters: IceCandidateFilters,
         discard_local_candidates_during_ice_restart: bool,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
+        udp_mux: Option<Arc<dyn udp_mux::UDPMux>>,
+        tcp_mux: Option<Arc<dyn tcp_mux::TCPMux>>,
+        mux_pinned_credentials: Option<(String, String)>,
         dedicated_reactor_pool_size: usize,
         data_channel_send_buffer_limit: usize,
         turn_allocation_refresh_interval_cap: Option<Duration>,
+        turn_tls: transport::turn_stream::TurnTlsSetting,
         crypto_provider: Arc<dyn crypto::RTCCryptoProvider>,
     ) -> Result<Self> {
         let configuration = core.get_configuration();
@@ -1056,6 +1187,8 @@ impl PeerConnectionImpl {
             driver_handle: Mutex::new(None),
             driver_stopped: Mutex::new(None),
             dedicated_reactor: dedicated_reactor_pool_size > 0,
+            is_muxed: udp_mux.is_some(),
+            mux_has_pinned_credentials: mux_pinned_credentials.is_some(),
         };
 
         // Init-result oneshot. `new()` awaits this so that socket wrapping and
@@ -1080,12 +1213,17 @@ impl PeerConnectionImpl {
                 inner,
                 udp_addrs,
                 tcp_addrs,
-                mdns_mode,
+                udp_mux,
+                tcp_mux,
+                mux_pinned_credentials,
+                mdns,
+                filters,
                 ice_servers,
                 ice_gather_policy,
                 crypto_provider,
                 discard_local_candidates_during_ice_restart,
                 turn_allocation_refresh_interval_cap,
+                turn_tls,
             );
 
             if let Err(e) = driver.event_loop(driver_event_rx, init_tx).await {
@@ -1227,6 +1365,7 @@ impl PeerConnection for PeerConnectionImpl {
         // An application can restart either way — `restart_ice()` or the offer option — and both
         // have to reach the socket rebind.
         if options.as_ref().is_some_and(|options| options.ice_restart) {
+            self.check_mux_restart()?;
             self.inner.mark_ice_restart_rebind_pending();
         }
         let mut core = self.inner.core.lock().await;
@@ -1286,9 +1425,11 @@ impl PeerConnection for PeerConnectionImpl {
             // carrying new ICE credentials, and the core restarts implicitly while applying it.
             // Arm before applying, because the core updates the remote credentials as it goes —
             // afterwards there is nothing left to compare against.
-            if self.inner.discard_local_candidates_during_ice_restart
+            if (self.mux_has_pinned_credentials
+                || self.inner.discard_local_candidates_during_ice_restart)
                 && will_restart_ice(&core, &desc)
             {
+                self.check_mux_restart()?;
                 self.inner.mark_ice_restart_rebind_pending();
             }
 
@@ -1373,6 +1514,7 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn restart_ice(&self) -> Result<()> {
+        self.check_mux_restart()?;
         {
             let mut core = self.inner.core.lock().await;
             core.restart_ice();
@@ -1393,6 +1535,19 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn set_configuration(&self, configuration: RTCConfiguration) -> Result<()> {
+        // A mux gathers host candidates only and drops ICE servers, so relay-only would gather
+        // nothing. Fail at the API boundary rather than killing the driver after the call has
+        // already reported success.
+        if self.is_muxed
+            && configuration.ice_transport_policy()
+                == rtc::peer_connection::configuration::RTCIceTransportPolicy::Relay
+        {
+            return Err(Error::Other(
+                "a muxed connection gathers host candidates only and cannot use a relay-only \
+                 ICE transport policy"
+                    .to_owned(),
+            ));
+        }
         let (ice_servers, ice_transport_policy) = {
             let mut core = self.inner.core.lock().await;
             core.set_configuration(configuration)?;
@@ -1633,7 +1788,7 @@ impl PeerConnection for PeerConnectionImpl {
 }
 
 #[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
-pub(crate) use tests::new_test_peer_connection;
+pub(crate) use tests::{new_test_peer_connection, new_test_peer_connection_with_handler};
 
 // A built-in provider is required: these construct real peer connections, and construction
 // resolves a provider. The no-built-in configuration is exercised by the provider tests in
@@ -1667,11 +1822,34 @@ mod tests {
         Arc<PeerConnectionRef>,
         crate::runtime::Receiver<PeerConnectionDriverEvent>,
     ) {
+        build_test_peer_connection(
+            Arc::new(DummyHandler),
+            discard_local_candidates_during_ice_restart,
+        )
+    }
+
+    /// A test connection whose events go to `handler`.
+    pub(crate) async fn new_test_peer_connection_with_handler(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+    ) -> (
+        Arc<PeerConnectionRef>,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
+        build_test_peer_connection(handler, false)
+    }
+
+    /// A test connection whose events go to `handler`, with the ICE-restart rebind setting given.
+    fn build_test_peer_connection(
+        handler: Arc<dyn PeerConnectionEventHandler>,
+        discard_local_candidates_during_ice_restart: bool,
+    ) -> (
+        Arc<PeerConnectionRef>,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
         let core = RTCPeerConnectionBuilder::new()
             .build(Instant::now())
             .unwrap();
         let runtime = default_runtime().expect("test requires a runtime feature");
-        let handler: Arc<dyn PeerConnectionEventHandler> = Arc::new(DummyHandler);
         let (driver_event_tx, driver_event_rx) = channel::<PeerConnectionDriverEvent>(1);
 
         let inner = Arc::new(PeerConnectionRef {
@@ -1759,6 +1937,8 @@ mod tests {
                 driver_handle: Mutex::new(None),
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
+                is_muxed: false,
+                mux_has_pinned_credentials: false,
             };
 
             let _dc = pc.create_data_channel("test", None).await.unwrap();
@@ -1783,6 +1963,8 @@ mod tests {
                 driver_handle: Mutex::new(None),
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
+                is_muxed: false,
+                mux_has_pinned_credentials: false,
             };
             let registration = inner.data_channel_events_tx.lock().await;
             let mut creating = Box::pin(connection.create_data_channel("cancelled", None));
@@ -2201,6 +2383,418 @@ mod virtual_clock_tests {
             let (offerer, answerer) = connect_pair(&network).await;
             assert!(offerer.rec.saw_ice(RTCIceConnectionState::Connected));
             assert!(answerer.rec.saw_ice(RTCIceConnectionState::Connected));
+        }));
+    }
+}
+
+/// Closing a connection whose selected pair runs through a TURN relay.
+///
+/// Every peer and the TURN server share one [`MockRuntime`], and time moves only when all of
+/// its tasks are parked, straight to the next timer. Nothing here depends on how fast the task
+/// threads run, so each outcome is the one the protocol produces, not a race.
+#[cfg(all(test, feature = "runtime-mock"))]
+mod relayed_close_tests {
+    use super::*;
+    use crate::runtime::mock::MockRuntime;
+    use rtc::shared::{TransportContext, TransportProtocol};
+    use rtc::stun::message::{
+        CLASS_INDICATION, CLASS_REQUEST, Getter, METHOD_REFRESH, METHOD_SEND,
+        Message as StunMessage,
+    };
+    use rtc::turn::proto::lifetime::Lifetime;
+    use rtc::turn::server::{AllocationId, Authenticator, Event, Server, ServerConfig};
+    use std::net::SocketAddr;
+    use std::sync::Mutex as StdMutex;
+
+    const PASSWORD: &str = "pass";
+
+    /// What a TURN client sent the server on its control connection.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ControlDatagram {
+        /// Application data for a peer: ChannelData or a Send indication.
+        Data,
+        /// A Refresh request with this LIFETIME; zero releases the allocation.
+        Refresh(Duration),
+        /// Any other TURN message.
+        Other,
+    }
+
+    impl ControlDatagram {
+        fn classify(datagram: &[u8]) -> Self {
+            if datagram.first().is_some_and(|byte| byte & 0xc0 == 0x40) {
+                return Self::Data;
+            }
+            let mut message = StunMessage::new();
+            message.raw = datagram.to_vec();
+            if message.decode().is_err() {
+                return Self::Other;
+            }
+            if message.typ.method == METHOD_SEND && message.typ.class == CLASS_INDICATION {
+                return Self::Data;
+            }
+            if message.typ.method == METHOD_REFRESH && message.typ.class == CLASS_REQUEST {
+                let mut lifetime = Lifetime::default();
+                return match lifetime.get_from(&message) {
+                    Ok(()) => Self::Refresh(lifetime.0),
+                    Err(_) => Self::Other,
+                };
+            }
+            Self::Other
+        }
+    }
+
+    struct AnyUser;
+
+    impl Authenticator for AnyUser {
+        fn credential_key(&self, username: &str, realm: &str) -> Option<Vec<u8>> {
+            rtc::stun::integrity::MessageIntegrity::long_term_integrity_key(
+                username.into(),
+                realm.into(),
+                PASSWORD.into(),
+                rtc::crypto::default_provider().ok()?.crypto(),
+            )
+            .ok()
+        }
+
+        fn allow_peer(&self, _username: &str, _peer: SocketAddr) -> bool {
+            true
+        }
+    }
+
+    /// rtc's sans-I/O UDP TURN server, hosted on the mock network, recording what each client
+    /// sends on its control connection.
+    struct MockTurnServer {
+        addr: SocketAddr,
+        server: StdMutex<Server>,
+        control: Arc<dyn crate::runtime::AsyncUdpSocket>,
+        relays: StdMutex<HashMap<AllocationId, Arc<dyn crate::runtime::AsyncUdpSocket>>>,
+        next_port: StdMutex<u16>,
+        received: StdMutex<Vec<(SocketAddr, ControlDatagram)>>,
+        runtime: Arc<MockRuntime>,
+    }
+
+    impl MockTurnServer {
+        fn start(runtime: &Arc<MockRuntime>) -> Arc<Self> {
+            let addr: SocketAddr = "127.0.0.2:3478".parse().unwrap();
+            let server = Server::new(
+                ServerConfig::default(),
+                Arc::new(AnyUser),
+                rtc::crypto::default_provider().unwrap(),
+                runtime.now(),
+            )
+            .unwrap();
+            let host = Arc::new(Self {
+                addr,
+                server: StdMutex::new(server),
+                control: runtime.network().bind(addr).unwrap(),
+                relays: StdMutex::new(HashMap::new()),
+                next_port: StdMutex::new(40000),
+                received: StdMutex::new(Vec::new()),
+                runtime: Arc::clone(runtime),
+            });
+            let serving = Arc::clone(&host);
+            runtime.spawn(Box::pin(async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((n, from)) = serving.control.recv_from(&mut buf).await {
+                    serving
+                        .received
+                        .lock()
+                        .unwrap()
+                        .push((from, ControlDatagram::classify(&buf[..n])));
+                    let transport = TransportContext {
+                        local_addr: serving.addr,
+                        peer_addr: from,
+                        ecn: None,
+                        transport_protocol: TransportProtocol::UDP,
+                    };
+                    let now = serving.runtime.now();
+                    let _ =
+                        serving
+                            .server
+                            .lock()
+                            .unwrap()
+                            .handle_datagram(now, transport, &buf[..n]);
+                    serving.pump();
+                }
+            }));
+            host
+        }
+
+        fn url(&self) -> String {
+            format!("turn:{}?transport=udp", self.addr)
+        }
+
+        fn allocation_count(&self) -> usize {
+            self.server.lock().unwrap().allocation_count()
+        }
+
+        /// What `client` sent on its control connection, oldest first.
+        fn received_from(&self, client: SocketAddr) -> Vec<ControlDatagram> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(from, _)| *from == client)
+                .map(|(_, datagram)| *datagram)
+                .collect()
+        }
+
+        /// The client whose control connection released an allocation.
+        fn releasing_client(&self) -> Option<SocketAddr> {
+            self.received
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, datagram)| *datagram == ControlDatagram::Refresh(Duration::ZERO))
+                .map(|(from, _)| *from)
+        }
+
+        /// Carries out every network action the server has queued.
+        fn pump(self: &Arc<Self>) {
+            loop {
+                let event = self.server.lock().unwrap().poll_event();
+                let Some(event) = event else {
+                    return;
+                };
+                match event {
+                    Event::AllocateRelay { allocation_id, .. } => self.bind_relay(allocation_id),
+                    Event::ReleaseRelay { allocation_id } => {
+                        self.relays.lock().unwrap().remove(&allocation_id);
+                    }
+                    Event::SendToClient { transport, data } => {
+                        let _ = futures::FutureExt::now_or_never(
+                            self.control.send_to(&data, transport.peer_addr),
+                        );
+                    }
+                    Event::SendToPeer {
+                        allocation_id,
+                        peer,
+                        data,
+                    } => {
+                        let relay = self.relays.lock().unwrap().get(&allocation_id).cloned();
+                        if let Some(relay) = relay {
+                            let _ = futures::FutureExt::now_or_never(relay.send_to(&data, peer));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn bind_relay(self: &Arc<Self>, allocation_id: AllocationId) {
+            let port = {
+                let mut next_port = self.next_port.lock().unwrap();
+                *next_port += 1;
+                *next_port
+            };
+            let relay_addr = SocketAddr::new(self.addr.ip(), port);
+            let relay: Arc<dyn crate::runtime::AsyncUdpSocket> =
+                self.runtime.network().bind(relay_addr).unwrap();
+            self.relays
+                .lock()
+                .unwrap()
+                .insert(allocation_id, Arc::clone(&relay));
+            let now = self.runtime.now();
+            let _ =
+                self.server
+                    .lock()
+                    .unwrap()
+                    .complete_allocate(now, allocation_id, Ok(relay_addr));
+            let serving = Arc::clone(self);
+            self.runtime.spawn(Box::pin(async move {
+                let mut buf = vec![0u8; 2048];
+                while let Ok((n, from)) = relay.recv_from(&mut buf).await {
+                    if !serving.relays.lock().unwrap().contains_key(&allocation_id) {
+                        return;
+                    }
+                    let now = serving.runtime.now();
+                    let _ = serving.server.lock().unwrap().handle_peer_data(
+                        now,
+                        allocation_id,
+                        from,
+                        &buf[..n],
+                    );
+                    serving.pump();
+                }
+            }));
+        }
+    }
+
+    /// What one peer has reported through its handler.
+    #[derive(Default)]
+    struct Observed {
+        connection: StdMutex<Vec<RTCPeerConnectionState>>,
+        candidates: StdMutex<Vec<RTCIceCandidateInit>>,
+        channel_opened: AtomicBool,
+        channel_closed: Arc<AtomicBool>,
+        runtime: StdMutex<Option<Arc<MockRuntime>>>,
+    }
+
+    impl Observed {
+        fn saw(&self, state: RTCPeerConnectionState) -> bool {
+            self.connection.lock().unwrap().contains(&state)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for Observed {
+        async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+            self.connection.lock().unwrap().push(state);
+        }
+
+        async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+            if let Ok(init) = event.candidate.to_json() {
+                self.candidates.lock().unwrap().push(init);
+            }
+        }
+
+        async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
+            self.channel_opened.store(true, Ordering::SeqCst);
+            let closed = Arc::clone(&self.channel_closed);
+            let runtime = self.runtime.lock().unwrap().clone().unwrap();
+            runtime.spawn(Box::pin(async move {
+                while let Some(event) = data_channel.poll().await {
+                    if matches!(event, DataChannelEvent::OnClose) {
+                        break;
+                    }
+                }
+                closed.store(true, Ordering::SeqCst);
+            }));
+        }
+    }
+
+    struct RelayedPeer {
+        pc: Box<dyn PeerConnection>,
+        observed: Arc<Observed>,
+    }
+
+    /// A peer that may only use relay candidates from `turn`.
+    async fn relayed_peer(runtime: &Arc<MockRuntime>, turn: &MockTurnServer) -> RelayedPeer {
+        let observed = Arc::new(Observed::default());
+        *observed.runtime.lock().unwrap() = Some(Arc::clone(runtime));
+        let configuration = RTCConfigurationBuilder::new()
+            .with_ice_servers(vec![RTCIceServer {
+                urls: vec![turn.url()],
+                username: "user".into(),
+                credential: PASSWORD.into(),
+            }])
+            .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
+            .build();
+        let setting_engine = SettingEngineBuilder::new()
+            .with_multicast_dns_mode(rtc::ice::mdns::MulticastDnsMode::Disabled)
+            .build();
+        let pc = PeerConnectionBuilder::new()
+            .with_configuration(configuration)
+            .with_setting_engine(setting_engine)
+            .with_runtime(Arc::clone(runtime) as Arc<dyn Runtime>)
+            .with_handler(Arc::clone(&observed) as Arc<dyn PeerConnectionEventHandler>)
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await
+            .expect("a relay-only peer connection builds on the mock runtime");
+        RelayedPeer {
+            pc: Box::new(pc),
+            observed,
+        }
+    }
+
+    /// Lets every task run to a standstill, then moves time to the next timer. Returns `false`
+    /// when no timer is pending, since nothing else can happen then.
+    fn step(runtime: &MockRuntime) -> bool {
+        runtime.run_until_idle();
+        let Some(delay) = runtime.clock().next_deadline() else {
+            return false;
+        };
+        runtime.clock().advance(delay);
+        true
+    }
+
+    /// Negotiates, trickling candidates, until the offerer is connected and the answerer has
+    /// its data channel.
+    async fn connect(runtime: &MockRuntime, offerer: &RelayedPeer, answerer: &RelayedPeer) {
+        offerer.pc.create_data_channel("probe", None).await.unwrap();
+        let offer = offerer.pc.create_offer(None).await.unwrap();
+        offerer
+            .pc
+            .set_local_description(offer.clone())
+            .await
+            .unwrap();
+        answerer.pc.set_remote_description(offer).await.unwrap();
+        let answer = answerer.pc.create_answer(None).await.unwrap();
+        answerer
+            .pc
+            .set_local_description(answer.clone())
+            .await
+            .unwrap();
+        offerer.pc.set_remote_description(answer).await.unwrap();
+        let deadline = runtime.clock().elapsed() + Duration::from_secs(30);
+        while runtime.clock().elapsed() < deadline {
+            runtime.run_until_idle();
+            let offered = std::mem::take(&mut *offerer.observed.candidates.lock().unwrap());
+            for candidate in offered {
+                answerer.pc.add_ice_candidate(candidate).await.unwrap();
+            }
+            let answered = std::mem::take(&mut *answerer.observed.candidates.lock().unwrap());
+            for candidate in answered {
+                offerer.pc.add_ice_candidate(candidate).await.unwrap();
+            }
+            runtime.run_until_idle();
+            if offerer.observed.saw(RTCPeerConnectionState::Connected)
+                && answerer.observed.channel_opened.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            assert!(step(runtime), "stalled before connecting");
+        }
+        panic!(
+            "no relayed connection within 30 s of virtual time; offerer {:?}, answerer {:?}",
+            offerer.observed.connection.lock().unwrap(),
+            answerer.observed.connection.lock().unwrap()
+        );
+    }
+
+    /// `close()` on a relayed connection sends its SCTP ABORT and DTLS `close_notify` through
+    /// the relay before it releases the allocation, so the remote peer's data channel closes
+    /// at once instead of the remote waiting out ICE consent, and the allocation is released.
+    #[test]
+    fn closing_a_relayed_connection_reaches_the_peer_before_the_release() {
+        let runtime = Arc::new(MockRuntime::new());
+        runtime.clock().advance(Duration::from_secs(3600));
+        runtime.block_on(Box::pin(async {
+            let turn = MockTurnServer::start(&runtime);
+            let offerer = relayed_peer(&runtime, &turn).await;
+            let answerer = relayed_peer(&runtime, &turn).await;
+            connect(&runtime, &offerer, &answerer).await;
+            assert_eq!(turn.allocation_count(), 2);
+            let sent_before_close = turn.received.lock().unwrap().len();
+
+            offerer.pc.close().await.unwrap();
+            runtime.run_until_idle();
+
+            assert!(
+                answerer.observed.channel_closed.load(Ordering::SeqCst),
+                "the answerer's data channel is still open after the offerer closed"
+            );
+            assert_eq!(turn.allocation_count(), 1);
+            let offerer_control = turn.releasing_client().expect("a release");
+            let after_close: Vec<ControlDatagram> = turn
+                .received_from(offerer_control)
+                .into_iter()
+                .skip(
+                    turn.received.lock().unwrap()[..sent_before_close]
+                        .iter()
+                        .filter(|(from, _)| *from == offerer_control)
+                        .count(),
+                )
+                .collect();
+            assert_eq!(
+                after_close,
+                vec![
+                    ControlDatagram::Data,
+                    ControlDatagram::Data,
+                    ControlDatagram::Refresh(Duration::ZERO),
+                ]
+            );
         }));
     }
 }

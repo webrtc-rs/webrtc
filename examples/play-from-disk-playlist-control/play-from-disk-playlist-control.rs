@@ -692,8 +692,6 @@ async fn stream_playlist_audio(
         if switch >= 0 && (switch as usize) < tracks.len() {
             current_track.store(switch, Ordering::SeqCst);
             page_idx = 0;
-            let now_msg = build_now_playing_message(&tracks, switch as usize);
-            let _ = playlist_channel.send_text(&now_msg).await;
         } else {
             page_idx += 1;
         }
@@ -715,7 +713,14 @@ async fn handle_playlist_command(
     playlist_channel: &Arc<dyn DataChannel>,
 ) {
     let limit = tracks.len() as i32;
-    let current = current_track.load(Ordering::SeqCst);
+    // Account for an unapplied switch so back-to-back commands within one
+    // 20 ms audio page tick advance from the newly requested track.
+    let pending = switch_track.load(Ordering::SeqCst);
+    let current = if pending >= 0 {
+        pending
+    } else {
+        current_track.load(Ordering::SeqCst)
+    };
     let mut next = -1i32;
 
     match command {

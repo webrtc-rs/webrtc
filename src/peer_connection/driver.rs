@@ -6,12 +6,19 @@ use super::transport::stun_gatherer::{
     RTCStunGatherEventIn, RTCStunGatherEventOut, RTCStunGatherer,
 };
 use super::transport::turn_relayer::{RTCTurnRelayEventIn, RTCTurnRelayEventOut, RTCTurnRelayer};
+use super::transport::turn_stream::{
+    ConnectedTurnStream, TurnStreamConnectError, TurnStreamConnectId, TurnTlsSetting,
+};
+use super::transport::{Resolution, ResolutionRequest, resolve_ice_servers};
 use crate::data_channel::{DataChannelEvent, DataChannelImpl, RTCDataChannelId};
 use crate::media_stream::track_local::TrackLocalEvent;
 use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::PeerConnectionRef;
-use crate::peer_connection::transport::tcp_transport::{RTCTcpTransport, TcpPassiveDialer};
+use crate::peer_connection::ice_credentials;
+use crate::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxConnHandle, TcpMuxedConn};
+use crate::peer_connection::transport::tcp_transport::{self, RTCTcpTransport, TcpPassiveDialer};
+use crate::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle};
 use crate::peer_connection::transport::{
     MAX_GSO_BATCH_BYTES, MAX_GSO_SEGMENTS, MIN_GSO_RUN, SocketRecvResult, UDP_RECV_BUF_LEN,
     gro_recv_buf_len, is_retryable_socket_recv_error,
@@ -19,7 +26,7 @@ use crate::peer_connection::transport::{
 use crate::rtp_transceiver::rtp_receiver::RtpReceiverImpl;
 use crate::rtp_transceiver::{RtpReceiver, RtpTransceiverImpl};
 use crate::runtime::{
-    AsyncTcpStream, AsyncUdpSocket, EcnCodepoint, Receiver, RecvMeta, Sender, Transmit,
+    AsyncTcpStream, AsyncUdpSocket, EcnCodepoint, Receiver, RecvMeta, Runtime, Sender, Transmit,
     TrySendError, channel,
 };
 use bytes::{Bytes, BytesMut};
@@ -31,23 +38,26 @@ use rtc::ice::candidate::Candidate;
 use rtc::ice::mdns::MulticastDnsMode;
 use rtc::mdns::{MDNS_PORT, MulticastSocket};
 use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
-use rtc::peer_connection::event::{RTCDataChannelEvent, RTCPeerConnectionEvent, RTCTrackEvent};
+use rtc::peer_connection::event::{
+    RTCDataChannelEvent, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent, RTCTrackEvent,
+};
 use rtc::peer_connection::message::{RTCMessage, TaggedRTCMessage};
-use rtc::peer_connection::state::RTCIceGatheringState;
+use rtc::peer_connection::state::{RTCIceConnectionState, RTCIceGatheringState};
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use rtc::rtp_transceiver::{RTCRtpReceiverId, RTCRtpSenderId};
 use rtc::sansio::Protocol;
 use rtc::shared::error::{Error, Result};
-use rtc::shared::ifaces::ifaces;
-use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
+use rtc::shared::ifaces::{Interface, ifaces};
+use rtc::shared::{FiveTuple, FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
 use rtc::{rtcp, rtp};
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io::IoSliceMut;
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -116,6 +126,10 @@ pub(crate) const DRIVER_TO_TRACK_REMOTE_EVENT_CHANNEL_CAPACITY: usize = 256;
 pub(crate) const DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY: usize = 256;
 
 const DEFAULT_TIMEOUT_DURATION: Duration = Duration::from_secs(86400); // 1 day duration
+/// How long a TCP connection to a TURN server may take before that server is given up on.
+/// Gathering waits for it, so it is bounded well under what an application waits for
+/// gathering to complete.
+const TURN_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The resolution at which an already-expired deadline is worth re-handling.
 ///
@@ -342,13 +356,15 @@ fn restage_retained_data_channel_events(
 /// boxed-future convenience (`send_to`), which would cost one heap allocation per datagram
 /// on the hot path. `segment_size` of `0` sends a single datagram; non-zero requests UDP
 /// GSO — only valid when the socket reports `max_gso_segments() > 1`. `ecn` carries the raw
-/// two codepoint bits.
+/// two codepoint bits. `src_ip` pins the datagram's source address on a wildcard socket (a
+/// shared mux socket is the case that needs it); `None` leaves the choice to the kernel.
 async fn send_datagrams(
     socket: &dyn AsyncUdpSocket,
     buf: &[u8],
     segment_size: usize,
     target: SocketAddr,
     ecn: Option<u8>,
+    src_ip: Option<IpAddr>,
 ) -> Result<usize> {
     let transmit = Transmit {
         destination: target,
@@ -357,7 +373,7 @@ async fn send_datagrams(
         // `0` means "no segmentation": hand the whole buffer over as one datagram rather
         // than asking the kernel to shred it into 0-byte segments.
         segment_size: (segment_size != 0).then_some(segment_size),
-        src_ip: None,
+        src_ip,
     };
     futures::future::poll_fn(|cx| socket.poll_send(cx, &transmit))
         .await
@@ -387,75 +403,76 @@ struct BindAddr {
 /// changed network (webrtc#874): a host name can point somewhere new, and — the case that matters
 /// on mobile — the set of local interfaces is different. Resolving late is what lets the rebind
 /// follow the handover instead of asking for an address that no longer exists.
-fn resolve_bind_addrs<A: ToSocketAddrs>(addrs: &[A]) -> Result<Vec<BindAddr>> {
-    let mut resolved: Vec<BindAddr> = Vec::new();
+fn resolve_bind_addrs<A: ToSocketAddrs>(
+    addrs: &[A],
+    filters: &IceCandidateFilters,
+) -> Result<Vec<BindAddr>> {
+    let mut addresses = Vec::new();
     for addr in addrs {
-        for addr in addr.to_socket_addrs()? {
-            if addr.ip().is_unspecified() {
-                expand_wildcard(addr, &mut resolved);
-            } else {
-                push_unique(&mut resolved, addr, false);
-            }
-        }
+        addresses.extend(addr.to_socket_addrs()?);
     }
-    Ok(resolved)
+    let need_names = filters.has_interface_filter() && !addresses.is_empty();
+    let interfaces = if need_names || addresses.iter().any(|a| a.ip().is_unspecified()) {
+        ifaces().unwrap_or_else(|err| {
+            warn!("Failed to enumerate local interfaces: {err}");
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    Ok(select_bind_addrs(&addresses, &interfaces, filters))
 }
 
-/// Expand a wildcard address (`0.0.0.0`, `[::]`) into one address per usable local interface of
-/// the same family, falling back to the wildcard itself when there is none.
-///
-/// A wildcard socket receives on every interface, so binding it verbatim is fine for I/O — but
-/// every host candidate is derived from the socket's local address (see
-/// [`RTCStunGatherer::gather_host_candidates`]), and for a wildcard socket that is `0.0.0.0:port`,
-/// an address no peer can use. Enumerating the interfaces here is what turns a wildcard into real
-/// host candidates, and it is what makes `0.0.0.0` mean "whatever interfaces exist at bind time":
-/// an ICE restart after a Wi-Fi/cellular handover re-enumerates and picks up the new address
-/// rather than rebinding the one that disappeared (webrtc#874).
-///
-/// Skipped: loopback (no peer can reach it), unspecified, and link-local addresses (`169.254/16`,
-/// `fe80::/10` — an IPv6 link-local is meaningless to the peer without its scope id, which does
-/// not survive into a candidate).
-fn expand_wildcard(wildcard: SocketAddr, out: &mut Vec<BindAddr>) {
-    let interfaces = match ifaces() {
-        Ok(interfaces) => interfaces,
-        Err(err) => {
-            // Nothing to enumerate from: bind the wildcard as configured. Host candidates are
-            // then as unusable as they were before this expansion existed, which is the right
-            // failure — the connection still works over srflx/relay.
-            warn!("Failed to enumerate local interfaces for {wildcard}: {err}");
-            push_unique(out, wildcard, false);
-            return;
-        }
-    };
-
-    let port = wildcard.port();
-    // Counts usable interfaces, not pushes: one already listed explicitly by the application is
-    // deduplicated away, and mistaking that for "no interface" would add the wildcard back
-    // alongside it.
-    let mut usable = 0;
-    for interface in interfaces {
-        let Some(addr) = interface.addr else { continue };
-        if addr.is_ipv4() != wildcard.is_ipv4() {
+/// Evaluate policy on the actual address before deduplication or binding.
+/// One IP may appear on more than one interface, including a rejected one.
+fn select_bind_addrs(
+    addresses: &[SocketAddr],
+    interfaces: &[Interface],
+    filters: &IceCandidateFilters,
+) -> Vec<BindAddr> {
+    let mut out = Vec::new();
+    for &addr in addresses {
+        if !addr.ip().is_unspecified() {
+            if filters.allows_ip(addr.ip())
+                && (!filters.has_interface_filter()
+                    || interfaces.iter().any(|iface| {
+                        iface.addr.is_some_and(|a| a.ip() == addr.ip())
+                            && filters.allows_interface(&iface.name)
+                    }))
+            {
+                push_unique(&mut out, addr, false);
+            }
             continue;
         }
-        let ip = addr.ip();
-        if ip.is_loopback() || ip.is_unspecified() || is_link_local(&ip) {
-            continue;
-        }
-        usable += 1;
-        push_unique(out, SocketAddr::new(ip, port), true);
-    }
 
-    if usable == 0 {
-        // A host with no usable interface of this family — a machine that is offline, or one
-        // where only loopback is up. Keep the wildcard so the bind still succeeds and the
-        // connection can come up over a relay.
-        debug!("No usable local interface to expand {wildcard} into; binding it as configured");
-        out.push(BindAddr {
-            addr: wildcard,
-            enumerated: false,
-        });
+        let mut usable = false;
+        for interface in interfaces {
+            let Some(local) = interface.addr else {
+                continue;
+            };
+            let ip = local.ip();
+            // A wildcard means every usable host address of its family.
+            // Link-local IPv6 addresses would lose their scope ID in SDP.
+            if local.is_ipv4() != addr.is_ipv4()
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || is_link_local(&ip)
+                || !filters.allows_interface(&interface.name)
+                || !filters.allows_ip(ip)
+            {
+                continue;
+            }
+            // An address already listed explicitly still counts as usable.
+            usable = true;
+            push_unique(&mut out, SocketAddr::new(ip, addr.port()), true);
+        }
+        // Preserve the relay fallback only when it cannot bypass a filter,
+        // including when interface enumeration failed.
+        if !usable && filters.is_empty() {
+            push_unique(&mut out, addr, false);
+        }
     }
+    out
 }
 
 fn push_unique(out: &mut Vec<BindAddr>, addr: SocketAddr, enumerated: bool) {
@@ -500,6 +517,19 @@ pub(crate) enum PeerConnectionDriverEvent {
         generation: u64,
         stream: Option<(FourTuple, Arc<dyn AsyncTcpStream>)>,
     },
+    /// The outcomes of resolving the ICE servers in a gatherer's `ResolutionRequest` `id`, in
+    /// request order. Resolution runs in a task of its own so a slow resolver never holds up
+    /// this loop, which also carries the peer's media and keepalives.
+    IceServersResolved {
+        gatherer: IceServerGatherer,
+        id: u64,
+        resolutions: Vec<Resolution>,
+    },
+    /// The outcome of a stream connect the TURN relayer asked for.
+    TurnTcpConnected(
+        TurnStreamConnectId,
+        std::result::Result<ConnectedTurnStream, TurnStreamConnectError>,
+    ),
     WriteNotify,
     UpdateIceConfiguration {
         ice_servers: Vec<RTCIceServer>,
@@ -507,6 +537,13 @@ pub(crate) enum PeerConnectionDriverEvent {
     },
     IceGathering,
     Close,
+}
+
+/// Which gatherer an [`IceServersResolved`](PeerConnectionDriverEvent::IceServersResolved) is for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum IceServerGatherer {
+    Stun,
+    Turn,
 }
 
 /// The driver for a peer connection
@@ -517,10 +554,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     stun_gatherer: RTCStunGatherer,
     turn_relayer: RTCTurnRelayer,
     tcp_transport: RTCTcpTransport,
-    /// The remote's passive ICE-TCP addresses. Outlives `tcp_transport`, which every rebind
-    /// replaces.
+    /// The remote's passive ICE-TCP addresses, retained across listener rebinds.
     tcp_passive: TcpPassiveDialer,
-    mdns_socket: Option<Arc<dyn AsyncUdpSocket>>,
+    mdns_socket: Option<MdnsSocket<Arc<dyn AsyncUdpSocket>>>,
     udp_sockets: HashMap<SocketAddr, Arc<dyn AsyncUdpSocket>>,
     /// Reused scratch buffer for concatenating a run of same-destination datagrams
     /// into one UDP GSO send (see [`flush_writes`](Self::flush_writes)).
@@ -528,6 +564,10 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     ice_gathering_active: bool,
     stun_gathering_complete: bool,
     turn_gathering_complete: bool,
+    /// Every local address the application has been shown in a local candidate, as the
+    /// candidate's own address or its related address. A candidate error names its local
+    /// address only if it is one of these (see [`withhold_unexposed_address`]).
+    exposed_local_addrs: HashSet<SocketAddr>,
     pending_ice_configuration: Option<(Vec<RTCIceServer>, RTCIceTransportPolicy)>,
     /// Data-channel events that did not fit in their channel's queue, kept in arrival order.
     ///
@@ -551,7 +591,37 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// than the ones that existed when the connection was built.
     udp_addrs: Vec<A>,
     tcp_addrs: Vec<A>,
-    mdns_mode: MulticastDnsMode,
+    /// The shared socket this connection rides on, when it is muxed. Mutually exclusive with
+    /// binding `udp_addrs` per connection; see
+    /// [`udp_mux`](crate::peer_connection::transport::udp_mux).
+    udp_mux: Option<Arc<dyn UDPMux>>,
+    /// Register a complete pinned pair at first bind so a duplicate ufrag fails
+    /// `build`. When either value is generated, [`Self::sync_mux_credentials`]
+    /// registers the completed pair from the local description instead. One pair covers both
+    /// muxes.
+    mux_pinned_credentials: Option<(String, String)>,
+    /// The connection's registration in `udp_mux`, registered once at first bind. On an ICE
+    /// restart the same registration gains the new ufrag via `add_ufrag` — its queue and
+    /// socket view never change. Kept separately from `udp_sockets`: that map keys the conn by
+    /// every advertised interface address for the write path, while the receive loop wants
+    /// exactly one entry for it.
+    mux_conn: Option<(UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>)>,
+    /// The exact credential pair registered on the mux(es) for this generation (a UDP mux and
+    /// a TCP mux share the connection's one pair).
+    mux_active_credentials: Option<(String, String)>,
+    /// ufrags a restart rotated away from, still routable until their grace ends.
+    mux_ufrag_expiry: VecDeque<(Instant, String)>,
+    /// The shared ICE-TCP listener this connection rides on, when it is muxed. Mutually
+    /// exclusive with binding `tcp_addrs` per connection; see
+    /// [`tcp_mux`](crate::peer_connection::transport::tcp_mux). Only the passive side is
+    /// muxed — active ICE-TCP connects are outbound dials and need no shared listener.
+    tcp_mux: Option<Arc<dyn TCPMux>>,
+    /// Poll the dispatch channel directly so its closure wakes the driver.
+    tcp_mux_conn: Option<(TCPMuxConnHandle, Arc<TcpMuxedConn>)>,
+    filters: IceCandidateFilters,
+    /// Eligible listener addresses for the current shared TCP registration.
+    tcp_mux_addrs: Vec<BindAddr>,
+    mdns: MulticastDNS,
     ice_servers: Vec<RTCIceServer>,
     ice_gather_policy: RTCIceTransportPolicy,
     crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
@@ -559,6 +629,8 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// old candidates and replacing the transports they name are the same decision (webrtc#868).
     discard_local_candidates_during_ice_restart: bool,
     turn_allocation_refresh_interval_cap: Option<Duration>,
+    /// The TLS configuration for `turns:` servers, from the setting engine.
+    turn_tls: TurnTlsSetting,
 }
 
 impl<A> PeerConnectionDriver<A>
@@ -576,12 +648,17 @@ where
         inner: Arc<PeerConnectionRef>,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
-        mdns_mode: MulticastDnsMode,
+        udp_mux: Option<Arc<dyn UDPMux>>,
+        tcp_mux: Option<Arc<dyn TCPMux>>,
+        mux_pinned_credentials: Option<(String, String)>,
+        mdns: MulticastDNS,
+        filters: IceCandidateFilters,
         ice_servers: Vec<RTCIceServer>,
         ice_gather_policy: RTCIceTransportPolicy,
         crypto_provider: Arc<dyn rtc::crypto::RTCCryptoProvider>,
         discard_local_candidates_during_ice_restart: bool,
         turn_allocation_refresh_interval_cap: Option<Duration>,
+        turn_tls: TurnTlsSetting,
     ) -> Self {
         let runtime = Arc::clone(&inner.runtime);
         Self {
@@ -604,25 +681,36 @@ where
             mdns_socket: None,
             udp_sockets: HashMap::new(),
             gso_scratch: Vec::new(),
-            tcp_transport: RTCTcpTransport::new(HashMap::new()),
+            tcp_transport: RTCTcpTransport::default(),
             tcp_passive: TcpPassiveDialer::default(),
             ice_gathering_active: false,
             stun_gathering_complete: false,
             turn_gathering_complete: false,
+            exposed_local_addrs: HashSet::new(),
             pending_ice_configuration: None,
             pending_data_channel_events: HashMap::new(),
             udp_addrs,
             tcp_addrs,
-            mdns_mode,
+            udp_mux,
+            tcp_mux,
+            mux_pinned_credentials,
+            mux_conn: None,
+            mux_active_credentials: None,
+            mux_ufrag_expiry: VecDeque::new(),
+            tcp_mux_conn: None,
+            tcp_mux_addrs: Vec::new(),
+            filters,
+            mdns,
             ice_servers,
             ice_gather_policy,
             crypto_provider,
             discard_local_candidates_during_ice_restart,
             turn_allocation_refresh_interval_cap,
+            turn_tls,
         }
     }
 
-    /// Builds every transport the driver owns, replacing whatever it had.
+    /// Bind listeners and sockets and rebuild the ICE gatherers.
     ///
     /// The one place sockets, listeners and gatherers come into existence — called once at the
     /// top of [`event_loop`](Self::event_loop) and again whenever an ICE restart replaces the
@@ -632,63 +720,362 @@ where
     /// Binding happens here rather than at `build()` time because a runtime's I/O resource must
     /// be created on the reactor that will poll it, and this runs inside the driver's own future.
     ///
-    /// **Old transports are dropped first.** Binding the new ones while the old are still open
-    /// fails with `EADDRINUSE` for any fixed port, which would silently reduce the rebind to a
-    /// no-op for exactly the deployments that pin their ports. The cost is that a failure here
-    /// leaves the connection with no transport — acceptable, because the only caller that hits
-    /// the failure path is a restart whose premise is that the current transport is already
-    /// unusable.
+    /// Release old listeners and UDP sockets before rebinding to reclaim fixed ports.
+    /// Established TCP streams survive the rebind until ICE selects a replacement
+    /// (RFC 6544 §9.2).
     ///
     /// **One address failing to bind is not a failure.** An address is skipped and logged, and
     /// only binding *nothing at all* is an error, because that is the only outcome the connection
     /// cannot continue from. A single dead address is exactly what a network handover leaves
     /// behind (webrtc#874), and taking the whole connection down for it would throw away every
     /// interface that is still there — the ones the restart exists to move onto.
+    ///
+    /// mDNS setup is opportunistic. Recheck the advertised address against the bound
+    /// interfaces on every restart. Losing that interface must not disable IP-based ICE.
     async fn bind_transports(&mut self) -> Result<()> {
         let runtime = Arc::clone(&self.inner.runtime);
 
-        // Release TURN allocations while the old UDP sockets still exist. Rebinding drops them
-        // below, and a Refresh(0) sent from a new socket would not match the allocation's
-        // 5-tuple, leaving it on the server until it expires. The initial bind has no previous
-        // generation to release.
-        if !self.udp_sockets.is_empty() {
-            self.turn_relayer.close(runtime.now())?;
-            self.poll_writes().await?;
-        }
+        // ── UDP: muxed shared socket, or per-connection binds ──
+        if let Some(mux) = self.udp_mux.clone() {
+            self.bind_muxed_udp(&mux)?;
+        } else {
+            // Release TURN allocations while the old UDP sockets still exist. Rebinding drops
+            // them below, and a Refresh(0) sent from a new socket would not match the
+            // allocation's 5-tuple, leaving it on the server until it expires. The initial
+            // bind has no previous generation to release.
+            if self.turn_relayer.has_clients() {
+                self.turn_relayer.close(self.inner.runtime.now())?;
+                let _ = self.poll_writes().await?;
+            }
+            // The relayer is replaced below; hand back its TCP connections first, or nothing
+            // ever closes them.
+            self.release_turn_streams().await;
 
-        // Drop before binding — see above. Also drops every accepted TCP stream, which is
-        // correct: they belong to the generation being replaced.
-        self.udp_sockets.clear();
-        self.mdns_socket = None;
-        self.tcp_transport = RTCTcpTransport::new(HashMap::new());
-        self.tcp_passive.forget_dials();
+            // Drop before binding — a configured fixed port cannot be reclaimed while its
+            // previous socket still holds it.
+            self.udp_sockets.clear();
+            self.mdns_socket = None;
 
-        if self.mdns_mode != MulticastDnsMode::Disabled {
-            self.mdns_socket = Some(runtime.wrap_udp_socket(MulticastSocket::new().into_std()?)?);
-        }
-
-        // Resolve here, not at construction: this runs again on every ICE-restart rebind, which
-        // is what makes the rebind follow a network change (webrtc#874).
-        for bind in resolve_bind_addrs(&self.udp_addrs)? {
-            let socket = match std::net::UdpSocket::bind(bind.addr) {
-                Ok(socket) => socket,
-                Err(err) => {
-                    if bind.enumerated {
-                        warn!("Skipping UDP bind on local address {}: {err}", bind.addr);
-                    } else {
-                        error!("Failed to bind UDP on address {}: {err}", bind.addr);
+            // Resolve here, not at construction: this runs again on every ICE-restart rebind,
+            // which is what makes the rebind follow a network change (webrtc#874).
+            for bind in resolve_bind_addrs(&self.udp_addrs, &self.filters)? {
+                let socket = match std::net::UdpSocket::bind(bind.addr) {
+                    Ok(socket) => socket,
+                    Err(err) => {
+                        if bind.enumerated {
+                            warn!("Skipping UDP bind on local address {}: {err}", bind.addr);
+                        } else {
+                            error!("Failed to bind UDP on address {}: {err}", bind.addr);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-            };
-            socket.set_nonblocking(true)?;
-            let local_addr = socket.local_addr()?;
-            self.udp_sockets
-                .insert(local_addr, runtime.wrap_udp_socket(socket)?);
+                };
+                socket.set_nonblocking(true)?;
+                let local_addr = socket.local_addr()?;
+                self.udp_sockets
+                    .insert(local_addr, runtime.wrap_udp_socket(socket)?);
+            }
         }
 
+        // ── TCP: muxed shared listener, or per-connection binds ──
+        self.tcp_transport.begin_rebind();
+        self.tcp_passive.forget_dials();
+        if let Some(mux) = self.tcp_mux.clone() {
+            self.bind_muxed_tcp(&mux)?;
+        } else {
+            self.bind_tcp_listeners(&runtime)?;
+        }
+
+        self.ensure_transport()?;
+
+        // A rebind runs on the gathering that follows `set_local_description`, whose
+        // description already carries the current (post-rotation) credentials. At the first
+        // bind there is no local description yet, so this is a no-op there.
+        self.sync_mux_credentials().await?;
+
+        // The mDNS socket is per-connection multicast state that must follow the interface
+        // change a rebind exists to serve (webrtc#874), muxed or not, and is opportunistic
+        // (webrtc#989). Bound after `udp_sockets`, whose interface addresses pick the interface
+        // it answers on.
+        self.bind_mdns_socket(&runtime);
+        self.redial_tcp_passive();
+
+        // A UDP-muxed connection gathers host candidates only (see bind_muxed_udp); TCP muxing
+        // alone does not constrain UDP gathering.
+        let ice_servers = if self.udp_mux.is_some() {
+            Vec::new()
+        } else {
+            self.ice_servers.clone()
+        };
+        self.rebuild_gatherers(ice_servers);
+
+        Ok(())
+    }
+
+    /// The complete ICE credential pair pinned on the setting engine, if both halves are set.
+    /// Only a complete pair is known before any SDP exists; a half-pinned pair is completed by
+    /// the agent and registered from the local description like generated credentials.
+    fn pinned_mux_credentials(&self) -> Option<(String, String)> {
+        self.mux_pinned_credentials
+            .clone()
+            .filter(|(ufrag, pwd)| !ufrag.is_empty() && !pwd.is_empty())
+    }
+
+    /// The TCP half of [`bind_transports`](Self::bind_transports) for a muxed connection:
+    /// register with the shared listener instead of binding per-connection ones.
+    ///
+    /// Registration happens once; a rebind keeps it, and the ICE restart that caused the
+    /// rebind rotates its ufrag through [`sync_mux_credentials`](Self::sync_mux_credentials).
+    /// No listener exists per connection: the mux owns it.
+    fn bind_muxed_tcp(&mut self, mux: &Arc<dyn TCPMux>) -> Result<()> {
+        self.tcp_mux_addrs = resolve_bind_addrs(&[mux.local_addr()?], &self.filters)?;
+        if self.tcp_mux_addrs.is_empty() {
+            if let Some((handle, _)) = self.tcp_mux_conn.take() {
+                mux.remove_conn(handle);
+            }
+            return Ok(());
+        }
+        if self.tcp_mux_conn.is_some() {
+            return Ok(());
+        }
+        let (handle, conn) = mux.register_conn()?;
+        // Credentials pinned on the setting engine are known before any SDP exists, so they
+        // are registered eagerly — mirroring the UDP side, a duplicate pinned ufrag fails
+        // `build()` here. Generated ones arrive via `sync_mux_credentials` at the first
+        // gathering phase.
+        if let Some((ufrag, pwd)) = self.pinned_mux_credentials() {
+            if let Err(err) = mux.add_ufrag(handle, &ufrag) {
+                // `Drop` keys off `tcp_mux_conn`, which is only set below.
+                mux.remove_conn(handle);
+                return Err(err.into());
+            }
+            self.mux_active_credentials = Some((ufrag, pwd));
+        }
+        self.tcp_mux_conn = Some((handle, Arc::new(conn)));
+        Ok(())
+    }
+
+    fn detach_tcp_mux(&mut self) -> Result<()> {
+        if let (Some(mux), Some((handle, _))) = (self.tcp_mux.take(), self.tcp_mux_conn.take()) {
+            mux.remove_conn(handle);
+        }
+        self.ensure_transport()
+    }
+
+    fn ensure_transport(&self) -> Result<()> {
+        if self.udp_sockets.is_empty()
+            && self.tcp_transport.is_empty()
+            && self.tcp_mux_conn.is_none()
+        {
+            return Err(Error::Other(
+                "no udp_sockets or tcp_listeners available".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The UDP half of [`bind_transports`](Self::bind_transports) for a muxed connection:
+    /// register with the shared socket instead of binding a per-connection one.
+    ///
+    /// No UDP socket is created or destroyed here. The mux's socket predates the connection
+    /// and survives it; registration happens once and the conn is re-used on rebinds — an ICE
+    /// restart adds the freshly rotated ufrag to the existing registration (`add_ufrag`) and
+    /// keeps the previous one for a grace period — while the interface expansion below is
+    /// redone, so a network handover still refreshes the advertised candidates (webrtc#874)
+    /// even though the socket itself is shared and constant.
+    ///
+    /// `udp_sockets` maps **every advertised interface address** to the one conn. The write
+    /// path resolves a packet's `local_addr` (the pair's local candidate) through that map, so
+    /// each interface address must name the conn; the receive loop instead holds a single
+    /// entry for it ([`mux_conn`](Self::mux_conn)) and attributes inbound packets to an
+    /// interface via `RecvMeta::dst_ip`.
+    ///
+    /// Gathering is host-only: srflx and relayed gathering would send STUN/TURN traffic to
+    /// server addresses shared with every other connection on the mux, whose responses the
+    /// mux cannot tell apart. Configured `ice_servers` are therefore not handed to the
+    /// gatherers (with a warning), matching the restriction Pion documents for `ICEUDPMux`,
+    /// and an ICE transport policy of `Relay` is rejected — it would gather nothing at all.
+    fn bind_muxed_udp(&mut self, mux: &Arc<dyn UDPMux>) -> Result<()> {
+        // Relay-only ICE has nothing to gather on a mux: srflx/relay are dropped (host-only),
+        // and Relay policy skips host candidates, so the connection would gather zero
+        // candidates. Fail loudly instead of returning a connection that can never connect.
+        if self.ice_gather_policy == RTCIceTransportPolicy::Relay {
+            return Err(Error::Other(
+                "a UDP mux gathers host candidates only and cannot satisfy an ICE transport \
+                 policy of Relay; use All/Unspecified, or terminate TURN on the peer side"
+                    .to_owned(),
+            ));
+        }
+
+        let mux_addr = mux.local_addr()?;
+
+        // A wildcard listen means "every interface of that family": expand it into one
+        // candidate address per usable interface, exactly as a per-connection wildcard bind
+        // would be — except that the single socket stays single, and the expansion only names
+        // the addresses its datagrams can arrive on.
+        let binds = resolve_bind_addrs(&[mux_addr], &self.filters)?;
+        if binds.is_empty() {
+            self.udp_sockets.clear();
+            if let Some((handle, _)) = self.mux_conn.take() {
+                mux.remove_conn(handle);
+            }
+            return Ok(());
+        }
+
+        // The unmuxed fallback keeps the wildcard so a relay can still carry the connection.
+        // A muxed connection gathers host candidates only, so a lone `0.0.0.0:port` candidate
+        // leaves it with nothing a peer can reach.
+        if binds.iter().all(|bind| bind.addr.ip().is_unspecified()) {
+            let message = format!(
+                "UDP mux on {mux_addr} has no usable interface to advertise; a muxed \
+                 connection gathers host candidates only"
+            );
+            if self.mux_conn.is_none() {
+                return Err(Error::Other(message));
+            }
+            warn!("{message}");
+        }
+
+        let is_first_bind = self.mux_conn.is_none();
+
+        // Registered only after everything above can no longer fail: `Drop` deregisters only
+        // when `mux_conn` is set, so an error between registering and setting it would leave
+        // the conn owned by nobody.
+        let conn = match &self.mux_conn {
+            // A rebind (ICE restart) re-uses the existing registration.
+            Some((_, conn)) => conn.clone(),
+            None => {
+                let (handle, conn) = mux.register_conn()?;
+                // Credentials pinned on the setting engine are known before any SDP exists, so
+                // they are registered eagerly: a duplicate pinned ufrag then fails `build()`
+                // the way a failed bind does. Agent-generated credentials are only visible in
+                // the local description; `sync_mux_credentials` picks them up at the first
+                // gathering phase, before any inbound check can name the connection.
+                if let Some((ufrag, pwd)) = self.pinned_mux_credentials() {
+                    if let Err(err) = mux.add_ufrag(handle, &ufrag, &pwd) {
+                        // Do not leave the registration behind on failure: `Drop` keys off
+                        // `mux_conn`, which is only set below.
+                        mux.remove_conn(handle);
+                        return Err(err.into());
+                    }
+                    self.mux_active_credentials = Some((ufrag, pwd));
+                }
+                self.mux_conn = Some((handle, conn.clone()));
+                conn
+            }
+        };
+
+        if !self.ice_servers.is_empty() {
+            // First bind is a configuration problem, say it loudly; a rebind is routine.
+            let message = format!(
+                "A muxed connection gathers host candidates only; ignoring {} configured ICE server(s)",
+                self.ice_servers.len()
+            );
+            if is_first_bind {
+                warn!("{message}");
+            } else {
+                debug!("{message}");
+            }
+        }
+
+        self.udp_sockets.clear();
+        for bind in &binds {
+            self.udp_sockets.insert(bind.addr, conn.clone());
+        }
+
+        Ok(())
+    }
+
+    /// Register the connection's current ICE credentials with its mux(es), reading them from
+    /// the local description.
+    ///
+    /// The agent's generated ufrag/pwd are only observable in the SDP the connection produces,
+    /// so the first registration happens at the first gathering phase (every
+    /// `set_local_description` kicks one off), and an ICE restart — applied by
+    /// `set_local_description` before gathering resumes — re-registers under the rotated pair.
+    /// The previous ufrag stays routable for the muxes' grace period, so checks from a peer
+    /// that has not yet applied the new SDP still arrive. A no-op when the credentials are
+    /// unchanged, or when no local description exists yet (a connection's first bind).
+    async fn sync_mux_credentials(&mut self) -> Result<()> {
+        let udp = match (&self.udp_mux, &self.mux_conn) {
+            (Some(mux), Some((handle, _))) => Some((Arc::clone(mux), *handle)),
+            _ => None,
+        };
+        // Gathering may win the select against a closed dispatch channel.
+        if self
+            .tcp_mux_conn
+            .as_ref()
+            .is_some_and(|(_, conn)| conn.is_closed())
+        {
+            self.detach_tcp_mux()?;
+        }
+        let tcp = match (&self.tcp_mux, &self.tcp_mux_conn) {
+            (Some(mux), Some((handle, _))) => Some((Arc::clone(mux), *handle)),
+            _ => None,
+        };
+        if udp.is_none() && tcp.is_none() {
+            return Ok(());
+        }
+        let credentials = {
+            let core = self.inner.core.lock().await;
+            core.local_description().as_ref().and_then(ice_credentials)
+        };
+        let Some((ufrag, pwd)) = credentials else {
+            return Ok(());
+        };
+        if let Some((active_ufrag, active_pwd)) = &self.mux_active_credentials {
+            if active_ufrag == &ufrag && active_pwd == &pwd {
+                return Ok(());
+            }
+            // Never retain an old verification key for a new password, or
+            // install a partial rotation if the core's restart policy changes.
+            if active_ufrag == &ufrag || active_pwd == &pwd {
+                return Err(Error::Other(
+                    "incomplete ICE credential rotation on the mux".into(),
+                ));
+            }
+        }
+        // The UDP mux verifies checks against the password; the TCP mux dispatches on the
+        // ufrag alone (the agent verifies integrity after the handover).
+        if let Some((mux, handle)) = &udp {
+            mux.add_ufrag(*handle, &ufrag, &pwd)?;
+        }
+        if let Some((mux, handle)) = &tcp
+            && let Err(err) = mux.add_ufrag(*handle, &ufrag)
+        {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(err.into());
+            }
+            self.detach_tcp_mux()?;
+        }
+        if let Some((old, _)) = self.mux_active_credentials.replace((ufrag, pwd)) {
+            // Custom muxes may choose a different grace period on each restart; the old ufrag
+            // leaves both muxes together, so keep it for the longer of the two.
+            let grace = [
+                udp.as_ref().map(|(mux, _)| mux.ufrag_grace()),
+                tcp.as_ref().map(|(mux, _)| mux.ufrag_grace()),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or_default();
+            let deadline = self.inner.runtime.now() + grace;
+            let index = self
+                .mux_ufrag_expiry
+                .partition_point(|(at, _)| *at <= deadline);
+            self.mux_ufrag_expiry.insert(index, (deadline, old));
+        }
+        Ok(())
+    }
+
+    /// Bind the configured ICE-TCP listeners into `tcp_transport`.
+    ///
+    /// Used by [`bind_transports`](Self::bind_transports) for a connection without a TCP mux,
+    /// whether or not its UDP is muxed. One address failing is skipped and logged (loudly
+    /// for a configured address) exactly as for UDP.
+    fn bind_tcp_listeners(&mut self, runtime: &Arc<dyn Runtime>) -> Result<()> {
         let mut tcp_listeners = HashMap::new();
-        for bind in resolve_bind_addrs(&self.tcp_addrs)? {
+        for bind in resolve_bind_addrs(&self.tcp_addrs, &self.filters)? {
             let listener = match std::net::TcpListener::bind(bind.addr) {
                 Ok(listener) => listener,
                 Err(err) => {
@@ -704,39 +1091,72 @@ where
             let local_addr = listener.local_addr()?;
             tcp_listeners.insert(local_addr, runtime.wrap_tcp_listener(listener)?);
         }
-        if self.udp_sockets.is_empty() && tcp_listeners.is_empty() {
-            return Err(Error::Other(
-                "no udp_sockets or tcp_listeners available".to_owned(),
-            ));
-        }
+        self.tcp_transport.install_listeners(tcp_listeners);
+        Ok(())
+    }
 
-        self.tcp_transport = RTCTcpTransport::new(tcp_listeners);
-        // The streams dialed for the previous generation went with it. An answerer has usually
-        // heard the restarted remote's candidates by now — they came with the offer, and this
-        // runs for the answer — so nothing else is going to ask for them again.
+    /// (Re)open the mDNS socket for the interfaces now in `udp_sockets`.
+    ///
+    /// Opportunistic, as in `rtc-ice` (webrtc#989): the previous generation's socket is dropped
+    /// first, and failing to open a new one leaves the connection without mDNS rather than
+    /// failing the bind. In `QueryAndGather` mode the configured local IPv4 address is tried
+    /// first, and only a socket on that interface may send answers (RFC 6762 §14); queries can
+    /// fall back to the default interface and then the other bound IPv4 addresses.
+    fn bind_mdns_socket(&mut self, runtime: &Arc<dyn Runtime>) {
+        self.mdns_socket = None;
+        if self.mdns.mode == MulticastDnsMode::Disabled {
+            return;
+        }
+        // Sorted so the fallback order does not depend on `HashMap` iteration order.
+        // `bind_mdns_socket_with` drops unusable and repeated addresses.
+        let mut fallback_ipv4s: Vec<Ipv4Addr> = self
+            .udp_sockets
+            .keys()
+            .filter_map(|addr| match addr.ip() {
+                IpAddr::V4(ip) => Some(ip),
+                IpAddr::V6(_) => None,
+            })
+            .collect();
+        fallback_ipv4s.sort_unstable();
+        self.mdns_socket = bind_mdns_socket_with(&self.mdns, &fallback_ipv4s, |iface| {
+            runtime.wrap_udp_socket(open_mdns_socket(iface)?)
+        });
+    }
+
+    /// Retry outstanding dials after replacing listeners. Existing streams
+    /// suppress duplicate connects to the same peer address.
+    fn redial_tcp_passive(&mut self) {
         for addr in self.tcp_passive.known() {
             self.dial_tcp_passive(addr);
         }
+    }
 
-        // Rebuilt, not updated: a gatherer's STUN clients and TURN allocations are keyed by
-        // 5-tuples that no longer exist, so there is nothing in the old ones worth carrying over.
+    /// Rebuild the gatherers over the current UDP sockets.
+    ///
+    /// Rebuilt, not updated: a gatherer's STUN clients and TURN allocations are keyed by
+    /// 5-tuples that no longer exist, so there is nothing in the old ones worth carrying over.
+    /// `ice_servers` is the caller's choice rather than the field so the muxed path can force
+    /// host-only gathering — see [`bind_muxed_udp`](Self::bind_muxed_udp).
+    fn rebuild_gatherers(&mut self, ice_servers: Vec<RTCIceServer>) {
+        let runtime = Arc::clone(&self.inner.runtime);
         let local_addrs: Vec<SocketAddr> = self.udp_sockets.keys().copied().collect();
         self.stun_gatherer = RTCStunGatherer::new(
             local_addrs.clone(),
-            self.ice_servers.clone(),
+            ice_servers.clone(),
             self.ice_gather_policy,
             Arc::clone(&runtime),
         );
-        self.turn_relayer = RTCTurnRelayer::new(
+        let turn_relayer = RTCTurnRelayer::new(
             local_addrs,
-            self.ice_servers.clone(),
+            ice_servers,
             self.ice_gather_policy,
             self.turn_allocation_refresh_interval_cap,
             runtime,
             Arc::clone(&self.crypto_provider),
         );
-
-        Ok(())
+        #[cfg(feature = "turn-tls")]
+        let turn_relayer = turn_relayer.with_turn_tls(self.turn_tls.clone());
+        self.turn_relayer = turn_relayer;
     }
 
     /// Mark the connection closing and wake any sender parked in send back-pressure.
@@ -752,6 +1172,36 @@ where
     pub(crate) fn signal_stopped(&self) {
         self.inner.closing.store(true, Ordering::Release);
         self.inner.data_channel_backpressure.notify_waiters();
+    }
+
+    /// The socket entries the receive loop polls, in both event-loop construction sites.
+    ///
+    /// The third element marks a **muxed** conn: its inbound packets are attributed to an
+    /// interface address by the datagram's `dst_ip` (packet info), not by the entry's key —
+    /// the key is the mux's wildcard listen, which matches no host candidate and would make
+    /// every inbound check unroutable to a pair (`find_local_candidate` compares the full
+    /// socket address). Non-muxed sockets are bound per address already and ignore `dst_ip`.
+    fn udp_socket_entries(&self) -> Vec<(SocketAddr, Arc<dyn AsyncUdpSocket>, bool)> {
+        let mut entries: Vec<(SocketAddr, Arc<dyn AsyncUdpSocket>, bool)> =
+            match (&self.udp_mux, &self.mux_conn) {
+                (Some(mux), Some((_, conn))) => match mux.local_addr() {
+                    Ok(local_addr) => vec![(local_addr, conn.clone(), true)],
+                    Err(_) => vec![],
+                },
+                _ => self
+                    .udp_sockets
+                    .iter()
+                    .map(|(addr, sock)| (*addr, sock.clone(), false))
+                    .collect(),
+            };
+        entries.extend(self.mdns_socket.iter().filter_map(|binding| {
+            let socket = &binding.socket;
+            socket
+                .local_addr()
+                .ok()
+                .map(|local_addr| (local_addr, socket.clone(), false))
+        }));
+        entries
     }
 
     /// Run the driver event loop
@@ -772,24 +1222,14 @@ where
         let _ = init_tx.try_send(Ok(()));
 
         // Collect socket info into a vec for indexed access
-        let mut udp_socket_list: Vec<(SocketAddr, Arc<dyn AsyncUdpSocket>)> = self
-            .udp_sockets
-            .iter()
-            .map(|(addr, sock)| (*addr, sock.clone()))
-            .chain(self.mdns_socket.iter().filter_map(|socket| {
-                socket
-                    .local_addr()
-                    .ok()
-                    .map(|local_addr| (local_addr, socket.clone()))
-            }))
-            .collect();
+        let mut udp_socket_list = self.udp_socket_entries();
 
         // Pre-allocate buffers once - one per socket, these will be reused forever.
         // Sized for the socket's GRO coalescing capacity so a single `poll_recv` can
         // hold up to `max_gro_segments()` datagrams without truncation.
         let mut udp_socket_buffers: Vec<Vec<u8>> = udp_socket_list
             .iter()
-            .map(|(_, socket)| vec![0u8; gro_recv_buf_len(socket.max_gro_segments())])
+            .map(|(_, socket, _)| vec![0u8; gro_recv_buf_len(socket.max_gro_segments())])
             .collect();
 
         // Helper function to create a recv future for a specific socket. Polls
@@ -817,6 +1257,7 @@ where
                     stride: meta[0].stride,
                     local_addr,
                     peer_addr: meta[0].addr,
+                    dst_ip: meta[0].dst_ip,
                     idx,
                     buf,
                 },
@@ -833,7 +1274,7 @@ where
         let mut udp_recv_futures: FuturesUnordered<_> = udp_socket_list
             .iter()
             .enumerate()
-            .map(|(idx, (local_addr, socket))| {
+            .map(|(idx, (local_addr, socket, _))| {
                 let buf = std::mem::take(&mut udp_socket_buffers[idx]);
                 create_udp_recv_future(idx, *local_addr, socket.clone(), buf).boxed()
             })
@@ -855,7 +1296,7 @@ where
         // capacity among them (falls back to the plain size when none support GRO).
         let burst_buf_len = udp_socket_list
             .iter()
-            .map(|(_, socket)| gro_recv_buf_len(socket.max_gro_segments()))
+            .map(|(_, socket, _)| gro_recv_buf_len(socket.max_gro_segments()))
             .max()
             .unwrap_or(UDP_RECV_BUF_LEN);
         let mut burst_buf = vec![0u8; burst_buf_len];
@@ -870,14 +1311,7 @@ where
                 return Ok(());
             }
 
-            // Clear the coalescing write-flush gate BEFORE draining. `poll_writes`
-            // drains the core unconditionally, so clearing here can never strand
-            // data: a send that set the flag is either already enqueued (drained
-            // this iteration) or enqueues a fresh `WriteNotify` for the next one.
-            self.inner.write_pending.store(false, Ordering::Release);
-            self.poll_writes().await?;
-            self.poll_events().await;
-            self.poll_reads().await?;
+            self.process_pending().await?;
 
             // Wake senders blocked in `DataChannel::writable()`: the poll_* passes above
             // applied any SCTP buffer releases (acked/abandoned bytes) to the per-channel
@@ -981,6 +1415,16 @@ where
             .into();
             futures::pin_mut!(tcp_read_future);
 
+            let dispatched: OptionFuture<_> = self
+                .tcp_mux_conn
+                .as_ref()
+                .map(|(_, conn)| {
+                    let conn = Arc::clone(conn);
+                    async move { conn.recv().await }.fuse()
+                })
+                .into();
+            futures::pin_mut!(dispatched);
+
             // Runtime-agnostic select!
             futures::select! {
                 // A blocked consumer freed a slot: hand over what was retained, now.
@@ -1014,37 +1458,25 @@ where
 
                             match self.bind_transports().await {
                                 Ok(()) => {
-                                    let new_sockets: Vec<(SocketAddr, Arc<dyn AsyncUdpSocket>)> = self
-                                        .udp_sockets
-                                        .iter()
-                                        .map(|(addr, socket)| (*addr, socket.clone()))
-                                        .collect();
                                     debug!(
                                         "ICE restart rebound transports; local addrs now {:?}",
                                         self.udp_sockets.keys().collect::<Vec<_>>()
                                     );
                                     // Rebuild everything keyed by socket index. The futures being
                                     // dropped here own the old buffers and were polling sockets
-                                    // that no longer exist.
-                                    udp_socket_list = new_sockets
-                                        .into_iter()
-                                        .chain(self.mdns_socket.iter().filter_map(|socket| {
-                                            socket
-                                                .local_addr()
-                                                .ok()
-                                                .map(|local_addr| (local_addr, socket.clone()))
-                                        }))
-                                        .collect();
+                                    // that no longer exist. (A muxed conn does persist across the
+                                    // rebind — the entries point at it again immediately.)
+                                    udp_socket_list = self.udp_socket_entries();
                                     udp_socket_buffers = udp_socket_list
                                         .iter()
-                                        .map(|(_, socket)| {
+                                        .map(|(_, socket, _)| {
                                             vec![0u8; gro_recv_buf_len(socket.max_gro_segments())]
                                         })
                                         .collect();
                                     udp_recv_futures = udp_socket_list
                                         .iter()
                                         .enumerate()
-                                        .map(|(idx, (local_addr, socket))| {
+                                        .map(|(idx, (local_addr, socket, _))| {
                                             let buf = std::mem::take(&mut udp_socket_buffers[idx]);
                                             create_udp_recv_future(idx, *local_addr, socket.clone(), buf).boxed()
                                         })
@@ -1061,6 +1493,19 @@ where
                             }
                         }
 
+                        // Every gathering follows `set_local_description`, whose description
+                        // carries the connection's current ICE credentials: a muxed
+                        // connection (re)registers under them — the first gather performs the
+                        // first registration, a restarted one the rotation. A no-op for
+                        // unchanged credentials and right after a rebind (which synced).
+                        if matches!(evt, PeerConnectionDriverEvent::IceGathering)
+                            && (self.udp_mux.is_some() || self.tcp_mux.is_some())
+                            && let Err(err) = self.sync_mux_credentials().await
+                        {
+                            error!("Failed to sync muxed ICE credentials: {err}");
+                            return Err(err);
+                        }
+
                         let is_closed = self.handle_driver_event(evt).await;
                         if is_closed {
                             trace!("Driver event channel closed, exiting event loop");
@@ -1073,17 +1518,26 @@ where
                 udp_recv_result = udp_recv_future => {
                     if let Some(res) = udp_recv_result {
                         match res {
-                            Some(SocketRecvResult::Packet { n, stride, local_addr, peer_addr, idx, buf }) => {
+                            Some(SocketRecvResult::Packet { n, stride, local_addr, peer_addr, dst_ip, idx, buf }) => {
                                 trace!("Received {} bytes from {} to {}", n, peer_addr, local_addr);
+
+                                // A muxed conn attributes the packet to an interface by the
+                                // datagram's destination IP; everything else answers from the
+                                // socket's own bound address.
+                                let local_addr = match (udp_socket_list[idx].2, dst_ip) {
+                                    (true, Some(ip)) => SocketAddr::new(ip, local_addr.port()),
+                                    _ => local_addr,
+                                };
 
                                 // A single recv may return several GRO-coalesced
                                 // datagrams; split `buf[..n]` back into individual
                                 // datagrams by `stride` and deliver each.
-                                self.deliver_udp_batch(&buf, n, stride, local_addr, peer_addr).await;
+                                self.deliver_udp_batch(&buf, n, stride, local_addr, peer_addr, udp_socket_list[idx].2).await;
 
                                 // Immediately create a new future for this socket and reuse the buffer
-                                let (socket_local_addr, socket) = &udp_socket_list[idx];
+                                let (socket_local_addr, socket, attributed) = &udp_socket_list[idx];
                                 let socket_local_addr = *socket_local_addr;
+                                let attributed = *attributed;
                                 let socket = socket.clone();
                                 udp_recv_futures.push(
                                     create_udp_recv_future(idx, socket_local_addr, socket.clone(), buf).boxed()
@@ -1110,7 +1564,13 @@ where
                                     match probe {
                                         Some(Ok(_)) => {
                                             let m = burst_meta[0];
-                                            self.deliver_udp_batch(&burst_buf, m.len, m.stride, socket_local_addr, m.addr).await;
+                                            let burst_local_addr = match (attributed, m.dst_ip) {
+                                                (true, Some(ip)) => {
+                                                    SocketAddr::new(ip, socket_local_addr.port())
+                                                }
+                                                _ => socket_local_addr,
+                                            };
+                                            self.deliver_udp_batch(&burst_buf, m.len, m.stride, burst_local_addr, m.addr, attributed).await;
                                             burst += 1;
                                         }
                                         _ => break, // would-block (pending) or error
@@ -1121,28 +1581,55 @@ where
                                 if is_retryable_socket_recv_error(&err) {
                                     trace!("Transient socket recv error on {}: {}", local_addr, err);
 
-                                    let (socket_local_addr, socket) = &udp_socket_list[idx];
+                                    let (socket_local_addr, socket, _) = &udp_socket_list[idx];
                                     udp_recv_futures.push(
                                         create_udp_recv_future(idx, *socket_local_addr, socket.clone(), buf).boxed()
                                     );
                                     continue;
                                 }
 
+                                // A muxed conn's receive only fails closed: the mux is gone or
+                                // the connection was deregistered, and there is no per-connection
+                                // socket to fall back to.
+                                if self.udp_mux.is_some() {
+                                    return Err(err.into());
+                                }
+
                                 error!("Socket recv error on {}: {}", local_addr, err);
                                 self.udp_sockets.remove(&local_addr);
                                 active_socket_count -= 1;
 
-                                if active_socket_count == 0 && self.tcp_transport.is_empty() {
+                                if active_socket_count == 0
+                                    && self.tcp_transport.is_empty()
+                                    && self.tcp_mux_conn.is_none()
+                                {
                                     return Err(err.into());
                                 }
                             }
                             None => {
                                 // All socket futures completed (should never happen in normal operation)
-                                if self.tcp_transport.is_empty() {
+                                if self.tcp_transport.is_empty() && self.tcp_mux_conn.is_none() {
                                     return Err(Error::Other("all socket futures completed".to_owned()));
                                 }
                             }
                         }
+                    }
+                }
+
+                result = dispatched => {
+                    match result {
+                        Some(Some(stream)) => match (stream.local_addr(), stream.peer_addr()) {
+                            (Ok(local_addr), Ok(_)) if !self.filters.is_empty()
+                                && !self.tcp_mux_addrs.iter().any(|bind| bind.addr == local_addr) => {
+                                    trace!("Ignoring TCP mux stream on filtered address {local_addr}");
+                                }
+                            (Ok(local_addr), Ok(peer_addr)) => self.tcp_transport.register_stream(
+                                FourTuple { local_addr, peer_addr }, stream,
+                            ),
+                            _ => warn!("TCP mux dispatched a stream with unusable addresses"),
+                        },
+                        Some(None) => self.detach_tcp_mux()?,
+                        None => unreachable!("disabled dispatch future"),
                     }
                 }
 
@@ -1156,6 +1643,8 @@ where
                 tcp_read_result = tcp_read_future => {
                     if let Some(Some(res) ) = tcp_read_result {
                         let packets = self.tcp_transport.on_read(self.inner.runtime.now(), res);
+                        self.write_tls_outgoing().await;
+                        self.ensure_transport()?;
                         for packet in packets {
                             if let Err(err) = self.handle_read(packet).await {
                                 error!("handle_read error on TCP: {}", err);
@@ -1167,12 +1656,34 @@ where
         }
     }
 
+    /// The source address to stamp on an outbound datagram, when one is needed.
+    ///
+    /// Only a muxed connection needs it: its socket is shared and may be wildcard-bound, so
+    /// the pair's local candidate — not the kernel's routing table — must decide which
+    /// interface address a packet leaves from, or a multi-homed peer can see our checks come
+    /// from an address it never sent to. `None` everywhere else: a per-connection socket is
+    /// bound to its address already, and an unspecified local candidate has nothing to pin.
+    fn src_ip_for(&self, local_addr: SocketAddr) -> Option<IpAddr> {
+        if self.udp_mux.is_some() && !local_addr.ip().is_unspecified() {
+            Some(local_addr.ip())
+        } else {
+            None
+        }
+    }
+
     async fn handle_write(&mut self, msg: TaggedBytesMut) -> Result<usize> {
         if msg.transport.transport_protocol == TransportProtocol::TCP {
-            self.tcp_transport.write(&msg).await
+            let written = self.tcp_transport.write(&msg).await;
+            self.write_tls_outgoing().await;
+            written
         } else if msg.transport.peer_addr.port() == MDNS_PORT {
-            if let Some(socket) = &self.mdns_socket {
-                Ok(socket
+            if let Some(binding) = &self.mdns_socket {
+                if !binding.can_send(msg.transport.local_addr.ip()) {
+                    trace!("Suppressing mDNS answer for an unavailable interface");
+                    return Ok(0);
+                }
+                Ok(binding
+                    .socket
                     .send_to(&msg.message, msg.transport.peer_addr)
                     .await?)
             } else {
@@ -1190,9 +1701,22 @@ where
             self.turn_relayer.handle_write(msg)?;
             Ok(n)
         } else if let Some(udp_socket) = self.udp_sockets.get(&msg.transport.local_addr) {
-            Ok(udp_socket
-                .send_to(&msg.message, msg.transport.peer_addr)
-                .await?)
+            let src_ip = self.src_ip_for(msg.transport.local_addr);
+            if src_ip.is_some() {
+                send_datagrams(
+                    &**udp_socket,
+                    &msg.message,
+                    0,
+                    msg.transport.peer_addr,
+                    None,
+                    src_ip,
+                )
+                .await
+            } else {
+                Ok(udp_socket
+                    .send_to(&msg.message, msg.transport.peer_addr)
+                    .await?)
+            }
         } else {
             warn!(
                 "None tcp/udp socket, drop the packet to {:?} from {:?} for {:?}",
@@ -1217,7 +1741,12 @@ where
         stride: usize,
         local_addr: SocketAddr,
         peer_addr: SocketAddr,
+        muxed: bool,
     ) {
+        // A shared wildcard socket receives packets for excluded interfaces too.
+        if muxed && !self.filters.is_empty() && !self.udp_sockets.contains_key(&local_addr) {
+            return;
+        }
         let step = stride.max(1);
         let mut off = 0;
         while off < n {
@@ -1279,9 +1808,88 @@ where
                     error!("Failed to add relay local candidate: {}", err);
                 }
             }
+            RTCTurnRelayEventOut::IceCandidateError(mut evt) => {
+                withhold_unexposed_address(&mut evt, &self.exposed_local_addrs);
+                self.inner.handler.on_ice_candidate_error(evt).await;
+            }
             RTCTurnRelayEventOut::TurnGatheringComplete => {
                 self.turn_gathering_complete = true;
                 self.finish_gathering_if_ready().await;
+            }
+            RTCTurnRelayEventOut::ConnectTcp {
+                id,
+                server,
+                protection,
+            } => {
+                // Connect off the driver: a server that drops the SYN would otherwise hold
+                // every peer connection event for as long as the attempt lasts.
+                let runtime = self.inner.runtime.clone();
+                let tx = self.inner.driver_event_tx.clone();
+                self.inner.runtime.spawn(Box::pin(async move {
+                    // A connected stream that cannot name both of its ends has no
+                    // four-tuple to route by; it is a failed connect, not a guess.
+                    let connected = TurnStreamConnectError::from_deadline(
+                        crate::runtime::timeout(
+                            &*runtime,
+                            TURN_TCP_CONNECT_TIMEOUT,
+                            runtime.connect_tcp(server),
+                        )
+                        .await,
+                    )
+                    .and_then(|stream| {
+                        stream
+                            .local_addr()
+                            .and_then(|local_addr| {
+                                let peer_addr = stream.peer_addr()?;
+                                Ok((
+                                    FourTuple {
+                                        local_addr,
+                                        peer_addr,
+                                    },
+                                    stream,
+                                ))
+                            })
+                            .map_err(TurnStreamConnectError::Connect)
+                    });
+                    let result = match connected {
+                        Ok((tuple, stream)) => protection
+                            .secure(&*runtime, &stream, tuple.local_addr)
+                            .await
+                            .map(|security| ConnectedTurnStream {
+                                tuple,
+                                stream,
+                                security,
+                            }),
+                        Err(err) => Err(err),
+                    };
+                    // overflow: detached — this task's only job is to hand the result
+                    // over; a full channel parks it alone.
+                    let _ = tx
+                        .send(PeerConnectionDriverEvent::TurnTcpConnected(id, result))
+                        .await;
+                }));
+            }
+        }
+    }
+
+    /// Closes the TCP connections the relayer has let go of and writes their closing TLS
+    /// bytes, so each `close_notify` follows that connection's last TURN message.
+    async fn release_turn_streams(&mut self) {
+        for four_tuple in self.turn_relayer.take_released_tcp_streams() {
+            self.tcp_transport.release_turn_stream(&four_tuple);
+        }
+        self.write_tls_outgoing().await;
+    }
+
+    /// Writes the bytes TLS sessions on TURN streams queued, in order: what reading produced, the
+    /// alert of a failed session, and the `close_notify` of a released one. A failed write ends
+    /// the stream, which the relayer hears as `StreamClosed`.
+    async fn write_tls_outgoing(&mut self) {
+        for outgoing in self.tcp_transport.take_tls_outgoing() {
+            if let Err(err) = outgoing.stream.write_all(&outgoing.bytes).await {
+                error!("Writing TLS bytes to a TURN server failed: {}", err);
+                self.tcp_transport
+                    .turn_stream_write_failed(&outgoing.four_tuple);
             }
         }
     }
@@ -1304,6 +1912,15 @@ where
                 self.inner.handler.on_negotiation_needed().await;
             }
             RTCPeerConnectionEvent::OnIceCandidateEvent(evt) => {
+                let candidate = &evt.candidate;
+                self.exposed_local_addrs.extend(
+                    [
+                        socket_addr(&candidate.address, candidate.port),
+                        socket_addr(&candidate.related_address, candidate.related_port),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
                 self.inner.handler.on_ice_candidate(evt).await;
             }
             RTCPeerConnectionEvent::OnIceCandidateErrorEvent(evt) => {
@@ -1313,6 +1930,17 @@ where
                 self.inner.handler.on_signaling_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(state) => {
+                if self.tcp_transport.awaiting_selection()
+                    && matches!(
+                        state,
+                        RTCIceConnectionState::Connected | RTCIceConnectionState::Completed
+                    )
+                {
+                    let mut core = self.inner.core.lock().await;
+                    if let Some(pair) = super::transport::selected_pair(&mut core) {
+                        self.tcp_transport.finish_rebind(&pair);
+                    }
+                }
                 self.inner
                     .handler
                     .on_ice_connection_state_change(state)
@@ -1422,6 +2050,8 @@ where
                     RTCTrackEvent::OnError(id) => id,
                     RTCTrackEvent::OnClosing(id) => id,
                     RTCTrackEvent::OnClose(id) => id,
+                    RTCTrackEvent::OnMute(id) => id,
+                    RTCTrackEvent::OnUnmute(id) => id,
                     _ => {
                         warn!("Ignoring unknown RTCTrackEvent variant");
                         return;
@@ -1546,10 +2176,32 @@ where
                             "OnEnding",
                             evt_tx.try_send(TrackRemoteEvent::OnEnding),
                         ),
-                        RTCTrackEvent::OnClose(track_id) => (
+                        RTCTrackEvent::OnClose(track_id) => {
+                            // An ended track never resumes: drop the connection's sender too, so
+                            // `TrackRemote::poll` returns `None` once `OnEnded` is read.
+                            self.inner
+                                .track_remote_events_tx
+                                .lock()
+                                .await
+                                .remove(&track_id);
+                            (
+                                track_id,
+                                "OnEnded",
+                                // overflow: DROPS — accepted residual, as above.
+                                evt_tx.try_send(TrackRemoteEvent::OnEnded),
+                            )
+                        }
+                        RTCTrackEvent::OnMute(track_id) => (
                             track_id,
-                            "OnEnded",
-                            evt_tx.try_send(TrackRemoteEvent::OnEnded),
+                            "OnMute",
+                            // overflow: DROPS — accepted residual, as above.
+                            evt_tx.try_send(TrackRemoteEvent::OnMute),
+                        ),
+                        RTCTrackEvent::OnUnmute(track_id) => (
+                            track_id,
+                            "OnUnmute",
+                            // overflow: DROPS — accepted residual, as above.
+                            evt_tx.try_send(TrackRemoteEvent::OnUnmute),
                         ),
                         _ => {
                             warn!("Ignoring unknown RTCTrackEvent variant");
@@ -1738,6 +2390,15 @@ where
                 ice_servers,
                 ice_transport_policy,
             } => {
+                // A muxed connection gathers host candidates only; relay-only would gather
+                // nothing at all, so refuse the switch instead of silently stranding the
+                // connection with no candidates.
+                if self.udp_mux.is_some() && ice_transport_policy == RTCIceTransportPolicy::Relay {
+                    error!(
+                        "cannot switch a muxed connection to relay-only ICE: a mux gathers host candidates only"
+                    );
+                    return true;
+                }
                 // Keep the active gathering/allocation intact. The new configuration
                 // takes effect when the next gathering phase starts.
                 self.pending_ice_configuration = Some((ice_servers, ice_transport_policy));
@@ -1746,10 +2407,17 @@ where
                 if let Some((ice_servers, ice_transport_policy)) =
                     self.pending_ice_configuration.take()
                 {
+                    // A muxed connection gathers host candidates only, whatever the
+                    // configuration says — see bind_muxed_udp.
+                    let gather_servers = if self.udp_mux.is_some() {
+                        Vec::new()
+                    } else {
+                        ice_servers.clone()
+                    };
                     self.stun_gatherer
-                        .update_configuration(ice_servers.clone(), ice_transport_policy);
+                        .update_configuration(gather_servers.clone(), ice_transport_policy);
                     self.turn_relayer
-                        .update_configuration(ice_servers.clone(), ice_transport_policy);
+                        .update_configuration(gather_servers, ice_transport_policy);
                     // Also retain it: a later rebind rebuilds the gatherers from these fields,
                     // and rebuilding from the construction-time configuration would silently
                     // undo every `set_configuration` since.
@@ -1768,7 +2436,12 @@ where
                 };
 
                 if ice_gather_policy != RTCIceTransportPolicy::Relay {
-                    let candidates = self.tcp_transport.gather_candidates();
+                    let candidates = match &self.tcp_mux {
+                        Some(_) => tcp_transport::tcp_host_candidates(
+                            self.tcp_mux_addrs.iter().map(|bind| bind.addr),
+                        ),
+                        None => self.tcp_transport.gather_candidates(),
+                    };
                     let mut core = self.inner.core.lock().await;
                     for candidate_init in candidates {
                         trace!("TCP LocalIceCandidate {:?}", candidate_init);
@@ -1778,16 +2451,42 @@ where
                     }
                 }
 
-                if self.stun_gatherer.state() != RTCIceGatheringState::Gathering
-                    && let Err(err) = self.stun_gatherer.gather().await
-                {
-                    error!("Failed to gather ice gathering: {}", err);
+                // Server hostnames are resolved off this loop; see `resolve_ice_servers`.
+                if self.stun_gatherer.state() != RTCIceGatheringState::Gathering {
+                    match self.stun_gatherer.begin_gather() {
+                        Ok(Some(request)) => {
+                            self.resolve_ice_servers(IceServerGatherer::Stun, request)
+                        }
+                        Ok(None) => {}
+                        Err(err) => error!("Failed to gather ice gathering: {}", err),
+                    }
                 }
-                if self.turn_relayer.state() != RTCIceGatheringState::Gathering
-                    && let Err(err) = self.turn_relayer.gather().await
-                {
-                    error!("Failed to gather relay candidates: {}", err);
+                if self.turn_relayer.state() != RTCIceGatheringState::Gathering {
+                    // The local ufrag names the ICE generation: it changes on an ICE restart and
+                    // not on a renegotiation, which must not report candidate errors again.
+                    let ufrag = {
+                        let core = self.inner.core.lock().await;
+                        core.local_description()
+                            .as_ref()
+                            .and_then(super::ice_credentials)
+                            .map(|(ufrag, _)| ufrag)
+                    };
+                    self.turn_relayer.set_ice_generation(ufrag);
+                    match self.turn_relayer.begin_gather() {
+                        Ok(Some(request)) => {
+                            self.resolve_ice_servers(IceServerGatherer::Turn, request)
+                        }
+                        Ok(None) => {}
+                        Err(err) => error!("Failed to gather relay candidates: {}", err),
+                    }
                 }
+            }
+            PeerConnectionDriverEvent::IceServersResolved {
+                gatherer,
+                id,
+                resolutions,
+            } => {
+                self.finish_ice_server_resolution(gatherer, id, resolutions);
             }
             PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                 candidates,
@@ -1810,8 +2509,38 @@ where
                 if self.tcp_passive.finished(remote_addr, generation)
                     && let Some((four_tuple, stream)) = stream
                 {
+                    // The OS chose the source of this active open. Before sending
+                    // ICE checks, require an eligible TCP candidate on that IP.
+                    // Active ports are ephemeral and differ from listener ports.
+                    let ip = four_tuple.local_addr.ip();
+                    if !self.allows_active_tcp_source(ip) {
+                        trace!("Ignoring active TCP stream on filtered IP {ip}");
+                        return false;
+                    }
                     trace!("TCP stream connection established: {:?}", four_tuple);
                     self.tcp_transport.register_stream(four_tuple, stream);
+                }
+            }
+            PeerConnectionDriverEvent::TurnTcpConnected(id, result) => {
+                let (connected, stream) = match result {
+                    Ok(connected) => (Ok(connected.tuple), Some(connected)),
+                    Err(err) => (Err(err), None),
+                };
+                match self.turn_relayer.on_tcp_connected(id, connected) {
+                    Ok(Some(four_tuple)) => {
+                        if let Some(connected) = stream {
+                            trace!("TURN TCP connection established: {:?}", four_tuple);
+                            self.tcp_transport.register_turn_stream(
+                                four_tuple,
+                                connected.stream,
+                                connected.security,
+                            );
+                            self.write_tls_outgoing().await;
+                        }
+                    }
+                    // Not wanted any more, or failed: an unregistered stream closes on drop.
+                    Ok(None) => {}
+                    Err(err) => error!("TURN over TCP could not start: {}", err),
                 }
             }
             PeerConnectionDriverEvent::Close => {
@@ -1823,11 +2552,65 @@ where
         false
     }
 
-    /// Dials a passive address the remote offered, unless that would achieve nothing: without a
-    /// TCP listener there is no local TCP candidate to pair it with, and a second stream to an
-    /// address that has one only makes it ambiguous which of them the packets go out on.
+    /// Resolve a gatherer's ICE servers and hand the outcomes back to it.
+    ///
+    /// Literal addresses are answered on the spot. Anything that needs DNS goes to a task of its
+    /// own, which reports back with `IceServersResolved`: lookups are bounded by
+    /// `DNS_RESOLUTION_TIMEOUT`, but even that long a stall here would hold up the media,
+    /// consent checks and DTLS/SCTP timers this loop drives. A gatherer reset or rebuilt before
+    /// the answer arrives has moved on to a different request id and ignores it.
+    fn resolve_ice_servers(&mut self, gatherer: IceServerGatherer, request: ResolutionRequest) {
+        if let Some(resolutions) = request.resolve_literals() {
+            self.finish_ice_server_resolution(gatherer, request.id, resolutions);
+            return;
+        }
+        let runtime = self.inner.runtime.clone();
+        let tx = self.inner.driver_event_tx.clone();
+        self.inner.runtime.spawn(Box::pin(async move {
+            let resolutions = resolve_ice_servers(&runtime, &request.server_addrs).await;
+            // overflow: detached — this is a per-gather task whose only remaining job is to hand
+            // the outcomes over. A full channel parks this task alone; the driver is unaffected.
+            let _ = tx
+                .send(PeerConnectionDriverEvent::IceServersResolved {
+                    gatherer,
+                    id: request.id,
+                    resolutions,
+                })
+                .await;
+        }));
+    }
+
+    fn finish_ice_server_resolution(
+        &mut self,
+        gatherer: IceServerGatherer,
+        id: u64,
+        resolutions: Vec<Resolution>,
+    ) {
+        match gatherer {
+            IceServerGatherer::Stun => self.stun_gatherer.finish_gather(id, resolutions),
+            IceServerGatherer::Turn => {
+                if let Err(err) = self.turn_relayer.finish_gather(id, resolutions) {
+                    error!("Failed to gather relay candidates: {}", err);
+                }
+            }
+        }
+    }
+
+    fn allows_active_tcp_source(&self, ip: IpAddr) -> bool {
+        self.filters.is_empty()
+            || self.tcp_transport.has_listener_on(ip)
+            || self.tcp_mux_addrs.iter().any(|bind| bind.addr.ip() == ip)
+    }
+
+    /// A shared listener supplies local TCP candidates too. Active checks still
+    /// need an outbound stream to the remote passive candidate (RFC 6544 §7.1).
     fn dial_tcp_passive(&mut self, addr: SocketAddr) {
-        if self.tcp_transport.is_empty() || self.tcp_transport.has_stream_to(addr) {
+        let has_listener = self.tcp_transport.listener_count() > 0
+            || self
+                .tcp_mux_conn
+                .as_ref()
+                .is_some_and(|(_, conn)| !conn.is_closed());
+        if !has_listener || self.tcp_transport.has_stream_to(addr) {
             trace!("Not dialing {addr}: no TCP listener, or already connected");
             return;
         }
@@ -1990,19 +2773,79 @@ where
         messages
     }
 
+    /// First sends what the core has queued while the relayed addresses still route, so the
+    /// SCTP ABORT and DTLS `close_notify` that `close()` queues reach a peer over the relay
+    /// instead of being dropped, which would leave that peer to time out.
+    ///
     /// Releases every TURN allocation (Refresh with LIFETIME=0) and sends the releases before
     /// the driver stops, so the server frees them now rather than when their lifetime expires
     /// (webrtc#903). The sockets are about to go, so this is the last chance to send them.
+    /// Each TCP connection to a TURN server is then closed, a TLS one with `close_notify`
+    /// after its release.
     async fn release_turn_allocations(&mut self) {
+        if let Err(err) = self.poll_writes().await {
+            error!("Failed to send the closing packets: {}", err);
+        }
         if let Err(err) = self.turn_relayer.close(self.inner.runtime.now()) {
             error!("Failed to close turn_relayer: {}", err);
         }
         if let Err(err) = self.poll_writes().await {
             error!("Failed to send TURN allocation releases: {}", err);
         }
+        self.release_turn_streams().await;
     }
 
-    async fn poll_writes(&mut self) -> Result<()> {
+    /// One pass over everything a wakeup can have made ready, in dependency order, so the
+    /// whole reaction chain is sent before `poll_timeout()` arms timers and `select!` sleeps:
+    ///
+    /// 1. Gatherer and relayer events. `turn_relayer.poll_event()` moves decapsulated
+    ///    `DataIndication`/`ChannelData` into `turn_relayer.poll_read()`, and newly gathered
+    ///    local candidates reach the core.
+    /// 2. Relayed traffic into `core.handle_read()`.
+    /// 3. Core events. Taking them out of the core is protocol work (`DTLSHandshakeComplete`
+    ///    queues SCTP `INIT`, `SCTPHandshakeComplete` queues DCEP `DATA_CHANNEL_OPEN`), but
+    ///    dispatching them runs application callbacks, which the driver awaits. So everything
+    ///    already queued — a `DATA_CHANNEL_ACK` for an `OPEN` just read, an `INIT` — is sent
+    ///    first: a slow `on_data_channel()` must not hold back the peer's handshake.
+    /// 4. Core media and data, which can raise SCTP window-update SACKs.
+    /// 5. Everything queued since, including writes the callbacks made.
+    ///
+    /// A failed gatherer or relayer write retires that client and queues its completion
+    /// event, so the pass repeats until no write fails. Bounded by the number of clients.
+    async fn process_pending(&mut self) -> Result<()> {
+        loop {
+            self.poll_transport_events().await;
+            self.poll_turn_reads().await?;
+            let core_events = Self::drain_core_events(self.inner.clone()).await;
+            let mut write_failed = false;
+            if !core_events.is_empty() {
+                write_failed |= self.send_queued().await?;
+            }
+            for event in core_events {
+                self.handle_rtc_event(event).await;
+            }
+            self.poll_reads().await?;
+            write_failed |= self.send_queued().await?;
+            if !write_failed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Clears the coalescing write-flush gate, then sends everything queued. Clearing it right
+    /// before the drain keeps the invariant that a send racing with `drain_core_writes` is
+    /// either drained here or leaves a `WriteNotify` for the next iteration. Returns whether a
+    /// gatherer or relayer write failed.
+    async fn send_queued(&mut self) -> Result<bool> {
+        self.inner.write_pending.store(false, Ordering::Release);
+        self.poll_writes().await
+    }
+
+    /// Flushes outbound STUN, TURN, and core packets; returns `true` if any gatherer/relayer
+    /// write failed and queued a `SocketWriteFailure` completion event.
+    async fn poll_writes(&mut self) -> Result<bool> {
+        let mut had_write_failure = false;
+
         // 1.a stun_gatherer poll_write()
         while let Some(msg) = self.stun_gatherer.poll_write() {
             let four_tuple: FourTuple = FourTuple::from(&msg.transport);
@@ -2011,6 +2854,7 @@ where
                     "Failed to write packet to {:?} from {:?}: {}",
                     four_tuple.peer_addr, four_tuple.local_addr, err
                 );
+                had_write_failure = true;
                 if let Err(err) = self
                     .stun_gatherer
                     .handle_event(RTCStunGatherEventIn::SocketWriteFailure(four_tuple))
@@ -2024,7 +2868,9 @@ where
         }
 
         // 1.b turn_relayer poll_write()
-        self.flush_turn_relayer_writes().await;
+        if self.flush_turn_relayer_writes().await {
+            had_write_failure = true;
+        }
 
         // 1.c peer_connection poll_write() - Send all outgoing packets, coalescing
         // consecutive same-destination datagrams into single UDP GSO syscalls.
@@ -2035,32 +2881,37 @@ where
         // relayer (`handle_write` -> `turn_relayer.handle_write`), which only queues it. Send
         // it now, not on the driver's next wake-up, which on a quiet connection can be a
         // keepalive or a report away.
-        self.flush_turn_relayer_writes().await;
+        if self.flush_turn_relayer_writes().await {
+            had_write_failure = true;
+        }
 
-        Ok(())
+        Ok(had_write_failure)
     }
 
     /// Sends everything the TURN relayer has queued: its own requests (allocations,
     /// permissions, refreshes) and the packets relayed through it.
-    async fn flush_turn_relayer_writes(&mut self) {
+    async fn flush_turn_relayer_writes(&mut self) -> bool {
+        let mut had_write_failure = false;
         while let Some(msg) = self.turn_relayer.poll_write() {
-            let four_tuple: FourTuple = FourTuple::from(&msg.transport);
+            let key = FiveTuple::from(&msg.transport);
             if let Err(err) = self.handle_write(msg).await {
                 error!(
                     "Failed to write packet to {:?} from {:?}: {}",
-                    four_tuple.peer_addr, four_tuple.local_addr, err
+                    key.peer_addr, key.local_addr, err
                 );
+                had_write_failure = true;
                 if let Err(err) = self
                     .turn_relayer
-                    .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(four_tuple))
+                    .handle_event(RTCTurnRelayEventIn::SocketWriteFailure(key))
                 {
                     error!(
                         "Failed to handle event in turn_relayer to {:?} from {:?}: {}",
-                        four_tuple.peer_addr, four_tuple.local_addr, err
+                        key.peer_addr, key.local_addr, err
                     );
                 }
             }
         }
+        had_write_failure
     }
 
     /// Send a drained batch of outgoing packets, coalescing maximal runs of
@@ -2114,6 +2965,7 @@ where
 
             let socket = self.udp_sockets.get(&tp.local_addr).unwrap().clone();
             let ecn = tp.ecn.map(|e| e as u8);
+            let src_ip = self.src_ip_for(tp.local_addr);
 
             // Max datagrams the kernel accepts in one GSO `sendmsg` for this socket
             // (1 = GSO unavailable / empty first datagram → no batching).
@@ -2162,7 +3014,9 @@ where
                 for w in &writes[i..end] {
                     scratch.extend_from_slice(&w.message);
                 }
-                if let Err(err) = send_datagrams(&*socket, &scratch, seg, tp.peer_addr, ecn).await {
+                if let Err(err) =
+                    send_datagrams(&*socket, &scratch, seg, tp.peer_addr, ecn, src_ip).await
+                {
                     error!(
                         "Failed to GSO-send {} datagrams to {:?} from {:?}: {}",
                         end - i,
@@ -2177,7 +3031,7 @@ where
                 // rtc core always emits ecn: None.)
                 for w in &writes[i..end] {
                     if let Err(err) =
-                        send_datagrams(&*socket, &w.message, 0, tp.peer_addr, None).await
+                        send_datagrams(&*socket, &w.message, 0, tp.peer_addr, None, src_ip).await
                     {
                         error!(
                             "Failed to write packet to {:?} from {:?}: {}",
@@ -2193,26 +3047,40 @@ where
         self.gso_scratch = scratch;
     }
 
-    async fn poll_events(&mut self) {
-        // 2.a stun_gatherer poll_event()
+    async fn poll_transport_events(&mut self) {
+        // stun_gatherer poll_event()
         while let Some(event) = self.stun_gatherer.poll_event() {
             self.handle_stun_gather_event(event).await;
         }
 
-        // 2.b turn_relayer poll_event()
+        // TURN connections: a loss ends the client using it, and a client the relayer let go
+        // of gives its connection back. Before the relayer's events, so what follows is handled
+        // in this pass.
+        for four_tuple in self.tcp_transport.take_closed_turn_streams() {
+            if let Err(err) = self
+                .turn_relayer
+                .handle_event(RTCTurnRelayEventIn::StreamClosed(FiveTuple {
+                    local_addr: four_tuple.local_addr,
+                    peer_addr: four_tuple.peer_addr,
+                    transport_protocol: TransportProtocol::TCP,
+                }))
+            {
+                error!("TURN relayer could not drop {:?}: {}", four_tuple, err);
+            }
+        }
+        // turn_relayer poll_event() (also moves DataIndication/ChannelData into poll_read())
         while let Some(event) = self.turn_relayer.poll_event() {
             self.handle_turn_relay_event(event).await;
         }
 
-        // 2.c peer_connection poll_event() - Process all events
-        for event in Self::drain_core_events(self.inner.clone()).await {
-            self.handle_rtc_event(event).await;
-        }
+        // Drain after polling: a terminal Allocate failure can release a stream
+        // in this pass, with no further I/O or timer to wake the driver.
+        self.release_turn_streams().await;
     }
 
-    async fn poll_reads(&mut self) -> Result<()> {
-        // 3.a turn_relayer poll_read() - deliver decapsulated relay data,
-        // but no need for stun_gatherer poll_read()
+    async fn poll_turn_reads(&mut self) -> Result<()> {
+        // turn_relayer poll_read() - deliver decapsulated relay data into the core before
+        // its events are taken (no need for stun_gatherer poll_read()).
         let mut turn_messages = Vec::new();
         while let Some(message) = self.turn_relayer.poll_read() {
             turn_messages.push(message);
@@ -2223,15 +3091,18 @@ where
                 core.handle_read(message)?;
             }
         }
+        Ok(())
+    }
 
-        // 3.b Media, unconditionally. It shares nothing with data-channel flow control, and
+    async fn poll_reads(&mut self) -> Result<()> {
+        // Media, unconditionally. It shares nothing with data-channel flow control, and
         // gating it on that was a real defect: a slow signalling consumer froze video on the
         // same connection for as long as it stalled.
         for message in Self::drain_core_media(self.inner.clone()).await {
             self.handle_rtc_message(message).await;
         }
 
-        // 3.c Retry anything the application was too slow to take last iteration. While a
+        // Retry anything the application was too slow to take last iteration. While a
         // retained event remains, do NOT pull more data-channel messages out of the core:
         // leaving them there is the whole mechanism. The core's data-channel queue grows, the
         // SCTP handler bounds its drain against it, bytes stay in the reassembly queue,
@@ -2256,7 +3127,8 @@ where
         let stun_timeout = self.stun_gatherer.poll_timeout();
         let turn_timeout = self.turn_relayer.poll_timeout();
 
-        [core_timeout, stun_timeout, turn_timeout]
+        let mux_timeout = self.mux_ufrag_expiry.front().map(|(at, _)| *at);
+        [core_timeout, stun_timeout, turn_timeout, mux_timeout]
             .into_iter()
             .flatten()
             .min()
@@ -2264,12 +3136,185 @@ where
     }
 
     async fn handle_timeout(&mut self, now: Instant) -> Result<()> {
+        self.expire_mux_ufrags(now);
         self.stun_gatherer.handle_timeout(now)?;
         self.turn_relayer.handle_timeout(now)?;
         let mut core = self.inner.core.lock().await;
         core.handle_timeout(now)?;
         Ok(())
     }
+
+    /// Drop ufrags whose restart grace period has ended, so the muxes' ufrag tables cannot grow
+    /// with every ICE restart. The active ufrag is never expired.
+    fn expire_mux_ufrags(&mut self, now: Instant) {
+        if self.udp_mux.is_none() && self.tcp_mux.is_none() {
+            return;
+        }
+        while self
+            .mux_ufrag_expiry
+            .front()
+            .is_some_and(|(t, _)| *t <= now)
+        {
+            let (_, ufrag) = self.mux_ufrag_expiry.pop_front().unwrap();
+            if self
+                .mux_active_credentials
+                .as_ref()
+                .is_none_or(|(active, _)| active != &ufrag)
+            {
+                if let Some(mux) = &self.udp_mux {
+                    mux.remove_ufrag(&ufrag);
+                }
+                if let Some(mux) = &self.tcp_mux {
+                    mux.remove_ufrag(&ufrag);
+                }
+            }
+        }
+    }
+}
+
+impl<A> Drop for PeerConnectionDriver<A> {
+    fn drop(&mut self) {
+        // Deregister from the mux, whatever exit the driver took — a clean close, an error,
+        // or an init failure after registration. Without it the mux would keep routing the
+        // ufrag to a conn nobody reads from. The `mux_conn`/`tcp_mux_conn` guards matter for
+        // a driver whose build *failed before registering* (e.g. a duplicate ufrag): without
+        // them, its drop would evict the live connection that owns the registration. Removal
+        // is handle-keyed, so a ufrag a newer connection has since reused is left alone.
+        if let (Some(mux), Some((handle, _))) = (&self.udp_mux, &self.mux_conn) {
+            mux.remove_conn(*handle);
+        }
+        if let (Some(mux), Some((handle, _))) = (&self.tcp_mux, &self.tcp_mux_conn) {
+            mux.remove_conn(*handle);
+        }
+    }
+}
+
+struct MdnsSocket<S> {
+    socket: S,
+    // Only a socket explicitly joined and sending on this address may advertise it.
+    answer_ip: Option<Ipv4Addr>,
+}
+
+impl<S> MdnsSocket<S> {
+    fn can_send(&self, local_ip: IpAddr) -> bool {
+        // rtc-mdns uses an unspecified source for queries and the A record's
+        // address for answers. A fallback socket can still resolve remote names.
+        local_ip.is_unspecified() || self.answer_ip.map(IpAddr::V4) == Some(local_ip)
+    }
+}
+
+/// RFC 6762 §14 requires the advertised address to be valid on the sending link.
+/// Try that interface first, including explicitly configured loopback. Otherwise
+/// use the default and then other bound interfaces for queries only.
+fn bind_mdns_socket_with<S, F>(
+    mdns: &MulticastDNS,
+    fallback_interfaces: &[Ipv4Addr],
+    mut open_on_interface: F,
+) -> Option<MdnsSocket<S>>
+where
+    F: FnMut(Option<Ipv4Addr>) -> std::io::Result<S>,
+{
+    let mut tried = Vec::new();
+    if mdns.mode == MulticastDnsMode::QueryAndGather
+        && let Some(IpAddr::V4(ip)) = mdns.local_ip
+        && !ip.is_unspecified()
+        && fallback_interfaces.contains(&ip)
+    {
+        tried.push(ip);
+        match open_on_interface(Some(ip)) {
+            Ok(socket) => {
+                return Some(MdnsSocket {
+                    socket,
+                    answer_ip: Some(ip),
+                });
+            }
+            Err(err) => debug!("Cannot answer mDNS on configured interface {ip}: {err}"),
+        }
+    }
+
+    // Not a warning yet: on a host where the default interface cannot join the group this
+    // happens on every bind and ICE restart, and a fallback below usually succeeds.
+    let default_err = match open_on_interface(None) {
+        Ok(socket) => {
+            return Some(MdnsSocket {
+                socket,
+                answer_ip: None,
+            });
+        }
+        Err(err) => {
+            debug!("Failed to open mDNS socket on the default interface: {err}");
+            err
+        }
+    };
+
+    for &iface in fallback_interfaces {
+        if iface.is_unspecified() || iface.is_loopback() || tried.contains(&iface) {
+            continue;
+        }
+        tried.push(iface);
+        match open_on_interface(Some(iface)) {
+            Ok(socket) => {
+                debug!("Initialized mDNS socket on fallback IPv4 interface {iface}");
+                return Some(MdnsSocket {
+                    socket,
+                    answer_ip: None,
+                });
+            }
+            Err(err) => {
+                debug!("Skipping mDNS socket on IPv4 interface {iface}: {err}");
+            }
+        }
+    }
+
+    warn!(
+        "Continuing without mDNS socket (default interface: {default_err}; {} fallback \
+         interface(s) also failed); IP-based ICE transports remain available",
+        tried.len()
+    );
+    None
+}
+
+/// Open the mDNS multicast socket, joined on `interface` (`None` = the default interface).
+///
+/// Joining the group on an interface (`IP_ADD_MEMBERSHIP`) only decides where the socket
+/// *receives*. Queries and answers leave through `IP_MULTICAST_IF`, which still points at the
+/// OS default unless set, so a socket that joined on a fallback interface would keep sending
+/// through the default one, the interface that just failed. It is set here to the same
+/// interface. The binding separately checks the address inside each answer.
+fn open_mdns_socket(interface: Option<Ipv4Addr>) -> std::io::Result<std::net::UdpSocket> {
+    let Some(interface) = interface else {
+        return MulticastSocket::new().into_std();
+    };
+    let socket = MulticastSocket::new()
+        .with_interface(interface)
+        .into_std()?;
+    socket2::SockRef::from(&socket).set_multicast_if_v4(&interface)?;
+    Ok(socket)
+}
+
+/// `address` and `port` as a socket address, if `address` is an IP address: a candidate's
+/// address may be an mDNS name, which exposes no IP address.
+fn socket_addr(address: &str, port: u16) -> Option<SocketAddr> {
+    address
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| SocketAddr::new(ip, port))
+}
+
+/// Clears a candidate error's `address` and `port` unless a local candidate the application
+/// was given already shows them. W3C: "If the local IP address value is not already exposed as
+/// part of a local candidate, the address attribute will be set to null", and the port with
+/// it. With the `relay` policy, or a host address hidden behind mDNS, the local end of a TURN
+/// connection is in no candidate, and an error must not reveal it.
+fn withhold_unexposed_address(
+    error: &mut RTCPeerConnectionIceErrorEvent,
+    exposed: &HashSet<SocketAddr>,
+) {
+    if socket_addr(&error.address, error.port).is_some_and(|local| exposed.contains(&local)) {
+        return;
+    }
+    error.address.clear();
+    error.port = 0;
 }
 
 #[cfg(test)]
@@ -2277,6 +3322,503 @@ mod tests {
     use super::*;
     use crate::data_channel::RTCDataChannelMessage;
     use crate::runtime::channel;
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    async fn filtered_tcp_driver() -> PeerConnectionDriver<SocketAddr> {
+        use crate::peer_connection::new_test_peer_connection;
+        use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        let (inner, _events) = new_test_peer_connection().await;
+        let settings = SettingEngineBuilder::new()
+            .with_ip_filter(|ip| ip.is_loopback())
+            .build();
+        PeerConnectionDriver::<SocketAddr>::new(
+            inner,
+            vec![],
+            vec!["127.0.0.1:0".parse().unwrap()],
+            None,
+            None,
+            None,
+            MulticastDNS::default(),
+            settings.ice_candidate_filters().clone(),
+            vec![],
+            RTCIceTransportPolicy::All,
+            rtc::crypto::default_provider().unwrap(),
+            false,
+            None,
+            crate::peer_connection::transport::turn_stream::turn_tls_setting(&Default::default()),
+        )
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn active_tcp_source_must_match_an_eligible_mux_address() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let local: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+            let tunnel: SocketAddr = "100.64.0.1:8443".parse().unwrap();
+            assert!(!driver.allows_active_tcp_source(local.ip()));
+            driver.tcp_mux_addrs = select_bind_addrs(&[local, tunnel], &[], &driver.filters);
+            assert!(driver.allows_active_tcp_source(local.ip()));
+            assert!(!driver.allows_active_tcp_source(tunnel.ip()));
+        }));
+    }
+
+    // MockRuntime has no TCP listener or dial support.
+    #[cfg(all(
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"),
+        any(feature = "runtime-tokio", feature = "runtime-smol")
+    ))]
+    #[test]
+    fn active_tcp_checks_require_an_eligible_source_ip() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let rt = driver.inner.runtime.clone();
+            driver.bind_tcp_listeners(&rt).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote_addr = listener.local_addr().unwrap();
+            for allowed in [false, true] {
+                let stream = rt.connect_tcp(remote_addr).await.unwrap();
+                let mut local_addr = stream.local_addr().unwrap();
+                if !allowed {
+                    // Simulate the OS routing this dial over a tunnel.
+                    local_addr.set_ip("100.64.0.1".parse().unwrap());
+                }
+                let generation = driver.tcp_passive.start(remote_addr).unwrap();
+                let tuple = FourTuple {
+                    local_addr,
+                    peer_addr: remote_addr,
+                };
+                driver
+                    .handle_driver_event(PeerConnectionDriverEvent::TcpDialFinished {
+                        remote_addr,
+                        generation,
+                        stream: Some((tuple, stream)),
+                    })
+                    .await;
+                assert_eq!(driver.tcp_transport.has_stream_to(remote_addr), allowed);
+            }
+        }));
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn mux_ufrag_expiry_schedules_its_own_wakeup() {
+        use crate::peer_connection::{new_test_peer_connection, transport::udp_mux::UDPMuxDefault};
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let (inner, _events) = new_test_peer_connection().await;
+            let provider = rtc::crypto::default_provider().unwrap();
+            let mux = UDPMuxDefault::new(
+                inner.runtime.clone(),
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+                provider.clone(),
+            )
+            .unwrap();
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                Some(mux.clone()),
+                None,
+                None,
+                MulticastDNS::default(),
+                IceCandidateFilters::default(),
+                vec![],
+                RTCIceTransportPolicy::All,
+                provider,
+                false,
+                None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
+            );
+            let (handle, socket) = mux.register_conn().unwrap();
+            driver.mux_conn = Some((handle, socket));
+            mux.add_ufrag(handle, "previous", "previousPassword123456")
+                .unwrap();
+            mux.add_ufrag(handle, "current", "currentPassword1234567")
+                .unwrap();
+            driver.mux_active_credentials =
+                Some(("current".into(), "currentPassword1234567".into()));
+            let unrelated = driver.poll_timeout().await;
+            let deadline = unrelated - Duration::from_millis(1);
+            driver
+                .mux_ufrag_expiry
+                .push_back((deadline, "previous".into()));
+            assert_eq!(driver.poll_timeout().await, deadline);
+            driver.expire_mux_ufrags(deadline - Duration::from_nanos(1));
+            assert!(
+                mux.add_ufrag(handle, "previous", "previousPassword123456")
+                    .is_err()
+            );
+            driver.expire_mux_ufrags(deadline);
+            mux.add_ufrag(handle, "previous", "previousPassword123456")
+                .unwrap();
+            assert!(
+                mux.add_ufrag(handle, "current", "currentPassword1234567")
+                    .is_err()
+            );
+            assert!(driver.poll_timeout().await >= unrelated);
+        }));
+    }
+
+    /// Closing ends each TLS stream to a TURN server with its allocation's release and then a
+    /// clean TLS close, both written before the driver returns.
+    #[cfg(all(
+        feature = "turn-tls-test-support",
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
+    ))]
+    #[test]
+    fn closing_releases_the_allocation_then_closes_its_tls_stream() {
+        use crate::peer_connection::new_test_peer_connection;
+        use crate::peer_connection::transport::turn_relayer::tests::tcp_relayer_with_allocation;
+        use crate::peer_connection::transport::turn_stream::TurnStreamSecurity;
+        use crate::peer_connection::transport::turn_stream::test_support::{
+            MemoryStream, established,
+        };
+        use rtc::stun::message::{Getter, METHOD_REFRESH, Message as StunMessage};
+        use rtc::turn::proto::lifetime::Lifetime;
+        use rtc::turn::tls::test_support::{TestCa, TestTlsClientState};
+
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let (inner, _events) = new_test_peer_connection().await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS::default(),
+                IceCandidateFilters::default(),
+                vec![],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
+            );
+            let (relayer, four_tuple) = tcp_relayer_with_allocation();
+            driver.turn_relayer = relayer;
+            let (session, mut server) = established(&TestCa::generate());
+            let stream = MemoryStream::silent();
+            driver.tcp_transport.register_turn_stream(
+                four_tuple,
+                stream.clone(),
+                TurnStreamSecurity::Secured(Box::new(session)),
+            );
+
+            driver.release_turn_allocations().await;
+
+            let observed = server.observe(&stream.take_written());
+            assert_eq!(observed.client, TestTlsClientState::ClosedCleanly);
+            let mut refresh = StunMessage::new();
+            refresh.raw = observed.plaintext;
+            refresh.decode().expect("the plaintext is one STUN message");
+            assert_eq!(refresh.typ.method, METHOD_REFRESH);
+            let mut lifetime = Lifetime::default();
+            lifetime.get_from(&refresh).expect("a LIFETIME");
+            assert_eq!(lifetime.0, Duration::ZERO);
+        }));
+    }
+
+    /// A renegotiation keeps the local ufrag and must not report a TURN server's candidate error
+    /// again; an ICE restart changes it and gathers anew, so the error comes once more.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn only_an_ice_restart_reports_a_candidate_error_again() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+
+        #[derive(Default)]
+        struct CountingHandler(std::sync::atomic::AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for CountingHandler {
+            async fn on_ice_candidate_error(&self, _event: RTCPeerConnectionIceErrorEvent) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(CountingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner.clone(),
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                IceCandidateFilters::default(),
+                vec![RTCIceServer {
+                    urls: vec!["turn:127.0.0.1:3478?transport=sctp".to_owned()],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
+            );
+            let negotiate = |restart: bool| {
+                let inner = inner.clone();
+                async move {
+                    let mut core = inner.core.lock().await;
+                    if restart {
+                        core.restart_ice();
+                    }
+                    let offer = core.create_offer(None).unwrap();
+                    core.set_local_description(Instant::now(), offer).unwrap();
+                }
+            };
+            let errors = || handler.0.load(Ordering::SeqCst);
+
+            inner
+                .core
+                .lock()
+                .await
+                .create_data_channel("probe", None)
+                .unwrap();
+            negotiate(false).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(errors(), 1, "the first gathering reports the server");
+
+            negotiate(false).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(errors(), 1, "a renegotiation does not report it again");
+
+            negotiate(true).await;
+            driver
+                .handle_driver_event(PeerConnectionDriverEvent::IceGathering)
+                .await;
+            driver.poll_transport_events().await;
+            assert_eq!(
+                errors(),
+                2,
+                "an ICE restart gathers anew and reports it once"
+            );
+        }));
+    }
+
+    /// A candidate error keeps its local address only if a local candidate already showed it,
+    /// as the candidate's own address or its related address.
+    #[test]
+    fn a_candidate_error_names_only_an_exposed_local_address() {
+        use rtc::peer_connection::event::RTCIceCandidateErrorCause;
+
+        let local: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        let error = || {
+            RTCPeerConnectionIceErrorEvent::new(
+                "turn:192.0.2.1:3478?transport=udp".to_owned(),
+                Some(local),
+                RTCIceCandidateErrorCause::AllocationTimedOut,
+            )
+        };
+        let shown = |exposed: &[SocketAddr]| {
+            let mut error = error();
+            withhold_unexposed_address(&mut error, &exposed.iter().copied().collect());
+            (error.address, error.port)
+        };
+
+        assert_eq!(shown(&[]), (String::new(), 0), "no candidate shows it");
+        let other_port = SocketAddr::new(local.ip(), 50001);
+        assert_eq!(
+            shown(&[other_port]),
+            (String::new(), 0),
+            "the IP alone is not the end"
+        );
+        assert_eq!(shown(&[local]), ("192.0.2.7".to_owned(), 50000));
+        assert_eq!(
+            socket_addr("4f1b-a2.local", 50000),
+            None,
+            "an mDNS name exposes no IP"
+        );
+    }
+
+    /// The driver learns what is exposed from the candidates it hands the application, related
+    /// addresses included, and withholds anything else from a TURN candidate error.
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn the_driver_withholds_a_local_address_no_candidate_showed() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+        use rtc::peer_connection::event::{RTCIceCandidateErrorCause, RTCPeerConnectionIceEvent};
+        use rtc::peer_connection::transport::RTCIceCandidate;
+
+        #[derive(Default)]
+        struct RecordingHandler(std::sync::Mutex<Vec<RTCPeerConnectionIceErrorEvent>>);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for RecordingHandler {
+            async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let host: SocketAddr = "192.0.2.7:50000".parse().unwrap();
+        let tcp_end: SocketAddr = "192.0.2.7:61000".parse().unwrap();
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(RecordingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                IceCandidateFilters::default(),
+                vec![],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
+            );
+            let fail_from = |local| {
+                RTCTurnRelayEventOut::IceCandidateError(RTCPeerConnectionIceErrorEvent::new(
+                    "turn:192.0.2.1:3478?transport=udp".to_owned(),
+                    Some(local),
+                    RTCIceCandidateErrorCause::AllocationTimedOut,
+                ))
+            };
+
+            // Relay-only: the application has seen no candidate on this socket.
+            driver.handle_turn_relay_event(fail_from(host)).await;
+            // A server-reflexive candidate shows the host end as its related address.
+            driver
+                .handle_rtc_event(RTCPeerConnectionEvent::OnIceCandidateEvent(
+                    RTCPeerConnectionIceEvent {
+                        candidate: RTCIceCandidate {
+                            address: "198.51.100.9".to_owned(),
+                            port: 40000,
+                            related_address: host.ip().to_string(),
+                            related_port: host.port(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ))
+                .await;
+            driver.handle_turn_relay_event(fail_from(host)).await;
+            // A TURN TCP connection's own end is in no candidate.
+            driver.handle_turn_relay_event(fail_from(tcp_end)).await;
+
+            let shown: Vec<_> = handler
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|error| (error.address.clone(), error.port))
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    (String::new(), 0),
+                    ("192.0.2.7".to_owned(), 50000),
+                    (String::new(), 0)
+                ]
+            );
+        }));
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_turn_gathering_failure_reaches_the_handler() {
+        use crate::peer_connection::{
+            PeerConnectionEventHandler, new_test_peer_connection_with_handler,
+        };
+        use rtc::peer_connection::event::{
+            RTCIceCandidateErrorCause, RTCPeerConnectionIceErrorEvent,
+        };
+
+        /// Keeps every candidate error it is given.
+        #[derive(Default)]
+        struct RecordingHandler(std::sync::Mutex<Vec<RTCPeerConnectionIceErrorEvent>>);
+
+        #[async_trait::async_trait]
+        impl PeerConnectionEventHandler for RecordingHandler {
+            async fn on_ice_candidate_error(&self, event: RTCPeerConnectionIceErrorEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let url = "turn:127.0.0.1:3478?transport=sctp";
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async move {
+            let handler = Arc::new(RecordingHandler::default());
+            let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
+            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+                inner,
+                vec![],
+                vec![],
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                IceCandidateFilters::default(),
+                vec![RTCIceServer {
+                    urls: vec![url.to_owned()],
+                    username: "user".to_owned(),
+                    credential: "pass".to_owned(),
+                }],
+                RTCIceTransportPolicy::All,
+                rtc::crypto::default_provider().unwrap(),
+                false,
+                None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
+            );
+
+            assert!(driver.turn_relayer.begin_gather().unwrap().is_none());
+            driver.poll_transport_events().await;
+
+            let recorded = handler.0.lock().unwrap();
+            let [error] = recorded.as_slice() else {
+                panic!("expected one candidate error, got {recorded:?}");
+            };
+            assert_eq!(error.url, url);
+            assert_eq!(
+                error.cause(),
+                Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
+            );
+            assert_eq!(error.error_code, 701);
+            assert_eq!((error.address.as_str(), error.port), ("", 0));
+        }));
+    }
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     #[test]
@@ -2295,17 +3837,29 @@ mod tests {
                 driver_handle: Mutex::new(None),
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
+                is_muxed: false,
+                mux_has_pinned_credentials: false,
             };
             let mut driver = PeerConnectionDriver::<SocketAddr>::new(
                 inner.clone(),
                 vec![],
                 vec![],
-                MulticastDnsMode::Disabled,
+                None,
+                None,
+                None,
+                MulticastDNS {
+                    mode: MulticastDnsMode::Disabled,
+                    ..Default::default()
+                },
+                IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
                 false,
                 None,
+                crate::peer_connection::transport::turn_stream::turn_tls_setting(
+                    &Default::default(),
+                ),
             );
 
             // Pause registration while another driver task observes the local
@@ -2384,9 +3938,66 @@ mod tests {
     }
 
     #[test]
+    fn filters_select_explicit_and_wildcard_addresses_before_deduplication() {
+        use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        use rtc::shared::ifaces::Kind;
+        let iface = |name: &str, address: &str| {
+            let addr: SocketAddr = address.parse().unwrap();
+            Interface {
+                name: name.into(),
+                kind: if addr.is_ipv4() {
+                    Kind::Ipv4
+                } else {
+                    Kind::Ipv6
+                },
+                addr: Some(addr),
+                mask: None,
+                hop: None,
+            }
+        };
+        let interfaces = [
+            iface("utun0", "192.0.2.1:0"),
+            iface("en0", "192.0.2.1:0"),
+            iface("tailscale0", "100.64.0.1:0"),
+            iface("utun1", "[2001:db8::1]:0"),
+            iface("en0", "[2001:db8::2]:0"),
+        ];
+        let denied: IpAddr = "100.64.0.1".parse().unwrap();
+        let settings = SettingEngineBuilder::new()
+            .with_interface_filter(|name| !name.starts_with("utun"))
+            .with_ip_filter(move |ip| ip != denied)
+            .build();
+        let filters = settings.ice_candidate_filters();
+        let addresses = [
+            "0.0.0.0:4000",
+            "[::]:5000",
+            "100.64.0.1:9",
+            "[2001:db8::1]:9",
+            "192.0.2.1:9",
+            "192.0.2.99:9",
+        ]
+        .map(|a| a.parse().unwrap());
+        let selected = select_bind_addrs(&addresses, &interfaces, filters);
+        assert_eq!(
+            selected.iter().map(|b| b.addr).collect::<Vec<_>>(),
+            ["192.0.2.1:4000", "[2001:db8::2]:5000", "192.0.2.1:9"]
+                .map(|a| a.parse::<SocketAddr>().unwrap())
+        );
+        assert!(select_bind_addrs(&addresses, &[], filters).is_empty());
+        assert!(select_bind_addrs(&addresses[..2], &interfaces[2..4], filters).is_empty());
+        assert_eq!(
+            select_bind_addrs(&addresses[..2], &[], &IceCandidateFilters::default()).len(),
+            2
+        );
+    }
+
+    #[test]
     fn resolve_bind_addrs_keeps_concrete_addresses_and_deduplicates() {
-        let resolved =
-            resolve_bind_addrs(&["127.0.0.1:4444", "127.0.0.1:4444", "[::1]:0"]).unwrap();
+        let resolved = resolve_bind_addrs(
+            &["127.0.0.1:4444", "127.0.0.1:4444", "[::1]:0"],
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
 
         assert_eq!(
             resolved,
@@ -2406,7 +4017,9 @@ mod tests {
 
     #[test]
     fn resolve_bind_addrs_reports_an_unresolvable_address() {
-        assert!(resolve_bind_addrs(&["not a socket address"]).is_err());
+        assert!(
+            resolve_bind_addrs(&["not a socket address"], &IceCandidateFilters::default()).is_err()
+        );
     }
 
     /// A wildcard never reaches `bind()` as a wildcard while the host has a usable interface —
@@ -2414,7 +4027,8 @@ mod tests {
     /// the machine, so this asserts the properties that must hold on any of them.
     #[test]
     fn resolve_bind_addrs_expands_a_wildcard_into_interface_addresses() {
-        let resolved = resolve_bind_addrs(&["0.0.0.0:5555"]).unwrap();
+        let resolved =
+            resolve_bind_addrs(&["0.0.0.0:5555"], &IceCandidateFilters::default()).unwrap();
         assert!(!resolved.is_empty(), "always at least the wildcard itself");
 
         if resolved.len() == 1 && resolved[0].addr.ip().is_unspecified() {
@@ -2442,7 +4056,9 @@ mod tests {
     fn expand_wildcard_deduplicates_against_configured_addresses() {
         // Whatever the first entry expands to, the second must not add it again: two sockets on
         // one interface is twice the candidates and twice the STUN traffic for one path.
-        let resolved = resolve_bind_addrs(&["0.0.0.0:0", "0.0.0.0:0"]).unwrap();
+        let resolved =
+            resolve_bind_addrs(&["0.0.0.0:0", "0.0.0.0:0"], &IceCandidateFilters::default())
+                .unwrap();
         let mut unique: Vec<SocketAddr> = resolved.iter().map(|bind| bind.addr).collect();
         let total = unique.len();
         unique.sort();
@@ -2462,13 +4078,18 @@ mod tests {
     /// `0.0.0.0` host candidate right next to the real ones.
     #[test]
     fn expand_wildcard_does_not_fall_back_when_deduplicated_away() {
-        let expanded = resolve_bind_addrs(&["0.0.0.0:6666"]).unwrap();
+        let expanded =
+            resolve_bind_addrs(&["0.0.0.0:6666"], &IceCandidateFilters::default()).unwrap();
         if expanded.iter().any(|bind| bind.addr.ip().is_unspecified()) {
             return; // No usable IPv4 interface on this host; nothing to deduplicate against.
         }
 
         let configured = expanded[0].addr.to_string();
-        let resolved = resolve_bind_addrs(&[configured.as_str(), "0.0.0.0:6666"]).unwrap();
+        let resolved = resolve_bind_addrs(
+            &[configured.as_str(), "0.0.0.0:6666"],
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
 
         assert!(
             !resolved.iter().any(|bind| bind.addr.ip().is_unspecified()),
@@ -2692,6 +4313,166 @@ mod tests {
         assert_eq!(
             MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS,
             pending.get(&0).map(|q| q.len()).unwrap_or(0)
+        );
+    }
+
+    #[test]
+    fn mdns_gather_uses_the_advertised_interface_and_rechecks_it_on_restart() {
+        use rtc::mdns::{Mdns, MdnsConfig};
+
+        let lan = Ipv4Addr::new(10, 0, 0, 2);
+        let wifi = Ipv4Addr::new(192, 168, 1, 25);
+        let settings = MulticastDNS {
+            mode: MulticastDnsMode::QueryAndGather,
+            local_ip: Some(wifi.into()),
+            ..Default::default()
+        };
+        // Both links work, but only Wi-Fi can advertise the configured A record.
+        let binding = bind_mdns_socket_with(&settings, &[lan, wifi], Ok).unwrap();
+        assert_eq!(binding.socket, Some(wifi));
+
+        let now = Instant::now();
+        let mut client = Mdns::new(now, MdnsConfig::default());
+        let mut responder = Mdns::new(
+            now,
+            MdnsConfig::default()
+                .with_local_names(vec!["host.local".to_owned()])
+                .with_local_ip(wifi.into()),
+        );
+        client.query_now(now, "host.local");
+        let mut query = client.poll_write().unwrap();
+        let query_ip = query.transport.local_addr.ip();
+        query.transport.peer_addr = "192.168.1.30:5353".parse().unwrap();
+        query.transport.local_addr = SocketAddr::new(wifi.into(), MDNS_PORT);
+        responder.handle_read(query).unwrap();
+        let answer = responder.poll_write().unwrap();
+        let answer_ip = answer.transport.local_addr.ip();
+        assert_eq!(answer_ip, IpAddr::V4(wifi));
+        assert!(binding.can_send(answer_ip));
+        assert!(binding.can_send(query_ip));
+
+        // After a handover the default route is usable but Wi-Fi is gone.
+        let rebound = bind_mdns_socket_with(&settings, &[lan], Ok).unwrap();
+        assert_eq!(rebound.socket, None);
+        assert!(rebound.can_send(query_ip));
+        assert!(!rebound.can_send(answer_ip));
+    }
+
+    #[test]
+    fn mdns_failed_advertised_interface_keeps_fallback_query_only() {
+        let lan = Ipv4Addr::new(10, 0, 0, 2);
+        let wifi = Ipv4Addr::new(192, 168, 1, 25);
+        let settings = MulticastDNS {
+            mode: MulticastDnsMode::QueryAndGather,
+            local_ip: Some(wifi.into()),
+            ..Default::default()
+        };
+        let mut attempted = Vec::new();
+        let binding = bind_mdns_socket_with(&settings, &[lan, wifi], |iface| {
+            attempted.push(iface);
+            if iface == Some(lan) {
+                Ok(lan)
+            } else {
+                Err(std::io::Error::from_raw_os_error(10065))
+            }
+        })
+        .unwrap();
+        assert_eq!(attempted, [Some(wifi), None, Some(lan)]);
+        assert!(binding.can_send(Ipv4Addr::UNSPECIFIED.into()));
+        assert!(!binding.can_send(wifi.into()));
+    }
+
+    #[test]
+    fn mdns_bind_uses_default_interface_when_available() {
+        let mut attempted = Vec::new();
+        let socket = bind_mdns_socket_with(
+            &MulticastDNS {
+                mode: MulticastDnsMode::QueryOnly,
+                local_ip: Some(Ipv4Addr::new(192, 168, 1, 25).into()),
+                ..Default::default()
+            },
+            &[Ipv4Addr::new(192, 168, 1, 25)],
+            |iface| {
+                attempted.push(iface);
+                Ok("default-mdns")
+            },
+        );
+
+        assert_eq!(socket.unwrap().socket, "default-mdns");
+        assert_eq!(attempted, vec![None]);
+    }
+
+    #[test]
+    fn mdns_bind_falls_back_to_active_ipv4_interface_after_default_error() {
+        let wlan = Ipv4Addr::new(192, 168, 1, 25);
+        let other = Ipv4Addr::new(10, 0, 0, 2);
+        let mut attempted = Vec::new();
+        let socket = bind_mdns_socket_with(
+            &MulticastDNS::default(),
+            &[
+                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::LOCALHOST,
+                other,
+                other,
+                wlan,
+            ],
+            |iface| {
+                attempted.push(iface);
+                match iface {
+                    None => Err(std::io::Error::from_raw_os_error(10065)),
+                    Some(ip) if ip == wlan => Ok(ip),
+                    Some(_) => Err(std::io::Error::from_raw_os_error(10065)),
+                }
+            },
+        );
+
+        assert_eq!(socket.unwrap().socket, wlan);
+        assert_eq!(attempted, vec![None, Some(other), Some(wlan)]);
+    }
+
+    #[test]
+    fn mdns_bind_returns_none_when_all_interfaces_fail() {
+        let mut attempted = Vec::new();
+        let socket: Option<MdnsSocket<()>> = bind_mdns_socket_with(
+            &MulticastDNS::default(),
+            &[Ipv4Addr::new(192, 168, 1, 25)],
+            |iface| {
+                attempted.push(iface);
+                Err(std::io::Error::from_raw_os_error(10065))
+            },
+        );
+
+        assert!(socket.is_none());
+        assert_eq!(attempted, vec![None, Some(Ipv4Addr::new(192, 168, 1, 25))]);
+    }
+
+    /// A fallback socket must also *send* on the interface it joined on: joining alone leaves
+    /// `IP_MULTICAST_IF` at the OS default, the interface whose join just failed.
+    #[test]
+    fn mdns_fallback_socket_sends_on_the_interface_it_joined() {
+        let Some(interface) = ifaces()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|interface| interface.addr)
+            .find_map(|addr| match addr.ip() {
+                IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => Some(ip),
+                _ => None,
+            })
+        else {
+            eprintln!("skipped: no non-loopback IPv4 interface");
+            return;
+        };
+        let socket = match open_mdns_socket(Some(interface)) {
+            Ok(socket) => socket,
+            Err(err) => {
+                eprintln!("skipped: cannot join the mDNS group on {interface}: {err}");
+                return;
+            }
+        };
+
+        assert_eq!(
+            socket2::SockRef::from(&socket).multicast_if_v4().unwrap(),
+            interface
         );
     }
 }

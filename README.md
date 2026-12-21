@@ -293,6 +293,10 @@ cargo doc --open
 cargo run --example data-channels
 ```
 
+Browser interoperability suites against headless Google Chrome live in
+[`tests-chrome/`](tests-chrome/README.md) (async API integration tests) and
+[`tests-chrome/examples/`](tests-chrome/examples/README.md) (all 41 example binaries).
+
 ## Semantic Versioning
 
 This project follows [Semantic Versioning](https://semver.org/):

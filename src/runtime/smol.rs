@@ -157,6 +157,9 @@ impl Runtime for SmolRuntime {
     ) -> Pin<Box<dyn Future<Output = io::Result<Arc<dyn AsyncTcpStream>>> + Send + 'a>> {
         Box::pin(async move {
             let read_io = ::smol::Async::<std::net::TcpStream>::connect(remote_addr).await?;
+            // Each packet is its own small write on this stream, so Nagle would hold one
+            // back until the last was acknowledged.
+            read_io.get_ref().set_nodelay(true)?;
             let write_io = ::smol::Async::new(read_io.get_ref().try_clone()?)?;
             let local_addr = read_io.get_ref().local_addr()?;
             let peer_addr = read_io.get_ref().peer_addr()?;
@@ -349,6 +352,12 @@ impl AsyncTcpListener for TcpListener {
         Box::pin(async move {
             let (std_stream, addr) = self.io.read_with(|io| io.accept()).await?;
             std_stream.set_nonblocking(true)?;
+            // Every ICE-TCP packet is its own small write; Nagle would hold each one back
+            // until the previous one is acknowledged. Best effort: a peer that has already
+            // reset the connection can make this fail, and that is no reason to fail accept.
+            if let Err(err) = std_stream.set_nodelay(true) {
+                log::debug!("failed to set TCP_NODELAY on a stream from {addr}: {err}");
+            }
             let std_stream2 = std_stream.try_clone()?;
             let read_io = ::smol::Async::new(std_stream)?;
             let write_io = ::smol::Async::new(std_stream2)?;
@@ -380,6 +389,11 @@ struct TcpStream {
 }
 
 impl AsyncTcpStream for TcpStream {
+    #[cfg(test)]
+    fn tcp_nodelay(&self) -> io::Result<bool> {
+        self.read_io.get_ref().nodelay()
+    }
+
     fn read<'a, 'b>(
         &'a self,
         buf: &'b mut [u8],

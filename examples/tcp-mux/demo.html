@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>ICE-TCP mux</title>
+</head>
+<body>
+  <h2>Shared ICE-TCP listener</h2>
+  <p>Open this page in several tabs. Each tab starts a separate session on TCP port 9002.</p>
+  <p>Send a message and look for your session ID in the server log.</p>
+  <input id="msg" placeholder="Message">
+  <button id="sendBtn" disabled onclick="sendMsg()">Send</button>
+  <pre id="log"></pre>
+  <script>
+    const sessionId = crypto.randomUUID();
+    const pc = new RTCPeerConnection({iceServers: []});
+    const channel = pc.createDataChannel("chat");
+    const log = msg => document.getElementById("log").textContent += msg + "\n";
+    log(`Session: ${sessionId}`);
+    pc.onconnectionstatechange = () => {
+      log(`Connection state: ${pc.connectionState}`);
+      if (pc.connectionState === "failed") log("Check that your browser supports ICE-TCP and can reach TCP port 9002.");
+    };
+    channel.onclose = () => { document.getElementById("sendBtn").disabled = true; };
+    channel.onopen = () => {
+      log("DataChannel opened");
+      document.getElementById("sendBtn").disabled = false;
+    };
+    channel.onmessage = event => log(`Server: ${event.data}`);
+    pc.onicecandidate = event => {
+      if (event.candidate?.protocol === "tcp") fetch("/candidate", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({session_id: sessionId, candidate: event.candidate})
+      }).then(response => {
+        if (!response.ok) log(`Candidate rejected (HTTP ${response.status})`);
+      }).catch(error => log(error.message));
+    };
+    async function start() {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const response = await fetch("/offer", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({session_id: sessionId, offer})
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      await pc.setRemoteDescription(await response.json());
+    }
+    function sendMsg() {
+      const input = document.getElementById("msg");
+      if (input.value.trim() && channel.readyState === "open") {
+        channel.send(input.value);
+        log(`You: ${input.value}`);
+        input.value = "";
+      }
+    }
+    start().catch(error => log(`Connection failed: ${error.message}`));
+  </script>
+</body>
+</html>
