@@ -70,6 +70,11 @@ hyper = { version = "0.14.32", features = ["full"] }
 rand = "0.10.1"
 base64 = "0.22.1"
 
+# For `tests-chrome/examples`: Chrome control over CDP and example processes.
+tokio = { version = "1.52.3", features = ["full"] }
+tokio-tungstenite = "0.28.0"
+futures-util = "0.3"
+
 # For `examples/custom-runtime`: a third-party runtime built on neither tokio nor smol,
 # proving the `Runtime` trait is pluggable.
 async-executor = "1.14.0"
@@ -290,3 +295,11 @@ name = "tcp-mux"
 path = "examples/tcp-mux/tcp-mux.rs"
 bench = false
 required-features = ["runtime-tokio"]
+
+[[test]]
+name = "chrome_examples"
+path = "tests-chrome/examples/main.rs"
+
+[[test]]
+name = "chrome_integration"
+path = "tests-chrome/main.rs"

@@ -2,7 +2,7 @@ use std::io;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -166,6 +166,9 @@ enum SignalMessage {
 struct TrickleHandler {
     runtime: Arc<dyn Runtime>,
     ws_out_tx: Sender<String>,
+    /// Holds locally gathered candidates until the SDP answer has been queued
+    /// onto `ws_out_tx`, so a trickled candidate can never overtake the answer.
+    pending_candidates: Arc<Mutex<Option<Vec<String>>>>,
     done_tx: Sender<()>,
 }
 
@@ -180,7 +183,12 @@ impl PeerConnectionEventHandler for TrickleHandler {
         if let Ok(candidate_init) = event.candidate.to_json()
             && let Ok(json) = serde_json::to_string(&candidate_init)
         {
-            let _ = self.ws_out_tx.try_send(json);
+            let mut pending = self.pending_candidates.lock().unwrap();
+            if let Some(buf) = pending.as_mut() {
+                buf.push(json);
+            } else {
+                let _ = self.ws_out_tx.try_send(json);
+            }
         }
     }
 
@@ -335,6 +343,7 @@ pub async fn run_example(_cli: TrickleCli, config: TrickleExampleConfig) -> Resu
                             .with_multicast_dns_timeout(Some(Duration::from_secs(10)))
                             .build();
 
+                        let pending_candidates = Arc::new(Mutex::new(Some(Vec::new())));
                         let pc = PeerConnectionBuilder::new()
                             .with_configuration(
                                 RTCConfigurationBuilder::new()
@@ -348,6 +357,7 @@ pub async fn run_example(_cli: TrickleCli, config: TrickleExampleConfig) -> Resu
                             .with_handler(Arc::new(TrickleHandler {
                                 runtime: runtime.clone(),
                                 ws_out_tx: ws_out_tx.clone(),
+                                pending_candidates: pending_candidates.clone(),
                                 done_tx: done_tx.clone(),
                             }))
                             .with_runtime(runtime.clone())
@@ -357,13 +367,19 @@ pub async fn run_example(_cli: TrickleCli, config: TrickleExampleConfig) -> Resu
 
                         pc.set_remote_description(offer).await?;
                         let answer = pc.create_answer(None).await?;
+                        let answer_json = serde_json::to_string(&answer)?;
                         pc.set_local_description(answer).await?;
 
-                        let local_desc = pc
-                            .local_description()
-                            .await
-                            .ok_or_else(|| anyhow::anyhow!("no local description"))?;
-                        ws_out_tx.send(serde_json::to_string(&local_desc)?).await?;
+                        {
+                            let mut pending = pending_candidates.lock().unwrap();
+                            let buffered = pending.take().unwrap_or_default();
+                            ws_out_tx
+                                .try_send(answer_json)
+                                .map_err(|e| anyhow::anyhow!("failed to send answer: {e:?}"))?;
+                            for candidate in buffered {
+                                let _ = ws_out_tx.try_send(candidate);
+                            }
+                        }
                         println!("{} answer sent immediately; remaining ICE candidates will trickle", config.name);
 
                         peer_connection = Some(Box::new(pc));

@@ -1,0 +1,26 @@
+# Integration Tests with Headless Chrome
+
+See [Testing the example binaries](examples/README.md) for the separate `chrome_examples` suite.
+
+Each case pairs an async `webrtc` peer with a real Google Chrome `RTCPeerConnection`. They replace the integration tests in `tests/` that used a sansio `rtc` peer on the other end; the [migration ledger](migration.md) maps each one. Cargo builds one target from [main.rs](main.rs). The cases are ignored in ordinary Cargo runs. GitHub Actions runs them serially in **Integration Tests with Headless Chrome** and compares discovery against [cases.txt](cases.txt).
+
+The Chrome driver and page helpers come from the [rtc suite](../rtc/tests-chrome) through the pinned `rtc` submodule, so check out submodules first. Cases use the default runtime (Tokio) and the default crypto provider (ring).
+
+## Run locally
+
+Install Google Chrome. Leave `CHROME_BIN` unset for automatic discovery, or point it at the executable.
+
+```bash
+cargo test -p webrtc --test chrome_integration -- --ignored --list
+cargo test -p webrtc --test chrome_integration -- --ignored --nocapture --test-threads=1
+cargo test -p webrtc --test chrome_integration chrome_ice_restart:: -- --ignored --nocapture --test-threads=1
+```
+
+## What the tests measure
+
+* **Data channels** ([chrome_data_channels.rs](chrome_data_channels.rs)): either side offers and creates the channel; labels, ordered payloads and echoes; either side closes after numbered messages and the other sees them, then one close.
+* **ICE restart** ([chrome_ice_restart.rs](chrome_ice_restart.rs)): either side offers the restart over a live channel. Both sides must move to new credentials, Chrome's transport must report the new local ufrag, and messages must flow again with webrtc still connected.
+* **Remote tracks** ([chrome_media.rs](chrome_media.rs)): the track given to `on_track` already exposes Chrome's SSRC, the VP8 codec and one coding, and the RTP that follows is on that SSRC. Chrome sends three simulcast rids from one canvas track; webrtc opens each layer on Chrome's SSRC and receives at least 20 packets per layer.
+* **Transceiver stop and renegotiation** ([chrome_transceiver_stop.rs](chrome_transceiver_stop.rs)): async counterparts of `rtc#416` covering stop before offer, stopping the sole video transceiver, hold/resume (`Inactive` → `Sendrecv`), MID recycling with a fresh video track, Chrome-initiated reverse stop, and stopping the BUNDLE-tag (mid 0) video transceiver in both directions while audio continues.
+
+webrtc binds 127.0.0.1 and Chrome hides its host candidates behind mDNS names, so most pairs are peer-reflexive on webrtc's side.

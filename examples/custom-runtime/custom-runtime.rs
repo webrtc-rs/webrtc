@@ -18,12 +18,108 @@
 //! No `#[cfg]` edits, no fork, and no changes to library internals. Because the runtime is
 //! injected per connection, a process can run some connections on this runtime and others
 //! on a different one.
+//!
+//! With `--answer`, the example then answers a base64 offer read from stdin with a peer
+//! connection on the custom runtime, prints its base64 answer, and echoes every data channel
+//! message back until the remote peer closes the connection. The connection needs a crypto
+//! provider, so this mode needs one of the `crypto-*` features (the default build has one).
 
 mod my_runtime;
 
 use std::sync::Arc;
 use std::time::Duration;
-use webrtc::runtime::Runtime;
+use webrtc::data_channel::{DataChannel, DataChannelEvent};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    RTCPeerConnectionState, RTCSessionDescription,
+};
+use webrtc::runtime::{Runtime, Sender, channel};
+
+// ── Answering a remote peer ───────────────────────────────────────────────────
+
+struct EchoHandler {
+    runtime: Arc<dyn Runtime>,
+    gather_tx: Sender<()>,
+    done_tx: Sender<()>,
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for EchoHandler {
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete {
+            let _ = self.gather_tx.try_send(());
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        println!("peer connection state: {state}");
+        if matches!(
+            state,
+            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed
+        ) {
+            let _ = self.done_tx.try_send(());
+        }
+    }
+
+    async fn on_data_channel(&self, dc: Arc<dyn DataChannel>) {
+        let name = self.runtime.name();
+        // Echo on the custom runtime, like everything else this connection does.
+        self.runtime.spawn(Box::pin(async move {
+            let label = dc.label().await.unwrap_or_default();
+            while let Some(event) = dc.poll().await {
+                match event {
+                    DataChannelEvent::OnOpen => {
+                        println!("data channel '{label}' open on {name}");
+                    }
+                    DataChannelEvent::OnMessage(msg) => {
+                        let text = String::from_utf8_lossy(&msg.data).into_owned();
+                        println!("data channel '{label}' got '{text}'");
+                        let echo = format!("echo from {name}: {text}");
+                        if let Err(err) = dc.send_text(&echo).await {
+                            println!("data channel '{label}' echo failed: {err}");
+                        }
+                    }
+                    DataChannelEvent::OnClose => break,
+                    _ => {}
+                }
+            }
+            println!("data channel '{label}' closed");
+        }));
+    }
+}
+
+/// Answer the offer on stdin with a peer connection on `runtime`, and run until it ends.
+async fn answer(runtime: Arc<dyn Runtime>) -> anyhow::Result<()> {
+    let (gather_tx, mut gather_rx) = channel::<()>(1);
+    let (done_tx, mut done_rx) = channel::<()>(1);
+    let pc = PeerConnectionBuilder::new()
+        .with_handler(Arc::new(EchoHandler {
+            runtime: runtime.clone(),
+            gather_tx,
+            done_tx,
+        }))
+        .with_runtime(runtime)
+        .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        .build()
+        .await?;
+
+    let line = signal::must_read_stdin()?;
+    let offer: RTCSessionDescription = serde_json::from_str(&signal::decode(&line)?)?;
+    pc.set_remote_description(offer).await?;
+    let answer = pc.create_answer(None).await?;
+    pc.set_local_description(answer).await?;
+    gather_rx.recv().await;
+    let local = pc
+        .local_description()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no local description"))?;
+    println!("{}", signal::encode(&serde_json::to_string(&local)?));
+
+    done_rx.recv().await;
+    pc.close().await?;
+    println!("answer done");
+    Ok(())
+}
 
 // ── Demonstration ─────────────────────────────────────────────────────────────
 
@@ -102,4 +198,14 @@ fn main() {
          \x20       .build()\n\
          \x20       .await?;\n"
     );
+
+    if std::env::args().any(|arg| arg == "--answer") {
+        let rt = runtime.clone();
+        runtime.block_on(Box::pin(async move {
+            if let Err(err) = answer(rt).await {
+                eprintln!("answer failed: {err}");
+                std::process::exit(1);
+            }
+        }));
+    }
 }

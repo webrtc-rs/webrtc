@@ -1,0 +1,313 @@
+# Phase 3. Exact libtest IDs for each Cargo example of the async webrtc crate. Every case
+# drives Chrome, except the B08/B09 native pair: Chrome cannot take the passive ICE-TCP role
+# ice-tcp-active-offer needs.
+
+[A01]
+target = "data-channels"
+tests = [
+    "data_channels::a01_data_channels",
+    "data_channels::a01_data_channels_file",
+]
+
+[A02]
+target = "data-channels-create"
+tests = [
+    "data_channels::a02_data_channels_create",
+]
+
+[A03]
+target = "data-channels-close"
+tests = [
+    "data_channels::a03_data_channels_close_by_browser",
+    "data_channels::a03_data_channels_close_default",
+    "data_channels::a03_data_channels_close_file",
+]
+
+[A04]
+target = "data-channels-flow-control"
+tests = [
+    "data_channels::a04_flow_control_browser_requester",
+    "data_channels::a04_flow_control_browser_responder",
+]
+
+[A05]
+target = "data-channels-offer"
+tests = [
+    "data_channels::a05_data_channels_offer",
+]
+
+[A06]
+target = "data-channels-answer"
+tests = [
+    "data_channels::a06_data_channels_answer",
+]
+
+[A07]
+target = "data-channels-simple"
+tests = [
+    "data_channels::a07_data_channels_simple",
+]
+
+[B01]
+target = "ice-restart"
+tests = [
+    "ice::b01_ice_restart",
+]
+
+[B02]
+target = "trickle-ice-host"
+tests = [
+    "ice::b02_trickle_ice_host",
+]
+
+[B03]
+target = "trickle-ice-srflx"
+tests = [
+    "ice::b03_trickle_ice_srflx",
+]
+
+[B04]
+target = "trickle-ice-relay"
+tests = [
+    "ice::b04_trickle_ice_relay",
+]
+
+[B05]
+target = "trickle-ice"
+tests = [
+    "ice::b05_trickle_ice_default_host",
+    "ice::b05_trickle_ice_h",
+    "ice::b05_trickle_ice_hsr",
+    "ice::b05_trickle_ice_r",
+    "ice::b05_trickle_ice_s",
+    "ice::b05_trickle_ice_hs",
+    "ice::b05_trickle_ice_hr",
+    "ice::b05_trickle_ice_sr",
+]
+
+[B06]
+target = "mdns-query-and-gather"
+tests = [
+    "ice::b06_mdns_query_and_gather",
+    "ice::b06_mdns_query_and_gather_client",
+    "ice::b06_mdns_query_only",
+    "ice::b06_mdns_query_only_client_file",
+]
+
+[B07]
+target = "ice-tcp"
+tests = [
+    "ice::b07_ice_tcp",
+]
+
+[B08]
+target = "ice-tcp-active-offer"
+tests = [
+    "ice::b08_b09_ice_tcp_native_pair",
+]
+
+[B09]
+target = "ice-tcp-passive-answer"
+tests = [
+    "ice::b08_b09_ice_tcp_native_pair",
+    "ice::b09_ice_tcp_passive_answer_chrome",
+]
+
+[C01]
+target = "play-from-disk-vpx"
+tests = [
+    "playback_recording::c01_play_opus_only",
+    "playback_recording::c01_play_truncated_ivf",
+    "playback_recording::c01_play_vp8_only",
+    "playback_recording::c01_play_vp8_opus",
+    "playback_recording::c01_play_vp9_only",
+    "playback_recording::c01_play_vp9_opus",
+    "playback_recording::c01_play_vp8_opus_file",
+]
+
+[C02]
+target = "play-from-disk-h26x"
+tests = [
+    "playback_recording::c02_play_h264_only",
+    "playback_recording::c02_play_h264_opus",
+    "playback_recording::c02_play_hevc_only",
+    "playback_recording::c02_play_hevc_opus",
+    "playback_recording::c02_play_opus_only",
+    "playback_recording::c02_play_h264_opus_file",
+]
+
+[C03]
+target = "save-to-disk-vpx"
+tests = [
+    "playback_recording::c03_save_codec_mismatch",
+    "playback_recording::c03_save_vp8_only",
+    "playback_recording::c03_save_vp8_opus",
+    "playback_recording::c03_save_vp9_only",
+    "playback_recording::c03_save_vp9_opus",
+    "playback_recording::c03_save_audio_only_file",
+]
+
+[C04]
+target = "save-to-disk-h26x"
+tests = [
+    "playback_recording::c04_save_codec_mismatch",
+    "playback_recording::c04_save_h264_only",
+    "playback_recording::c04_save_h264_opus",
+    "playback_recording::c04_save_hevc_only",
+    "playback_recording::c04_save_hevc_opus",
+    "playback_recording::c04_save_audio_only_file",
+]
+
+[C05]
+target = "save-to-disk-av1"
+tests = [
+    "playback_recording::c05_save_av1",
+    "playback_recording::c05_save_av1_default_path",
+    "playback_recording::c05_save_codec_mismatch",
+    "playback_recording::c05_save_av1_client_file",
+]
+
+[C06]
+target = "play-from-disk-renegotiation"
+tests = [
+    "playback_recording::c06_renegotiation",
+]
+
+[C07]
+target = "play-from-disk-playlist-control"
+tests = [
+    "playback_recording::c07_playlist_chained",
+    "playback_recording::c07_playlist_single_untagged",
+    "playback_recording::c07_playlist_two_tracks",
+]
+
+[C08]
+target = "insertable-streams"
+tests = [
+    "playback_recording::c08_insertable_decrypt",
+    "playback_recording::c08_insertable_no_decrypt",
+    "playback_recording::c08_insertable_file",
+]
+
+[D01]
+target = "reflect"
+tests = [
+    "media_routing::d01_reflect_audio",
+    "media_routing::d01_reflect_av",
+    "media_routing::d01_reflect_fiddle",
+    "media_routing::d01_reflect_nothing",
+    "media_routing::d01_reflect_video",
+]
+
+[D02]
+target = "broadcast"
+tests = [
+    "media_routing::d02_broadcast",
+    "media_routing::d02_broadcast_pages",
+]
+
+[D03]
+target = "swap-tracks"
+tests = [
+    "media_routing::d03_swap_tracks",
+    "media_routing::d03_swap_tracks_file",
+]
+
+[D04]
+target = "rtp-forwarder"
+tests = [
+    "media_routing::d04_rtp_forwarder",
+    "media_routing::d04_rtp_forwarder_remapped_pt",
+]
+
+[D05]
+target = "rtp-to-webrtc"
+tests = [
+    "media_routing::d05_rtp_to_webrtc",
+    "media_routing::d05_rtp_to_webrtc_file",
+]
+
+[D06]
+target = "rtcp-processing"
+tests = [
+    "media_routing::d06_rtcp_processing",
+    "media_routing::d06_rtcp_processing_file",
+]
+
+[D07]
+target = "stats"
+tests = [
+    "media_routing::d07_stats",
+    "media_routing::d07_stats_file",
+]
+
+[D08]
+target = "simulcast"
+tests = [
+    "media_routing::d08_simulcast",
+    "media_routing::d08_simulcast_file",
+]
+
+[E01]
+target = "play-from-disk-fec"
+tests = [
+    "recovery::e01_play_fec_file",
+    "recovery::e01_play_fec_loss",
+    "recovery::e01_play_fec_no_loss",
+]
+
+[E02]
+target = "save-to-disk-fec"
+tests = [
+    "recovery::e02_save_fec",
+    "recovery::e02_save_fec_file",
+]
+
+[E03]
+target = "bandwidth-estimation-from-disk"
+tests = [
+    "adaptation::e03_adaptation",
+    "adaptation::e03_file",
+]
+
+[F01]
+target = "udp-mux"
+tests = [
+    "mux::f01_udp_mux",
+]
+
+[F02]
+target = "tcp-mux"
+tests = [
+    "mux::f02_tcp_mux",
+]
+
+[F03]
+target = "data-channels-flow-control-multi"
+tests = [
+    "benches::f03_flow_multi_example_requests",
+    "benches::f03_flow_multi_example_responds",
+    "benches::f03_flow_multi_ordered_64k_shared",
+]
+
+[F04]
+target = "data-channels-stress-bench"
+tests = [
+    "benches::f04_stress_example_requests",
+    "benches::f04_stress_example_requests_naive",
+    "benches::f04_stress_example_responds",
+    "benches::f04_stress_shared_reactor",
+]
+
+[F05]
+target = "simulcast_add_transceiver_from_kind"
+tests = [
+    "media_routing::f05_simulcast_add_transceiver_from_kind",
+    "media_routing::f05_simulcast_add_transceiver_from_kind_file",
+]
+
+[F06]
+target = "custom-runtime"
+tests = [
+    "runtime::f06_custom_runtime",
+]
