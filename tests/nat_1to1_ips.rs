@@ -2,13 +2,15 @@
 //! (#985).
 
 use anyhow::Result;
+use rtc::ice::mdns::MulticastDnsMode;
 use std::sync::Arc;
 use std::time::Duration;
+use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidate,
     RTCIceCandidateType, RTCIceGatheringState, RTCPeerConnectionIceEvent, SettingEngineBuilder,
 };
-use webrtc::runtime::{Mutex, Sender, channel};
+use webrtc::runtime::{Mutex, Receiver, Sender, channel};
 
 mod common;
 use common::{block_on, runtime, timeout};
@@ -33,51 +35,78 @@ impl PeerConnectionEventHandler for Gathering {
     }
 }
 
-/// Gathers on a loopback socket with `ips` mapped as `candidate_type`, and returns the
-/// candidates announced and the local description.
-async fn gather(
-    ips: &[&str],
-    candidate_type: RTCIceCandidateType,
-) -> Result<(Vec<RTCIceCandidate>, String)> {
+struct Gatherer<P> {
+    pc: P,
+    candidates: Arc<Mutex<Vec<RTCIceCandidate>>>,
+    complete_rx: Receiver<()>,
+}
+
+async fn build_peer(
+    builder: PeerConnectionBuilder<String>,
+) -> Result<Gatherer<impl PeerConnection>> {
     let candidates = Arc::new(Mutex::new(vec![]));
-    let (complete_tx, mut complete_rx) = channel(1);
-    let pc = PeerConnectionBuilder::new()
+    let (complete_tx, complete_rx) = channel(1);
+    let pc = builder
         .with_handler(Arc::new(Gathering {
             candidates: candidates.clone(),
             complete_tx,
         }))
-        .with_setting_engine(
-            SettingEngineBuilder::new()
-                .with_nat_1to1_ips(
-                    ips.iter().map(|ip| ip.to_string()).collect(),
-                    candidate_type,
-                )
-                .build(),
-        )
         .with_runtime(runtime())
-        .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
         .build()
         .await?;
-    let _dc = pc.create_data_channel("nat", None).await?;
-    let offer = pc.create_offer(None).await?;
-    pc.set_local_description(offer).await?;
-    timeout(Duration::from_secs(10), complete_rx.recv())
-        .await?
-        .expect("gathering never completed");
-    let sdp = pc
-        .local_description()
-        .await
-        .expect("a local description")
-        .sdp;
-    pc.close().await?;
-    let candidates = candidates.lock().await.clone();
-    Ok((candidates, sdp))
+    pc.create_data_channel("nat", None).await?;
+    Ok(Gatherer {
+        pc,
+        candidates,
+        complete_rx,
+    })
+}
+
+impl<P: PeerConnection> Gatherer<P> {
+    async fn offer(&mut self) -> Result<(Vec<RTCIceCandidate>, String)> {
+        let offer = self.pc.create_offer(None).await?;
+        self.pc.set_local_description(offer).await?;
+        timeout(Duration::from_secs(10), self.complete_rx.recv())
+            .await?
+            .expect("gathering never completed");
+        let sdp = self
+            .pc
+            .local_description()
+            .await
+            .expect("a local description")
+            .sdp;
+        let candidates = std::mem::take(&mut *self.candidates.lock().await);
+        Ok((candidates, sdp))
+    }
+}
+
+fn mapping(ip: &str, kind: RTCIceCandidateType) -> SettingEngineBuilder {
+    SettingEngineBuilder::new().with_nat_1to1_ips(vec![ip.into()], kind)
+}
+
+async fn gather(
+    addr: &str,
+    settings: SettingEngineBuilder,
+) -> Result<(Vec<RTCIceCandidate>, String)> {
+    let mut peer = build_peer(
+        PeerConnectionBuilder::new()
+            .with_setting_engine(settings.build())
+            .with_udp_addrs(vec![addr.to_string()]),
+    )
+    .await?;
+    let result = peer.offer().await?;
+    peer.pc.close().await?;
+    Ok(result)
 }
 
 #[test]
 fn host_candidates_are_advertised_at_the_external_ip() -> Result<()> {
     block_on(async {
-        let (candidates, sdp) = gather(&[EXTERNAL_IP], RTCIceCandidateType::Host).await?;
+        let (candidates, sdp) = gather(
+            "127.0.0.1:0",
+            mapping(EXTERNAL_IP, RTCIceCandidateType::Host),
+        )
+        .await?;
         assert!(!candidates.is_empty());
         for candidate in &candidates {
             assert_eq!(candidate.typ, RTCIceCandidateType::Host, "{candidate:?}");
@@ -92,7 +121,11 @@ fn host_candidates_are_advertised_at_the_external_ip() -> Result<()> {
 #[test]
 fn a_srflx_mapping_adds_a_candidate_related_to_the_host() -> Result<()> {
     block_on(async {
-        let (candidates, _) = gather(&[EXTERNAL_IP], RTCIceCandidateType::Srflx).await?;
+        let (candidates, _) = gather(
+            "127.0.0.1:0",
+            mapping(EXTERNAL_IP, RTCIceCandidateType::Srflx),
+        )
+        .await?;
         let host = candidates
             .iter()
             .find(|c| c.typ == RTCIceCandidateType::Host)
@@ -136,5 +169,127 @@ fn an_invalid_mapping_fails_construction() {
                 "{err}"
             ),
         }
+    })
+}
+
+/// Reproduce #985 with the wildcard bind used by the reporter.
+#[test]
+fn wildcard_mapping_replaces_every_ipv4_host() -> Result<()> {
+    block_on(async {
+        let (candidates, sdp) =
+            gather("0.0.0.0:0", mapping(EXTERNAL_IP, RTCIceCandidateType::Host)).await?;
+        assert!(!candidates.is_empty());
+        for c in candidates {
+            assert_eq!(c.typ, RTCIceCandidateType::Host);
+            assert_eq!(c.address, EXTERNAL_IP);
+            assert!(sdp.contains(&format!("{EXTERNAL_IP} {} typ host", c.port)));
+        }
+        for line in sdp.lines().filter(|l| l.starts_with("a=candidate:")) {
+            assert_eq!(line.split_whitespace().nth(4), Some(EXTERNAL_IP), "{line}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn restart_reapplies_mapping_to_regathered_hosts() -> Result<()> {
+    block_on(async {
+        let mut peer = build_peer(
+            PeerConnectionBuilder::new()
+                .with_udp_addrs(vec!["127.0.0.1:0".to_owned()])
+                .with_setting_engine(
+                    mapping("203.0.113.1/127.0.0.1", RTCIceCandidateType::Host)
+                        .with_discard_local_candidates_during_ice_restart(true)
+                        .build(),
+                ),
+        )
+        .await?;
+        let other = PeerConnectionBuilder::new()
+            .with_handler(Arc::new(Quiet))
+            .with_runtime(runtime())
+            .with_udp_addrs(vec!["127.0.0.1:0"])
+            .build()
+            .await?;
+        let (first, before) = peer.offer().await?;
+        // Complete signaling so a new offer starts a new ICE generation.
+        other
+            .set_remote_description(peer.pc.local_description().await.unwrap())
+            .await?;
+        let answer = other.create_answer(None).await?;
+        other.set_local_description(answer.clone()).await?;
+        peer.pc.set_remote_description(answer).await?;
+        peer.pc.restart_ice().await?;
+        let (second, after) = peer.offer().await?;
+        let ufrag = |s: &str| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
+                .unwrap()
+                .to_owned()
+        };
+        assert_ne!(ufrag(&before), ufrag(&after));
+        for (candidates, sdp) in [(first, before), (second, after)] {
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].address, EXTERNAL_IP);
+            assert!(sdp.contains(&format!("{EXTERNAL_IP} {} typ host", candidates[0].port)));
+            assert!(!sdp.contains("127.0.0.1"));
+        }
+        peer.pc.close().await?;
+        other.close().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn shared_udp_mux_keeps_mappings_per_connection() -> Result<()> {
+    block_on(async {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let port = socket.local_addr()?.port();
+        let mux = UDPMuxDefault::new(runtime(), socket, rtc::crypto::default_provider()?)?;
+        let builder = |ip| {
+            PeerConnectionBuilder::<String>::new()
+                .with_udp_mux(mux.clone())
+                .with_setting_engine(mapping(ip, RTCIceCandidateType::Host).build())
+        };
+        let mut first = build_peer(builder(EXTERNAL_IP)).await?;
+        let mut second = build_peer(builder("203.0.113.2")).await?;
+        for (peer, ip) in [(&mut first, EXTERNAL_IP), (&mut second, "203.0.113.2")] {
+            let (candidates, sdp) = peer.offer().await?;
+            assert_eq!(candidates.len(), 1);
+            assert_eq!(candidates[0].address, ip);
+            assert_eq!(candidates[0].port, port);
+            assert!(sdp.contains(&format!("{ip} {port} typ host")));
+            assert!(!sdp.contains("127.0.0.1"));
+        }
+        first.pc.close().await?;
+        second.pc.close().await?;
+        mux.close();
+        Ok(())
+    })
+}
+
+#[test]
+fn mdns_and_srflx_do_not_expose_the_local_ip() -> Result<()> {
+    block_on(async {
+        let settings = mapping(EXTERNAL_IP, RTCIceCandidateType::Srflx)
+            .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
+            .with_multicast_dns_local_ip(Some("127.0.0.1".parse()?));
+        let (candidates, sdp) = gather("127.0.0.1:0", settings).await?;
+        assert_eq!(candidates.len(), 2);
+        let host = candidates
+            .iter()
+            .find(|c| c.typ == RTCIceCandidateType::Host)
+            .unwrap();
+        assert!(host.address.ends_with(".local"));
+        let mapped = candidates
+            .iter()
+            .find(|c| c.typ == RTCIceCandidateType::Srflx)
+            .unwrap();
+        assert_eq!(mapped.address, EXTERNAL_IP);
+        assert_eq!(mapped.port, host.port);
+        assert_eq!(mapped.related_address, "0.0.0.0");
+        assert_eq!(mapped.related_port, 9);
+        assert!(!sdp.contains("127.0.0.1"), "{sdp}");
+        assert!(sdp.contains("typ srflx raddr 0.0.0.0 rport 9"), "{sdp}");
+        Ok(())
     })
 }
