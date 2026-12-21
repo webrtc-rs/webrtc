@@ -224,9 +224,15 @@ async fn play_h26x(case: &str, play: Play, input: Input) -> Result<()> {
                     "answered HEVC playback with H.264: {video}"
                 );
             }
-            Err(e) => eprintln!("{case}: the example refused: {e:#}"),
+            Err(e) => {
+                // A timeout, broken Chrome session or startup failure is not
+                // evidence of codec rejection.
+                if !format!("{e:#}").contains("RTPSender created with no codecs") {
+                    return Err(e);
+                }
+            }
         }
-        eprintln!("{case}: this Chrome cannot receive HEVC");
+        eprintln!("{case}: CHROME_UNSUPPORTED this Chrome cannot receive HEVC");
         return Ok(());
     }
     let s = local_offer(case, "play-from-disk-h26x", &args, input, RECV_AV, &[]).await?;
@@ -509,7 +515,9 @@ async fn chrome_sends(mime: &str) -> Result<bool> {
 async fn save_h26x(case: &str, hevc: bool, audio: bool) -> Result<()> {
     let mime = if hevc { "video/H265" } else { "video/H264" };
     if !chrome_sends(mime).await? {
-        eprintln!("{case}: this Chrome cannot send {mime}; checking rejection only");
+        eprintln!(
+            "{case}: CHROME_UNSUPPORTED this Chrome cannot send {mime}; checking rejection only"
+        );
         let options: &[&str] = if hevc { &["--hevc"] } else { &[] };
         return reject_vp8(case, "save-to-disk-h26x", options).await;
     }
@@ -616,7 +624,9 @@ fn obu_types(mut tu: &[u8]) -> Vec<u8> {
 /// working directory.
 async fn save_av1(case: &str, default_path: bool, client: bool) -> Result<()> {
     if !chrome_sends("video/AV1").await? {
-        eprintln!("{case}: this Chrome cannot send AV1; checking rejection only");
+        eprintln!(
+            "{case}: CHROME_UNSUPPORTED this Chrome cannot send AV1; checking rejection only"
+        );
         return reject_vp8(case, "save-to-disk-av1", &[]).await;
     }
     let scratch = Scratch::new()?;

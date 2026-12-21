@@ -11,7 +11,6 @@ use serde_json::json;
 use std::time::Duration;
 
 const PORT: u16 = 9002;
-const TABS: usize = 3;
 
 /// Text the demo page has logged.
 async fn log(page: &Page) -> Result<String> {
@@ -37,7 +36,12 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
         .await?;
     let chrome = Chrome::launch(case, &[]).await?;
     let mut tabs = vec![];
-    for _ in 0..TABS {
+    let sessions = if std::env::var("CHROME_TEST_LOAD").as_deref() == Ok("extended") {
+        6
+    } else {
+        3
+    };
+    for _ in 0..sessions {
         tabs.push(chrome.open("http://127.0.0.1:8080/", "").await?);
     }
     let mut ids = vec![];
@@ -63,7 +67,7 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
     }
     ids.sort();
     ids.dedup();
-    ensure!(ids.len() == TABS, "session ids {ids:?}");
+    ensure!(ids.len() == sessions, "session ids {ids:?}");
 
     // Each session's messages arrive under its own id.
     for (n, page) in tabs.iter().enumerate() {
@@ -81,7 +85,11 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
     // IDs are rejected with 400, and a duplicate live session ID is rejected
     // without disturbing the existing session.
     let overlong = "a".repeat(129);
-    for bad_id in ["", "bad\nid", overlong.as_str()] {
+    for (variant, bad_id) in [
+        ("empty", ""),
+        ("newline", "bad\nid"),
+        ("overlong", overlong.as_str()),
+    ] {
         let offer_body = json!({
             "session_id": bad_id,
             "offer": {"type": "offer", "sdp": "v=0\r\n"}
@@ -100,6 +108,7 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
             status == 400,
             "/candidate with {bad_id:?} returned {status}"
         );
+        eprintln!("CHROME_VARIANT invalid-{variant}");
     }
     let dup_body = json!({
         "session_id": ids[0],
