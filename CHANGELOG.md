@@ -133,6 +133,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SettingEngineBuilder::with_nat_1to1_ips` takes effect again
+  ([#985](https://github.com/webrtc-rs/webrtc/issues/985)). With `RTCIceCandidateType::Host`,
+  gathered host candidates are advertised at the external IP instead of the private one; with
+  `RTCIceCandidateType::Srflx`, each UDP host candidate is followed by a server reflexive candidate
+  at the external IP. An invalid mapping now fails `PeerConnectionBuilder::build`.
 - `RtpSender::replace_track` binds the replacement track
   ([#1006](https://github.com/webrtc-rs/webrtc/issues/1006)). The new track can write, and its
   `TrackLocal::poll` receives the RTCP feedback about the sender; the replaced track is unbound, so
