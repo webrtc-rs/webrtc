@@ -6,6 +6,10 @@ chrome_ice_restart::chrome_restarts_ice
 chrome_ice_restart::webrtc_restarts_ice
 chrome_media::on_track_exposes_ssrcs_and_codec
 chrome_media::simulcast_from_chrome
+chrome_replace_track::refused_replacement_keeps_sending
+chrome_replace_track::replace
+chrome_replace_track::replace_then_renegotiate
+chrome_replace_track::replacement_receives_feedback
 chrome_track_lifecycle::chrome_pauses_and_resumes_a_track
 chrome_track_lifecycle::chrome_stops_a_track
 chrome_track_lifecycle::closing_ends_a_remote_track
