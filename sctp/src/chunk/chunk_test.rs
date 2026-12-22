@@ -229,6 +229,13 @@ fn test_chunk_forward_tsn_unmarshal_failure() -> Result<()> {
     Ok(())
 }
 
+/// The length of a FORWARD TSN chunk comes from the peer: it may leave no room for the TSN.
+#[test]
+fn test_chunk_forward_tsn_without_tsn_is_an_error() {
+    let raw = Bytes::from_static(&[0xc0, 0x0, 0x0, 0x4, 0x0, 0x0, 0x0, 0x0]);
+    assert!(ChunkForwardTsn::unmarshal(&raw).is_err());
+}
+
 ///////////////////////////////////////////////////////////////////
 //chunk_reconfig_test
 ///////////////////////////////////////////////////////////////////

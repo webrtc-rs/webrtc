@@ -128,7 +128,16 @@ impl Packet {
                 CT_COOKIE_ECHO => Box::new(ChunkCookieEcho::unmarshal(&raw.slice(offset..))?),
                 CT_COOKIE_ACK => Box::new(ChunkCookieAck::unmarshal(&raw.slice(offset..))?),
                 CT_HEARTBEAT => Box::new(ChunkHeartbeat::unmarshal(&raw.slice(offset..))?),
-                CT_PAYLOAD_DATA => Box::new(ChunkPayloadData::unmarshal(&raw.slice(offset..))?),
+                CT_PAYLOAD_DATA => {
+                    let mut d = ChunkPayloadData::unmarshal(&raw.slice(offset..))?;
+                    // As a view, a small piece of user data keeps its whole packet alive for as
+                    // long as it is held.
+                    let len = d.user_data.len();
+                    if len < COPY_DATA_BELOW || len * MAX_PACKET_PER_VIEWED_DATA < raw.len() {
+                        d.user_data = Bytes::copy_from_slice(&d.user_data);
+                    }
+                    Box::new(d)
+                }
                 CT_SACK => Box::new(ChunkSelectiveAck::unmarshal(&raw.slice(offset..))?),
                 CT_RECONFIG => Box::new(ChunkReconfig::unmarshal(&raw.slice(offset..))?),
                 CT_FORWARD_TSN => Box::new(ChunkForwardTsn::unmarshal(&raw.slice(offset..))?),
@@ -240,9 +249,44 @@ impl Packet {
     }
 }
 
+/// User data shorter than this is always copied out of its packet.
+const COPY_DATA_BELOW: usize = 1024;
+
+/// Longer user data stays a view into its packet if the packet is at most this many times as long.
+const MAX_PACKET_PER_VIEWED_DATA: usize = 4;
+
 #[cfg(test)]
 mod test {
     use super::*;
+
+    /// A held chunk must not keep a much larger packet alive.
+    #[test]
+    fn test_small_data_is_copied_out_of_its_packet() -> Result<()> {
+        let data = |len| -> Box<dyn Chunk + Send + Sync> {
+            Box::new(ChunkPayloadData {
+                beginning_fragment: true,
+                ending_fragment: true,
+                user_data: Bytes::from(vec![7; len]),
+                ..Default::default()
+            })
+        };
+        let raw = Packet {
+            source_port: 5000,
+            destination_port: 5000,
+            verification_tag: 1,
+            chunks: vec![data(4), data(1024), data(6000)],
+        }
+        .marshal()?;
+        let packet = raw.as_ptr_range();
+        let views: Vec<bool> = Packet::unmarshal(&raw)?
+            .chunks
+            .iter()
+            .filter_map(|c| c.as_any().downcast_ref::<ChunkPayloadData>())
+            .map(|d| packet.contains(&d.user_data.as_ptr()))
+            .collect();
+        assert_eq!(views, [false, false, true]);
+        Ok(())
+    }
 
     #[test]
     fn test_packet_unmarshal() -> Result<()> {

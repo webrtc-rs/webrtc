@@ -525,6 +525,16 @@ impl Stream {
         reassembly_queue.get_num_bytes()
     }
 
+    /// What the chunks held in the reassembly queue count against the receive window.
+    pub(crate) async fn receive_window_charge(&self) -> usize {
+        self.reassembly_queue.lock().await.charge
+    }
+
+    /// Drops what the application has not read. Only for a stream the association retired.
+    pub(crate) async fn discard_unread(&self) {
+        *self.reassembly_queue.lock().await = ReassemblyQueue::new(self.stream_identifier);
+    }
+
     /// get_state atomically returns the state of the Association.
     fn get_state(&self) -> AssociationState {
         self.state.load(Ordering::SeqCst).into()
