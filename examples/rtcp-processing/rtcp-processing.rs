@@ -42,7 +42,7 @@ use common::runtime;
 
 /// Builder for the [`RtcpForwarderInterceptor`].
 #[derive(Default)]
-pub struct RtcpForwarderBuilder;
+struct RtcpForwarderBuilder;
 
 impl RtcpForwarderBuilder {
     /// Create a new builder.
@@ -83,7 +83,7 @@ impl RtcpForwarderBuilder {
 /// end. Marking works because it does not try to: the packet finishes the walk and the stage that
 /// ends the inbound RTCP path reads the mark. It also keeps the judgement per-packet, which is the
 /// point — everything this does not mark still stops there.
-pub struct RtcpForwarderInterceptor {
+struct RtcpForwarderInterceptor {
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
