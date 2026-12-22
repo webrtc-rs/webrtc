@@ -10,29 +10,30 @@ the protocol subcrates.
 
 ## The two mechanisms
 
-### `#[non_exhaustive]` on enums
+### `#[non_exhaustive]`
 
-Marking a public enum `#[non_exhaustive]` forces downstream `match` expressions to carry a
-`_` arm. New variants can then be added in a minor release instead of a major one.
+> Every public struct and every public enum is `#[non_exhaustive]`. There are no exceptions.
 
-What it costs, and why it is not applied blindly:
+New fields and variants can then be added in a minor release instead of a major one. Deciding
+case by case has a cost of its own: each exception must be argued for, recorded and kept in
+mind. One rule can be checked by a tool. A struct with a private field needs no attribute: code
+outside its crate already cannot build it with a literal.
 
-- Downstream code loses exhaustiveness checking for that enum — the compiler stops
-  reporting an unhandled case, because `_` absorbs it.
-- Struct-literal construction of a non-exhaustive *variant* is also blocked downstream.
-- A single-variant enum can no longer be destructured with an irrefutable `let`.
+What it means for code outside the crate, which includes this crate's own examples, integration
+tests and benchmarks:
 
-The rule we apply:
+- A `match` on the enum needs a `_` arm.
+- The struct cannot be built with a literal, not even with `..Default::default()`, and a pattern
+  that names its fields ends in `..`. A struct that applications build therefore has a `Default`
+  with `with_` methods, or a `new`; `TokioRuntime` and `SmolRuntime` are built with `default()`.
+  `rtc/docs/semver.md` describes this for the types that come from `rtc`.
 
-> Mark an enum `#[non_exhaustive]` when the set of variants is defined by something outside
-> this codebase and can grow — an IANA registry, a protocol state machine, an error
-> taxonomy, an event stream. Leave it exhaustive when the set is closed by construction —
-> a fixed-width wire field, a binary role, a mathematically complete set — and where losing
-> exhaustiveness checking would cost callers more than a future variant would.
+Clippy's `exhaustive_structs` and `exhaustive_enums` lints are set to `deny` in `Cargo.toml`, and
+CI runs them with all features. To run the same check:
 
-Note that `#[non_exhaustive]` does **not** affect matches inside the defining crate. It
-does affect that crate's own examples, integration tests, and benchmarks, since those are
-separate compilation units.
+```sh
+cargo clippy --all-features -- -D clippy::exhaustive_structs -D clippy::exhaustive_enums
+```
 
 ### Sealed traits
 
@@ -82,30 +83,6 @@ The rule we apply:
 Adding a required method to any *open* trait is a breaking change. Add methods with a
 default body, or accept the major bump.
 
-## Decisions — enums
-
-`webrtc` declares 6 public enums.
-
-**Marked `#[non_exhaustive]`** — event streams, which gain variants as capabilities land:
-
-| Enum | Location |
-|---|---|
-| `DataChannelEvent` | `data_channel/mod.rs` |
-| `TrackLocalEvent` | `media_stream/track_local/mod.rs` |
-| `TrackRemoteEvent` | `media_stream/track_remote/mod.rs` |
-
-**Kept exhaustive** — channel-error types with a closed vocabulary:
-
-| Enum | Rationale |
-|---|---|
-| `TrySendError<T>` | "At capacity" and "closed" are the complete set of non-blocking-send failures, and callers branch on them to decide retry-vs-abandon. |
-| `TryRecvError` | As above, for receives. |
-| `BroadcastRecvError` | "Closed" and "lagged" are the complete set for a broadcast receiver. |
-
-`std`, `tokio`, and `async-channel` all leave their equivalents exhaustive; matching these
-enums exhaustively is normal, correct user code and we do not want to break it for a variant
-we have no plan to add.
-
 ## Decisions — re-exported items
 
 Items defined in `rtc` and re-exported here carry the decision recorded in
@@ -125,12 +102,10 @@ TLS session, server-name and test-support types of `rtc::turn::tls` are not publ
 
 ## When adding a new public item
 
-- **New public enum**: decide exhaustive-or-not *at the point of introduction* and record it
-  here. After 1.0 the decision is frozen.
-- **New public trait**: decide sealed-or-open the same way. If it describes something only
-  this crate constructs, seal it — that keeps the door open for method additions.
-- **New variant on a `#[non_exhaustive]` enum**: minor release, no breakage.
-- **New variant on an exhaustive enum**: major release. Reconsider whether the enum was
-  classified correctly rather than reaching for the major bump.
+- **New public struct or enum**: mark it `#[non_exhaustive]`. If applications build it, give it a
+  `Default` and `with_` methods, or a `new` whose parameters are the values it cannot do without.
+- **New public trait**: decide sealed-or-open *at the point of introduction*. If it describes
+  something only this crate constructs, seal it — that keeps the door open for method additions.
+- **New field or variant**: minor release, no breakage.
 - **New method on a sealed trait**: minor release, no breakage.
 - **New method on an open trait**: provide a default body, or take the major bump.
