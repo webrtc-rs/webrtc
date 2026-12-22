@@ -733,13 +733,16 @@ pub trait PeerConnection: crate::sealed::Sealed + Send + Sync + 'static {
         options: Option<RTCDataChannelInit>,
     ) -> Result<Arc<dyn DataChannel>>;
 
-    /// Returns this connection's RTP senders. Empty if the connection is gone.
+    /// Returns this connection's RTP senders, in the order of their transceivers.
+    /// Empty if the connection is gone.
     async fn get_senders(&self) -> Vec<Arc<dyn RtpSender>>;
 
-    /// Returns this connection's RTP receivers. Empty if the connection is gone.
+    /// Returns this connection's RTP receivers, in the order of their transceivers.
+    /// Empty if the connection is gone.
     async fn get_receivers(&self) -> Vec<Arc<dyn RtpReceiver>>;
 
-    /// Returns this connection's RTP transceivers. Empty if the connection is gone.
+    /// Returns this connection's RTP transceivers, in the order they were added. Empty
+    /// if the connection is gone.
     async fn get_transceivers(&self) -> Vec<Arc<dyn RtpTransceiver>>;
 
     /// Adds a local track, re-using a compatible transceiver if one exists and creating one
@@ -1622,24 +1625,22 @@ impl PeerConnection for PeerConnectionImpl {
 
     /// Get the list of rtp transceiver
     async fn get_transceivers(&self) -> Vec<Arc<dyn RtpTransceiver>> {
-        let current_transceiver_ids: HashSet<RTCRtpTransceiverId> = {
+        // In insertion order, which the map below does not have.
+        let ids: Vec<RTCRtpTransceiverId> = {
             let core = self.inner.core.lock().await;
-            core.get_transceivers().collect::<HashSet<_>>()
+            core.get_transceivers().collect()
         };
+        let current_ids: HashSet<_> = ids.iter().copied().collect();
 
         let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
-        // only keep rtp_transceiver in current_transceiver_ids
-        rtp_transceivers.retain(|id, _| current_transceiver_ids.contains(id));
-        for id in current_transceiver_ids {
-            rtp_transceivers
-                .entry(id)
-                .or_insert_with(|| Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner))));
-        }
-
-        rtp_transceivers
-            .values()
-            .cloned()
-            .map(|t| t as Arc<dyn RtpTransceiver>)
+        rtp_transceivers.retain(|id, _| current_ids.contains(id));
+        ids.into_iter()
+            .map(|id| {
+                let rtp_transceiver = rtp_transceivers.entry(id).or_insert_with(|| {
+                    Arc::new(RtpTransceiverImpl::new(id, Arc::clone(&self.inner)))
+                });
+                Arc::clone(rtp_transceiver) as Arc<dyn RtpTransceiver>
+            })
             .collect()
     }
 
