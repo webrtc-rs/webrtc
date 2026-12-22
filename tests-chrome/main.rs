@@ -30,6 +30,7 @@ mod chrome_media;
 mod chrome_replace_track;
 mod chrome_track_lifecycle;
 mod chrome_transceiver_stop;
+mod chrome_write_samples;
 
 /// Page state every case starts from: one peer connection and a record of
 /// the data channel it uses.

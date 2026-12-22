@@ -114,13 +114,18 @@ impl PeerConnectionEventHandler for SwapTracksHandler {
                             let mut info = shared.track_info.lock().unwrap();
                             info.insert(track_num, (init.ssrc, track.clone()));
                         }
-                        // Periodic PLI every 3 s — keeps all tracks' keyframes
-                        // fresh even when inactive, matching sansio behaviour.
+                        // Periodic PLI every 3 s, only while this track is the active one,
+                        // matching sansio behaviour. Chrome ignores a PLI right after another,
+                        // which could be the one at the next switch.
                         let pli_track = track.clone();
+                        let pli_shared = shared.clone();
                         let media_ssrc = init.ssrc;
                         runtime.spawn(Box::pin(async move {
                             loop {
                                 sleep(Duration::from_secs(3)).await;
+                                if pli_shared.curr_track_idx.load(Ordering::SeqCst) != track_num {
+                                    continue;
+                                }
                                 if pli_track
                                     .write_rtcp(vec![Box::new(PictureLossIndication {
                                         sender_ssrc: 0,
