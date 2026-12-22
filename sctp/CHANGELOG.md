@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Reset the outgoing stream in answer to a peer's stream reset only after the data already written to it; that data went out above the Sender's Last Assigned TSN of the reset, where the peer takes it for data of the next stream with the same identifier [#961](https://github.com/webrtc-rs/webrtc/issues/961)
 * Allow cancelled stream shutdown to be retried without leaking receive capacity or losing the stream reset. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Release receive window space for incomplete and unreachable messages on local read shutdown. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Register for the read wakeup before checking the reassembly queue and `read_shutdown`; a stream reset landing between the check and the wait was missed (`notify_waiters` stores no permit) and the reader waited forever [#991](https://github.com/webrtc-rs/webrtc/pull/991)

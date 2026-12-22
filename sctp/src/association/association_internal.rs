@@ -1,6 +1,9 @@
 #[cfg(test)]
 mod association_internal_test;
 
+use std::future::{poll_fn, Future};
+use std::task::Poll;
+
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
 
@@ -22,6 +25,7 @@ pub struct AssociationInternal {
 
     pub(crate) my_next_tsn: u32, // nextTSN
     peer_last_tsn: u32,          // lastRcvdTSN
+    peer_last_rsn: u32,          // of the re-configuration requests
     min_tsn2measure_rtt: u32,    // for RTT measurement
     will_send_forward_tsn: bool,
     will_retransmit_fast: bool,
@@ -140,6 +144,7 @@ impl AssociationInternal {
 
             my_next_tsn: tsn,
             peer_last_tsn: 0,
+            peer_last_rsn: 0,
             min_tsn2measure_rtt: tsn,
             will_send_forward_tsn: false,
             will_retransmit_fast: false,
@@ -423,9 +428,9 @@ impl AssociationInternal {
                 let c = ChunkReconfig {
                     param_a: Some(Box::new(ParamOutgoingResetRequest {
                         reconfig_request_sequence_number: rsn,
+                        reconfig_response_sequence_number: self.peer_last_rsn,
                         sender_last_tsn: tsn,
                         stream_identifiers: sis_to_reset,
-                        ..Default::default()
                     })),
                     ..Default::default()
                 };
@@ -689,6 +694,7 @@ impl AssociationInternal {
         } else {
             i.initial_tsn - 1
         };
+        self.peer_last_rsn = self.peer_last_tsn;
 
         for param in &i.params {
             if let Some(v) = param.as_any().downcast_ref::<ParamSupportedExtensions>() {
@@ -780,6 +786,7 @@ impl AssociationInternal {
         } else {
             i.initial_tsn - 1
         };
+        self.peer_last_rsn = self.peer_last_tsn;
         if self.source_port != p.destination_port || self.destination_port != p.source_port {
             log::warn!("[{}] handle_init_ack: port mismatch", self.name);
             return Ok(vec![]);
@@ -1780,7 +1787,12 @@ impl AssociationInternal {
         if let Some(p) = raw.as_any().downcast_ref::<ParamOutgoingResetRequest>() {
             self.reconfig_requests
                 .insert(p.reconfig_request_sequence_number, p.clone());
-            self.reset_streams_if_any(p, true, reply)?;
+            if sna32gt(p.reconfig_request_sequence_number, self.peer_last_rsn) {
+                self.peer_last_rsn = p.reconfig_request_sequence_number;
+            }
+            for stream_identifier in self.reset_streams_if_any(p, true, reply)? {
+                self.queue_reset(stream_identifier).await;
+            }
             Ok(())
         } else if let Some(p) = raw.as_any().downcast_ref::<ParamReconfigResponse>() {
             self.reconfigs.remove(&p.reconfig_response_sequence_number);
@@ -1795,12 +1807,35 @@ impl AssociationInternal {
         }
     }
 
+    /// Queues a request to reset an outgoing stream behind all that was written to it, whose TSNs
+    /// must not be above the request's Sender's Last Assigned TSN (RFC 6525 5.1.2 A3).
+    async fn queue_reset(&self, stream_identifier: u16) {
+        let pending_queue = Arc::clone(&self.pending_queue);
+        let awake_write_loop_ch = Arc::clone(&self.awake_write_loop_ch);
+        let mut push = Box::pin(tokio::task::unconstrained(async move {
+            pending_queue
+                .push_reset(stream_identifier, &AtomicBool::new(false))
+                .await;
+            let _ = awake_write_loop_ch.try_send(());
+        }));
+
+        // A large write holds the queue until the write loop makes room, for which it needs the
+        // association that is locked here. Polling once takes the place behind that write and
+        // before any write to a new stream with this identifier; a task waits for the turn.
+        let queued = poll_fn(|cx| Poll::Ready(push.as_mut().poll(cx).is_ready())).await;
+        if !queued {
+            tokio::spawn(push);
+        }
+    }
+
+    /// Resets the incoming streams if all their data has arrived. Returns the outgoing streams to
+    /// reset in answer (RFC 8831 6.7) if `respond` is set.
     fn reset_streams_if_any(
         &mut self,
         p: &ParamOutgoingResetRequest,
         respond: bool,
         reply: &mut Vec<Packet>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u16>> {
         let mut result = ReconfigResult::SuccessPerformed;
         let mut sis_to_reset = vec![];
 
@@ -1814,7 +1849,8 @@ impl AssociationInternal {
             for id in &p.stream_identifiers {
                 if let Some(s) = self.streams.get(id) {
                     let stream_identifier = s.stream_identifier;
-                    if respond {
+                    // Not again if a reset is queued since both halves were shut down here.
+                    if respond && !s.is_reset_handled() {
                         sis_to_reset.push(*id);
                     }
                     self.unregister_stream(stream_identifier);
@@ -1832,28 +1868,6 @@ impl AssociationInternal {
             result = ReconfigResult::InProgress;
         }
 
-        // Answer incoming reset requests with the same reset request, but with
-        // reconfig_response_sequence_number.
-        if !sis_to_reset.is_empty() {
-            let rsn = self.generate_next_rsn();
-            let tsn = self.my_next_tsn - 1;
-
-            let c = ChunkReconfig {
-                param_a: Some(Box::new(ParamOutgoingResetRequest {
-                    reconfig_request_sequence_number: rsn,
-                    reconfig_response_sequence_number: p.reconfig_request_sequence_number,
-                    sender_last_tsn: tsn,
-                    stream_identifiers: sis_to_reset,
-                })),
-                ..Default::default()
-            };
-
-            self.reconfigs.insert(rsn, c.clone()); // store in the map for retransmission
-
-            let p = self.create_packet(vec![Box::new(c)]);
-            reply.push(p);
-        }
-
         let packet = self.create_packet(vec![Box::new(ChunkReconfig {
             param_a: Some(Box::new(ParamReconfigResponse {
                 reconfig_response_sequence_number: p.reconfig_request_sequence_number,
@@ -1866,7 +1880,7 @@ impl AssociationInternal {
 
         reply.push(packet);
 
-        Ok(())
+        Ok(sis_to_reset)
     }
 
     /// Move the chunk peeked with self.pending_queue.peek() to the inflight_queue.
@@ -1915,6 +1929,7 @@ impl AssociationInternal {
     async fn pop_pending_data_chunks_to_send(&mut self) -> (Vec<ChunkPayloadData>, Vec<u16>) {
         let mut chunks = vec![];
         let mut sis_to_reset = vec![]; // stream identifiers to reset
+        let mut behind_reset = false;
 
         if self.pending_queue.is_empty() {
             return (chunks, sis_to_reset);
@@ -1947,6 +1962,14 @@ impl AssociationInternal {
                 continue;
             }
 
+            if sis_to_reset.contains(&stream_identifier) {
+                // Data of the stream after the reset needs a TSN above the last one that the
+                // request names, so it goes out after the request is made.
+                behind_reset = true;
+                self.awake_write_loop();
+                break;
+            }
+
             if self.inflight_queue.get_num_bytes() + data_len > self.cwnd as usize {
                 break; // would exceed cwnd
             }
@@ -1966,7 +1989,7 @@ impl AssociationInternal {
         }
 
         // the data sender can always have one DATA chunk in flight to the receiver
-        if chunks.is_empty() && self.inflight_queue.is_empty() {
+        if chunks.is_empty() && self.inflight_queue.is_empty() && !behind_reset {
             // Send zero window probe
             if let Some(c) = self.pending_queue.peek() {
                 let (beginning_fragment, unordered) = (c.beginning_fragment, c.unordered);

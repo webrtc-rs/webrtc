@@ -437,6 +437,11 @@ impl Stream {
         Ok(())
     }
 
+    /// Whether a reset of this stream is queued already.
+    pub(crate) fn is_reset_handled(&self) -> bool {
+        self.reset_handled.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn on_unregister(&self) {
         // A delayed retry must not reset a new stream reusing this identifier.
         self.reset_handled.store(true, Ordering::SeqCst);
