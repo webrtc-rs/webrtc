@@ -37,7 +37,7 @@ target_count = 41
 "simulcast" = "9832a12c5fa5726162ad733056589b08855324b14033b762a23605eb4eb8681a"
 "simulcast_add_transceiver_from_kind" = "0b6fbf8d025a43817b30fa1b2548a8581edbc0657149d986ab9c85c6bb3601b3"
 "stats" = "99e7ededacc481706ba1363e0fe76bbaa975d159b83f816fed3b497bfd5b795f"
-"swap-tracks" = "1a63c1658753e867b481e9524cf8548ad664d96dd6042be336c135de5866bef3"
+"swap-tracks" = "f2f15a6bfd3060c45c7997ebffb42414587674c176111faebcaa7514e6683813"
 "tcp-mux" = "1f59438958c849f3d0d530955be93cef20568fb097679d242d84caaa12f11fe8"
 "trickle-ice" = "fc6c2beb43da9d18ef7b45063a519e83da731c173373bec2694e959c95d5dd17"
 "trickle-ice-host" = "0e52711f0159d42c2c1c8dec3ff5068eefe4cfd26cf1ab22703829452100c9c4"
@@ -104,6 +104,7 @@ evidence = "scenario assertions in the named integration function"
 "chrome_transceiver_stop::single" = { id = "api/chrome_transceiver_stop/single", capabilities = [], risk = false }
 "chrome_transceiver_stop::tag" = { id = "api/chrome_transceiver_stop/tag", capabilities = [], risk = false }
 "chrome_transceiver_stop::tag_reverse" = { id = "api/chrome_transceiver_stop/tag_reverse", capabilities = [], risk = false }
+"chrome_write_samples::samples_written_together" = { id = "api/chrome_write_samples/samples_written_together", capabilities = [], risk = false }
 
 [examples.A01]
 target = "data-channels"

@@ -77,7 +77,7 @@ use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
     MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
 };
-use rtc::rtp::packetizer::Packetizer;
+use rtc::rtp::packetizer::{Frame, Packetizer};
 use rtc::rtp::sequence::Sequencer;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
 use rtc::rtp_transceiver::{PayloadType, RtpStreamId, SSRC};
@@ -140,32 +140,46 @@ impl TrackLocalStaticSample {
         sample: &Sample,
         extensions: &[rtp::extension::HeaderExtension],
     ) -> Result<()> {
-        // skip packets by the number of previously dropped packets
-        if let Some(sequencer) = self.sequencers.get(&ssrc) {
-            for _ in 0..sample.prev_dropped_packets {
-                sequencer.next_sequence_number();
-            }
-        }
+        self.write_samples(ssrc, payload_type, std::slice::from_ref(sample), extensions)
+            .await
+    }
 
+    /// Packetizes and writes consecutive samples that are ready together.
+    ///
+    /// If the codec's payload format allows it, a packet carries as many of them as fit.
+    /// Otherwise this is the same as [`write_sample`](Self::write_sample) for each. All packets
+    /// have the header extensions.
+    pub async fn write_samples(
+        &self,
+        ssrc: SSRC,
+        payload_type: PayloadType,
+        samples: &[Sample],
+        extensions: &[rtp::extension::HeaderExtension],
+    ) -> Result<()> {
         let clock_rate = if let Some(codec) = self.codec(ssrc).await {
             codec.clock_rate as f64
         } else {
             return Err(Error::CodecNotFound);
         };
 
-        let packets = if let Some(packetizer) = self.packetizers.get(&ssrc) {
+        let mut packets = vec![];
+        let mut failed = None;
+        if let Some(packetizer) = self.packetizers.get(&ssrc) {
+            // Held for all samples, so that no other writer numbers packets in between.
             let mut packetizer = packetizer.lock().await;
-            let samples = (sample.duration.as_secs_f64() * clock_rate) as u32;
-            if sample.prev_dropped_packets > 0 {
-                packetizer.skip_samples(samples * sample.prev_dropped_packets as u32);
+            // A packet can't carry samples from before and after dropped packets.
+            for run in samples.chunk_by(|_, next| next.prev_dropped_packets == 0) {
+                match self.packetize(packetizer.as_mut(), ssrc, clock_rate, run) {
+                    Ok(made) => packets.extend(made),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
             }
-            // The sample's own instant: when the frame was generated, which is what the
-            // absolute-send-time extension should carry — not when this task got round to it.
-            packetizer.packetize(sample.timestamp, &sample.data, samples)?
-        } else {
-            vec![]
-        };
+        }
 
+        // Packets made before a failure have their sequence numbers, so they are still sent.
         let mut write_errs = vec![];
         for mut pkt in packets {
             pkt.header.payload_type = payload_type;
@@ -178,7 +192,50 @@ impl TrackLocalStaticSample {
             }
         }
 
-        flatten_errs(write_errs)
+        match failed {
+            Some(err) if write_errs.is_empty() => Err(err),
+            failed => {
+                write_errs.extend(failed);
+                flatten_errs(write_errs)
+            }
+        }
+    }
+
+    /// The packets for samples of which only the first can follow dropped packets.
+    fn packetize(
+        &self,
+        packetizer: &mut dyn Packetizer,
+        ssrc: SSRC,
+        clock_rate: f64,
+        samples: &[Sample],
+    ) -> Result<Vec<rtp::Packet>> {
+        let frames: Vec<Frame> = samples
+            .iter()
+            .map(|sample| {
+                // Rounded: a duration rarely is a whole number of nanoseconds.
+                let units = (sample.duration.as_secs_f64() * clock_rate).round() as u32;
+                Frame::new(sample.data.clone(), units)
+            })
+            .collect();
+        let (Some(first), Some(last)) = (samples.first(), samples.last()) else {
+            return Ok(vec![]);
+        };
+
+        // skip packets by the number of previously dropped packets, which are missing even if
+        // these samples can't be packetized
+        if let Some(sequencer) = self.sequencers.get(&ssrc) {
+            for _ in 0..first.prev_dropped_packets {
+                sequencer.next_sequence_number();
+            }
+        }
+
+        if first.prev_dropped_packets > 0 {
+            let dropped = first.prev_dropped_packets as u32;
+            packetizer.skip_samples(frames[0].samples.wrapping_mul(dropped));
+        }
+        // The sample's own instant: when the frame was generated, which is what the
+        // absolute-send-time extension should carry — not when this task got round to it.
+        packetizer.packetize_frames(last.timestamp, &frames)
     }
 }
 
@@ -349,8 +406,16 @@ mod sample_writer {
         /// Creates one or more RTP packets with any extensions specified for each packet and sends
         /// them.
         pub async fn write_sample(self, sample: &Sample) -> Result<()> {
+            self.write_samples(std::slice::from_ref(sample)).await
+        }
+
+        /// Write consecutive samples that are ready together to the track.
+        ///
+        /// If the codec's payload format allows it, a packet carries as many of them as fit. Any
+        /// extensions specified are on every packet.
+        pub async fn write_samples(self, samples: &[Sample]) -> Result<()> {
             self.track
-                .write_sample(self.ssrc, self.payload_type, sample, &self.extensions)
+                .write_samples(self.ssrc, self.payload_type, samples, &self.extensions)
                 .await
         }
     }
