@@ -15,10 +15,11 @@
 //!   select payload types the offer listed, so the repair codec has to be here for the offer's
 //!   `a=rtpmap:49 flexfec-03/90000` to be answered. Leave it out and everything still runs: the
 //!   connection comes up, the file fills, and the sender's induced loss goes straight to disk.
-//! - **`FlexFec03Receive` at [`Slot::FecDecoder`]**, wire-ward of everything that inspects sequence
-//!   numbers. A rebuilt packet has to be indistinguishable from one that arrived, so it must rejoin
-//!   the stream before the NACK generator — which would otherwise ask the sender for a packet
-//!   already being rebuilt here — and before the jitter buffer, which has to order it with the rest.
+//! - **`FlexFec03Receive` at [`Slot::FecDecoder`]**, before everything that looks for loss or
+//!   reorders packets. A rebuilt packet has to be indistinguishable from one that arrived, so it
+//!   must rejoin the stream before the NACK generator — which would otherwise ask the sender for a
+//!   packet already being rebuilt here — and before the jitter buffer, which has to order it with
+//!   the rest.
 //!
 //! [`RecoveryCounter`] adds nothing to that; it only reports, so the recovery is visible.
 
@@ -63,11 +64,11 @@ use common::{block_on, runtime};
 /// The FlexFEC-03 payload type, matching what `play-from-disk-fec` offers.
 const FLEX_FEC_PAYLOAD_TYPE: u8 = 49;
 
-/// Where [`RecoveryCounter`] sits: immediately application-ward of `Slot::FecDecoder`.
+/// Where [`RecoveryCounter`] sits: directly on the application side of `Slot::FecDecoder`.
 ///
 /// The read walk runs from the wire up to the application, so this is the first thing a packet
 /// meets after the decoder has had its say — the earliest point at which
-/// [`Attribute::RecoveredByFec`] exists to be counted. Anywhere wire-ward of the decoder it would
+/// [`Attribute::RecoveredByFec`] exists to be counted. On the wire side of the decoder it would
 /// count nothing and report a recovery rate of zero on a connection recovering perfectly well.
 const RECOVERY_COUNTER_PLACE: Place = Slot::FecDecoder.app_side(1);
 
@@ -123,10 +124,10 @@ impl RecoveryCounter {
         }
     }
 
-    /// `Unrouted FEC` is expected to read 0: the decoder is wire-ward of here and consumes repair
-    /// packets it has a decoder for. A non-zero value means repair packets arrived for a stream
-    /// that never bound — negotiated but unusable — which otherwise looks identical to a path that
-    /// simply lost nothing.
+    /// `Unrouted FEC` is expected to read 0: the decoder is on the wire side of here and consumes
+    /// repair packets it has a decoder for. A non-zero value means repair packets arrived for a
+    /// stream that never bound — negotiated but unusable — which otherwise looks identical to a
+    /// path that simply lost nothing.
     fn report(&self) {
         let media = self.arrived + self.recovered;
         let rate = if media == 0 {
@@ -397,7 +398,7 @@ async fn async_main() -> Result<()> {
     //
     //   FecDecoder              FlexFec03Receive — rebuilds media from the repair stream
     //   FecDecoder.app_side(1)  RecoveryCounter  — reports what was rebuilt
-    //   …             everything `register_default_interceptors` adds
+    //   …                       everything `register_default_interceptors` adds
     let registry = Registry::new()
         .with(Slot::FecDecoder, FlexFec03ReceiveBuilder::new().build())
         .with(RECOVERY_COUNTER_PLACE, RecoveryCounter::new());

@@ -76,20 +76,20 @@ Two interceptors do the work, and their order is the whole point:
 | … | everything `register_default_interceptors` adds, plus congestion control | |
 | `Slot::Wire.app_side(1)` | `DropFilter` (in this example) | the "network", discarding media packets |
 
-The write walk runs from the application down to the wire, so what is closer to the application is reached first. The encoder sees the
-complete media stream and computes repair over it. `DropFilter` then runs last of all — below every built-in
-interceptor — and throws some of that media away. The repair packets still go out, so the browser can reconstruct what
-was lost.
+The write walk runs from the application down to the wire, so what is closer to the application is reached first. The
+encoder sees the complete media stream and computes repair over it. `DropFilter` then runs last of all, closest to the
+wire, and throws some of that media away. The repair packets still go out, so the browser can reconstruct what was
+lost.
 
-Standing at the wire is what makes it a path simulator rather than a sender bug. Every slot above it changes what is
-being demonstrated:
+Standing at the wire is what makes it a path simulator rather than a sender bug. Any place further from the
+wire changes what is being demonstrated:
 
-- **Above the FEC encoder**, nothing is ever protected. The encoder would compute repair for a stream the network never
-  carried, the browser would see the same holes with nothing to fill them from, and the example would look like it was
-  working while demonstrating nothing.
-- **Above the NACK responder**, dropped packets never enter the retransmission buffer, so the sender cannot answer a
-  NACK for a packet the network lost.
-- **Above congestion control**, the estimator undercounts what was actually put on the wire.
+- **On the application side of the FEC encoder**, nothing is ever protected. The encoder would compute repair for a
+  stream the network never carried, the browser would see the same holes with nothing to fill them from, and the example
+  would look like it was working while demonstrating nothing.
+- **On the application side of the NACK responder**, dropped packets never enter the retransmission buffer, so the
+  sender cannot answer a NACK for a packet the network lost.
+- **On the application side of congestion control**, the estimator undercounts what was actually put on the wire.
 
 This is where pion's `packetDropInterceptorFactory` ends up too: pion registers it first, and in pion's chain the
 first-registered interceptor is the one closest to the wire.

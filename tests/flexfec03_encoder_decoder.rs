@@ -72,11 +72,11 @@ const DROP_ONE_IN: u64 = 20;
 /// Enough to exercise twenty FEC blocks, so a systematic failure cannot hide behind one lucky one.
 const MEDIA_PACKETS_TO_SEND: u16 = 200;
 
-/// The drop filter stands in for the network: below every built-in slot, so the packet is gone only
+/// The drop filter stands in for the network: closest to the wire, so the packet is gone only
 /// after everything on the sending side has already accounted for it.
 const DROP_FILTER_PLACE: Place = Slot::Wire.app_side(1);
 
-/// The recorder sits immediately application-ward of `Slot::FecDecoder` — the earliest
+/// The recorder is directly on the application side of `Slot::FecDecoder` — the earliest
 /// point at which [`Attribute::RecoveredByFec`] exists to be read.
 const RECOVERY_RECORDER_PLACE: Place = Slot::FecDecoder.app_side(1);
 
@@ -140,7 +140,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DropFilter {
         self.media_packets += 1;
         if self.media_packets.is_multiple_of(DROP_ONE_IN) {
             let _ = self.dropped_tx.send(rtp_packet.header.sequence_number);
-            // Not queued: nothing below this point ever sees it, exactly as if the path had lost it.
+            // Not queued, so it does not leave, exactly as if the path had lost it.
             return Ok(());
         }
 

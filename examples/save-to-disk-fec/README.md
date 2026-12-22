@@ -62,8 +62,8 @@ rebuilt. FEC narrows the loss it is sized for and no more.
 To see it keep up, run the sender with `--drop-one-in 20`. To see the difference it makes, run with
 `--drop-one-in 0` and compare the file sizes.
 
-**`Unrouted FEC` should read 0.** The decoder sits wire-ward of the counter and consumes the repair packets it has a
-decoder for, so none reach the counter. A non-zero value means repair packets arrived for a stream that never bound —
+**`Unrouted FEC` should read 0.** The decoder is on the wire side of the counter and consumes the repair packets it has
+a decoder for, so none reach the counter. A non-zero value means repair packets arrived for a stream that never bound —
 FEC negotiated but not usable — which from the outside looks identical to a path that simply lost nothing.
 
 ## What makes it work
@@ -75,14 +75,16 @@ Two things, and neither is much code:
   it out and everything still runs: the connection comes up, the file fills, and the sender's induced loss goes
   straight to disk. That silent no-op is why the example prints `FEC negotiated: …` on bind, and says so loudly when
   a media stream binds without a repair SSRC.
-- **`FlexFec03Receive` at `Slot::FecDecoder`**, wire-ward of everything that inspects sequence numbers. A
+- **`FlexFec03Receive` at `Slot::FecDecoder`**, before everything that looks for loss or reorders packets. A
   rebuilt packet has to be indistinguishable from one that arrived, so it must rejoin the stream before the NACK
   generator — which would otherwise ask the sender for a packet already being rebuilt here — and before the jitter
-  buffer, which has to order it along with the rest.
+  buffer, which has to order it along with the rest. The feedback and the receiver reports come before the decoder,
+  since they tell the sender what the network delivered.
 
-`RecoveryCounter` at `Slot::FecDecoder.app_side(1)` adds nothing to that. It only reports, and it sits immediately application-ward of
-the decoder because that is the earliest point at which `Attribute::RecoveredByFec` exists to be counted. Wire-ward
-of the decoder it would count nothing and report a recovery rate of zero on a connection recovering perfectly well.
+`RecoveryCounter` at `Slot::FecDecoder.app_side(1)` adds nothing to that. It only reports, and it is directly on the
+application side of the decoder because that is the earliest point at which `Attribute::RecoveredByFec` exists to be
+counted. On the wire side of the decoder it would count nothing and report a recovery rate of zero on a connection
+recovering perfectly well.
 
 ## Why the counter reports for itself
 

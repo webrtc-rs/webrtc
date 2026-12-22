@@ -18,11 +18,12 @@
 //!
 //! # Where the drop sits
 //!
-//! At [`DROP_FILTER_PLACE`], below every built-in interceptor, because it is standing in for the
-//! network. Anywhere higher and some sender-side mechanism would be told about a loss the network
-//! caused: above the FEC encoder, nothing would ever be protected and the example would recover
-//! nothing; above the NACK responder, dropped packets would never enter the retransmission buffer;
-//! above congestion control, the estimator would not count the bytes that were sent.
+//! At [`DROP_FILTER_PLACE`], closest to the wire, because it is standing in for the network.
+//! Anywhere else and some sender-side mechanism would be told about a loss the network caused: on
+//! the application side of the FEC encoder, nothing would ever be protected and the example would
+//! recover nothing; on the application side of the NACK responder, dropped packets would never
+//! enter the retransmission buffer; on the application side of congestion control, the estimator
+//! would not count the bytes that were sent.
 
 use anyhow::Result;
 use clap::Parser;
@@ -84,7 +85,7 @@ const FLEX_FEC_PAYLOAD_TYPE: u8 = 49;
 const NUM_MEDIA_PACKETS: u32 = 10;
 const NUM_FEC_PACKETS: u32 = 1;
 
-/// Where [`DropFilter`] sits: closest to the wire, below every built-in interceptor.
+/// Where [`DropFilter`] sits: closest to the wire.
 ///
 /// The write walk runs from the application down to the wire, so this is the last thing a
 /// departing packet meets — exactly where a network loss belongs. It matches where pion's
@@ -201,7 +202,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for DropFilter {
 
         if self.drop_one_in != 0 && self.media_packets.is_multiple_of(self.drop_one_in as u64) {
             self.dropped_packets += 1;
-            // Swallowed: the packet is not queued, so nothing below this interceptor ever sees it,
+            // Swallowed: the packet is not queued, so it does not leave,
             // exactly as if the path had lost it.
             return Ok(());
         }
