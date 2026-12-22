@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `TrackLocalStaticSample::write_samples` and `SampleWriter::write_samples` write samples that are
+  ready together. If the codec's payload format allows it, a packet carries several of them
+  ([rtc#323](https://github.com/webrtc-rs/rtc/issues/323)).
 - **TURN over TLS (`turns:` URLs, RFC 7065)**
   ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
   [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Behind the new `turn-tls` Cargo

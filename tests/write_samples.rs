@@ -188,3 +188,39 @@ fn timestamps_do_not_fall_behind() {
         answerer.pc.close().await.unwrap();
     });
 }
+
+/// Opus has one frame per packet, so samples written together are the packets of the samples
+/// written one by one. Those before a sample are skipped if it says that they were dropped.
+#[test]
+fn samples_written_together() {
+    block_on(async {
+        let (offerer, mut answerer, track, payload_type) = connect().await;
+        let mut samples = vec![
+            sample(0, 960),
+            sample(1, 480),
+            sample(2, 960),
+            sample(3, 960),
+        ];
+        samples[2].prev_dropped_packets = 2;
+        let writer = track.sample_writer(SSRC, payload_type);
+        writer.write_samples(&samples).await.unwrap();
+        let writer = track.sample_writer(SSRC, payload_type);
+        writer.write_samples(&[]).await.unwrap();
+        let writer = track.sample_writer(SSRC, payload_type);
+        writer.write_sample(&sample(4, 960)).await.unwrap();
+
+        let mut packets = vec![];
+        while packets.len() < 5 {
+            packets.push(soon(&mut answerer.packets).await);
+        }
+        assert_eq!(
+            steps(&packets),
+            [(1, 1, 960), (2, 3, 480 + 2 * 960), (3, 1, 960), (4, 1, 960)]
+        );
+
+        let unknown = track.write_samples(SSRC + 1, payload_type, &samples, &[]);
+        assert!(unknown.await.is_err());
+        offerer.pc.close().await.unwrap();
+        answerer.pc.close().await.unwrap();
+    });
+}

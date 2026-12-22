@@ -104,6 +104,7 @@ evidence = "scenario assertions in the named integration function"
 "chrome_transceiver_stop::single" = { id = "api/chrome_transceiver_stop/single", capabilities = [], risk = false }
 "chrome_transceiver_stop::tag" = { id = "api/chrome_transceiver_stop/tag", capabilities = [], risk = false }
 "chrome_transceiver_stop::tag_reverse" = { id = "api/chrome_transceiver_stop/tag_reverse", capabilities = [], risk = false }
+"chrome_write_samples::samples_written_together" = { id = "api/chrome_write_samples/samples_written_together", capabilities = [], risk = false }
 
 [examples.A01]
 target = "data-channels"

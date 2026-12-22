@@ -21,3 +21,4 @@ chrome_transceiver_stop::reverse
 chrome_transceiver_stop::single
 chrome_transceiver_stop::tag
 chrome_transceiver_stop::tag_reverse
+chrome_write_samples::samples_written_together
