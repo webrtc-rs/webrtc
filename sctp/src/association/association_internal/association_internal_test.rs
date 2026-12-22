@@ -718,3 +718,73 @@ async fn test_read_shutdown_releases_receive_window() {
     s.handle_forward_tsn_for_ordered(0).await;
     assert_eq!(a.get_my_receiver_window_credit().await, original);
 }
+
+/// The reset sent in answer to the peer's is between the data of the stream before it and after
+/// it, also if all of it waits for room in the pending queue and then leaves together.
+#[tokio::test]
+async fn test_reset_answer_stays_before_data_of_reopened_stream() -> Result<()> {
+    const SI: u16 = 1;
+    const PEER_RSN: u32 = 7;
+
+    let mut a = create_association_internal(Config {
+        net_conn: Arc::new(DumbConn {}),
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        mtu: 0,
+        name: "client".to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    });
+    a.set_state(AssociationState::Established);
+    a.rwnd = 1024;
+    let first_tsn = a.my_next_tsn;
+    let write = |s: Arc<Stream>, byte: u8| {
+        let data = bytes::Bytes::from(vec![byte; 100]);
+        Box::pin(async move { s.write_sctp(&data, PayloadProtocolIdentifier::Binary).await })
+    };
+
+    // A large write holds the queue in the same way until there is room.
+    let pending_queue = Arc::clone(&a.pending_queue);
+    let full = pending_queue.lock_for_test().await;
+    let mut before = write(a.create_stream(SI, false).unwrap(), 0xAA);
+    let waits = poll_fn(|cx| Poll::Ready(before.as_mut().poll(cx).is_pending())).await;
+    assert!(waits);
+    a.handle_reconfig(&ChunkReconfig {
+        param_a: Some(Box::new(ParamOutgoingResetRequest {
+            reconfig_request_sequence_number: PEER_RSN,
+            sender_last_tsn: a.peer_last_tsn,
+            stream_identifiers: vec![SI],
+            ..Default::default()
+        })),
+        ..Default::default()
+    })
+    .await?;
+    let reopened = a.open_stream(SI, PayloadProtocolIdentifier::Binary)?;
+    let mut after = write(reopened, 0xBB);
+    let waits = poll_fn(|cx| Poll::Ready(after.as_mut().poll(cx).is_pending())).await;
+    assert!(waits);
+    drop(full);
+    before.await?;
+    after.await?;
+    while pending_queue.len() < 3 {
+        tokio::task::yield_now().await;
+    }
+
+    let mut sent = vec![];
+    for _ in 0..2 {
+        for packet in a.gather_outbound().await.0 {
+            for c in &packet.chunks {
+                if let Some(d) = c.as_any().downcast_ref::<ChunkPayloadData>() {
+                    sent.push(format!("{:02x} {}", d.user_data[0], d.tsn - first_tsn));
+                } else if let Some(r) = c.as_any().downcast_ref::<ChunkReconfig>() {
+                    let p = r.param_a.as_ref().unwrap().as_any();
+                    let p = p.downcast_ref::<ParamOutgoingResetRequest>().unwrap();
+                    assert_eq!(p.reconfig_response_sequence_number, PEER_RSN);
+                    sent.push(format!("reset {}", p.sender_last_tsn - first_tsn));
+                }
+            }
+        }
+    }
+    assert_eq!(sent, ["aa 0", "reset 0", "bb 1"]);
+    Ok(())
+}

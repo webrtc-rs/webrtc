@@ -925,3 +925,42 @@ fn test_transport_layer_cc_marshal() -> Result<()> {
 
     Ok(())
 }
+
+/// Without deltas, the last status chunk can be the end of the packet.
+#[test]
+fn test_transport_layer_cc_status_chunk_at_packet_end() -> Result<()> {
+    let not_received = || {
+        PacketStatusChunk::RunLengthChunk(RunLengthChunk {
+            type_tcc: StatusChunkTypeTcc::RunLengthChunk,
+            packet_status_symbol: SymbolTypeTcc::PacketNotReceived,
+            run_length: 1,
+        })
+    };
+    let data = Bytes::from_static(&[
+        0x8f, 0xcd, 0x0, 0x5, // v=2, p=0, FMT=15, PT=205, len=5
+        0x0, 0x0, 0x0, 0x1, // sender ssrc
+        0x0, 0x0, 0x0, 0x2, // media ssrc
+        0x0, 0x1, 0x0, 0x2, // base sequence number, packet status count
+        0x0, 0x1, 0x0, 0x0, // reference time, feedback packet count
+        0x0, 0x1, 0x0, 0x1, // 2 run length chunks
+    ]);
+    let want = TransportLayerCc {
+        sender_ssrc: 1,
+        media_ssrc: 2,
+        base_sequence_number: 1,
+        packet_status_count: 2,
+        reference_time: 256,
+        fb_pkt_count: 0,
+        packet_chunks: vec![not_received(), not_received()],
+        recv_deltas: vec![],
+    };
+    assert_eq!(TransportLayerCc::unmarshal(&mut data.clone())?, want);
+    assert_eq!(want.marshal()?, data);
+
+    // One status more than the chunks tell.
+    let mut data = data.to_vec();
+    data[15] = 3;
+    let got = TransportLayerCc::unmarshal(&mut data.as_slice()).unwrap_err();
+    assert_eq!(Error::PacketTooShort, got);
+    Ok(())
+}

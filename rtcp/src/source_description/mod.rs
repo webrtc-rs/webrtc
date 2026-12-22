@@ -155,6 +155,22 @@ impl Unmarshal for SourceDescriptionChunk {
         let mut offset = SDES_SOURCE_LEN;
         let mut items = vec![];
         while offset < raw_packet_len {
+            let octet = raw_packet.chunk()[0];
+            if octet != SdesType::SdesEnd as u8 && SdesType::from(octet) == SdesType::SdesEnd {
+                // SdesType has no value for this type. Skip the item, not the ones after it.
+                if raw_packet.remaining() < SDES_TEXT_OFFSET {
+                    return Err(Error::PacketTooShort.into());
+                }
+                raw_packet.advance(SDES_TYPE_LEN);
+                let octet_count = raw_packet.get_u8() as usize;
+                if raw_packet.remaining() < octet_count {
+                    return Err(Error::PacketTooShort.into());
+                }
+                raw_packet.advance(octet_count);
+                offset += SDES_TEXT_OFFSET + octet_count;
+                continue;
+            }
+
             let item = SourceDescriptionItem::unmarshal(raw_packet)?;
             if item.sdes_type == SdesType::SdesEnd {
                 // offset + 1 (one byte for SdesEnd)
@@ -407,19 +423,14 @@ impl Unmarshal for SourceDescription {
          *        |                              ...                              |
          *        +=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+=+
          */
-        let raw_packet_len = raw_packet.remaining();
-
         let h = Header::unmarshal(raw_packet)?;
         if h.packet_type != PacketType::SourceDescription {
             return Err(Error::WrongType.into());
         }
 
-        let mut offset = HEADER_LENGTH;
         let mut chunks = vec![];
-        while offset < raw_packet_len {
-            let chunk = SourceDescriptionChunk::unmarshal(raw_packet)?;
-            offset += chunk.marshal_size();
-            chunks.push(chunk);
+        while raw_packet.has_remaining() {
+            chunks.push(SourceDescriptionChunk::unmarshal(raw_packet)?);
         }
 
         if chunks.len() != h.count as usize {
