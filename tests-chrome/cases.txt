@@ -3,6 +3,7 @@ chrome_data_channels::chrome_creates_channel
 chrome_data_channels::webrtc_closes_channel
 chrome_data_channels::webrtc_creates_channel
 chrome_ice_restart::chrome_restarts_ice
+chrome_ice_restart::pinned_credentials_restart
 chrome_ice_restart::webrtc_restarts_ice
 chrome_media::on_track_exposes_ssrcs_and_codec
 chrome_media::simulcast_from_chrome

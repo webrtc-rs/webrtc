@@ -79,20 +79,26 @@ impl Peer {
     }
 
     pub async fn with(media: MediaEngine, registry: Registry) -> Result<Self> {
+        let builder = PeerConnectionBuilder::new()
+            .with_media_engine(media)
+            .with_interceptor_registry(registry)
+            .with_udp_addrs(vec!["127.0.0.1:0"]);
+        Self::build(builder).await
+    }
+
+    /// Builds the connection with the handler that this peer reports from.
+    pub async fn build(builder: PeerConnectionBuilder<&'static str>) -> Result<Self> {
         let (gathered_tx, gathered) = mpsc::unbounded_channel();
         let (state_tx, state) = watch::channel(RTCPeerConnectionState::New);
         let (channels_tx, channels) = mpsc::unbounded_channel();
         let (tracks_tx, tracks) = mpsc::unbounded_channel();
-        let pc = PeerConnectionBuilder::new()
-            .with_media_engine(media)
-            .with_interceptor_registry(registry)
+        let pc = builder
             .with_handler(Arc::new(Handler {
                 gathered: gathered_tx,
                 state: state_tx,
                 channels: channels_tx,
                 tracks: tracks_tx,
             }))
-            .with_udp_addrs(vec!["127.0.0.1:0"])
             .build()
             .await?;
         Ok(Self {
