@@ -26,6 +26,9 @@ jobs:
         id: browser
         with:
           chrome-version: ${{ matrix.channel }}
+      - name: Let the downloaded Chrome use its sandbox
+        # The user namespaces it needs are allowed by AppArmor only for the installed Chrome.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - uses: ./rtc/.github/actions/chrome
         env:
           CHROME_BIN: ${{ steps.browser.outputs.chrome-path }}
