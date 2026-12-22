@@ -656,3 +656,15 @@ async fn test_handshake_cache_session_hash() -> Result<()> {
 
     Ok(())
 }
+
+/// The cache holds messages of a peer that is not authenticated yet.
+#[tokio::test]
+async fn test_handshake_cache_is_bounded_per_sender() {
+    let mut h = HandshakeCache::new();
+    let message = vec![0; 128 * 1024];
+    let typ = HandshakeType::Certificate;
+    assert!(h.push(message.clone(), 0, 0, typ, true).await);
+    assert!(h.push(message.clone(), 0, 1, typ, true).await);
+    assert!(!h.push(message.clone(), 0, 2, typ, true).await);
+    assert!(h.push(message, 0, 0, typ, false).await, "our own flight");
+}

@@ -219,3 +219,21 @@ fn test_certificate_verify() -> Result<()> {
 
     Ok(())
 }
+
+/// A record whose padding is valid, but which is too short to hold a MAC.
+#[test]
+fn test_cbc_record_shorter_than_its_mac_is_an_error() {
+    use aes::cipher::{BlockEncryptMut, KeyIvInit};
+
+    let (key, iv) = ([1u8; 32], [2u8; 16]);
+    let body = cbc::Encryptor::<aes::Aes256>::new_from_slices(&key, &iv)
+        .unwrap()
+        .encrypt_padded_vec_mut::<padding::DtlsPadding>(b"short");
+    let mut record = vec![23, 254, 253, 0, 1, 0, 0, 0, 0, 0, 1];
+    record.extend_from_slice(&((iv.len() + body.len()) as u16).to_be_bytes());
+    record.extend_from_slice(&iv);
+    record.extend_from_slice(&body);
+
+    let cbc = crypto_cbc::CryptoCbc::new(&key, &[3; 20], &key, &[3; 20]).unwrap();
+    assert!(matches!(cbc.decrypt(&record), Err(Error::ErrInvalidMac)));
+}

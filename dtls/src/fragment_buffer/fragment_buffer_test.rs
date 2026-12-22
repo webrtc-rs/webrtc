@@ -105,16 +105,14 @@ fn test_fragment_buffer() -> Result<()> {
             ],
             0,
         ),
-        // Ensure zero length fragments don't cause an infinite recursive loop which in turn causes
-        // a stack overflow.
         (
-            "Zero length fragment",
+            "Zero length message",
             vec![vec![
-                0x16, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x00,
-                0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x16, 0xfe, 0xfd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0e,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             ]],
             vec![vec![
-                0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x0e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             ]],
             0,
         ),
@@ -171,4 +169,45 @@ fn test_fragment_buffer_overflow() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// A plaintext handshake record with one fragment of a ClientHello.
+fn client_hello_fragment(message_sequence: u16, length: u32, offset: u32, data: &[u8]) -> Vec<u8> {
+    let mut record = vec![0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0];
+    record.extend_from_slice(&(12 + data.len() as u16).to_be_bytes());
+    record.push(1);
+    record.extend_from_slice(&length.to_be_bytes()[1..]);
+    record.extend_from_slice(&message_sequence.to_be_bytes());
+    record.extend_from_slice(&offset.to_be_bytes()[1..]);
+    record.extend_from_slice(&(data.len() as u32).to_be_bytes()[1..]);
+    record.extend_from_slice(data);
+    record
+}
+
+/// Anyone can send handshake fragments, so neither how many make up a message nor how many
+/// messages there are may be up to the sender.
+#[test]
+fn test_fragment_buffer_is_bounded() {
+    // The first fragment comes last. Reassembly went one call deeper per fragment and overflowed
+    // the stack, which ends the whole process.
+    let mut fragment_buffer = FragmentBuffer::new();
+    let length = 100_000;
+    for offset in (0..length).rev() {
+        let record = client_hello_fragment(0, length, offset, b"x");
+        assert!(fragment_buffer.push(&record).unwrap());
+    }
+    assert!(fragment_buffer.pop().is_err());
+}
+
+/// Every message taken out goes into the handshake cache, so their number is limited too.
+#[test]
+fn test_handshake_messages_are_bounded() {
+    let mut fragment_buffer = FragmentBuffer::new();
+    let mut popped = 0;
+    for message_sequence in 0..1000 {
+        let record = client_hello_fragment(message_sequence, 1, 0, b"x");
+        assert!(fragment_buffer.push(&record).unwrap());
+        popped += usize::from(fragment_buffer.pop().is_ok());
+    }
+    assert_eq!(popped, 32);
 }

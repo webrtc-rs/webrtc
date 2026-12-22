@@ -11,6 +11,11 @@ use tokio::sync::Mutex;
 use crate::cipher_suite::*;
 use crate::handshake::*;
 
+/// Most bytes of messages kept per sender, who is not authenticated yet: the longest message
+/// accepted, and as much again for the rest of the handshake. Per sender, so that a peer cannot
+/// displace our own flights.
+const MAX_CACHED_BYTES_PER_SENDER: usize = 2 * crate::fragment_buffer::MAX_HANDSHAKE_MESSAGE_LENGTH;
+
 #[derive(Clone, Debug)]
 pub(crate) struct HandshakeCacheItem {
     typ: HandshakeType,
@@ -50,10 +55,15 @@ impl HandshakeCache {
     ) -> bool {
         let mut cache = self.cache.lock().await;
 
-        for i in &*cache {
-            if i.message_sequence == message_sequence && i.is_client == is_client {
+        let mut bytes = data.len();
+        for i in cache.iter().filter(|i| i.is_client == is_client) {
+            if i.message_sequence == message_sequence {
                 return false;
             }
+            bytes += i.data.len();
+        }
+        if bytes > MAX_CACHED_BYTES_PER_SENDER {
+            return false;
         }
 
         cache.push(HandshakeCacheItem {

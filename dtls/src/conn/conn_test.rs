@@ -3139,3 +3139,46 @@ async fn test_server_final_flight_resend_is_bounded() -> Result<()> {
     client_task.abort();
     Ok(())
 }
+
+/// Records of the next epoch can arrive before the handshake has made their keys, from a peer
+/// that never does one. Only a few of them are kept.
+#[tokio::test]
+async fn test_early_records_are_bounded() {
+    for (len, max_kept) in [(1, 64), (8000, 128 * 1024 / 8000)] {
+        let (decrypted_tx, _decrypted_rx) = mpsc::channel(1);
+        let (handshake_tx, _handshake_rx) = mpsc::channel(1);
+        let (_handshake_done_tx, handshake_done_rx) = mpsc::channel(1);
+        let (packet_tx, _packet_rx) = mpsc::channel(1);
+        let mut ctx = ConnReaderContext {
+            is_client: false,
+            replay_protection_window: DEFAULT_REPLAY_PROTECTION_WINDOW,
+            replay_detector: vec![],
+            decrypted_tx,
+            encrypted_packets: vec![],
+            fragment_buffer: FragmentBuffer::new(),
+            cache: HandshakeCache::new(),
+            cipher_suite: Arc::new(Mutex::new(None)),
+            remote_epoch: Arc::new(AtomicU16::new(0)),
+            handshake_tx,
+            handshake_done_rx,
+            packet_tx: Arc::new(packet_tx),
+            last_flight: Arc::new(Mutex::new(None)),
+            last_final_flight_resend: None,
+        };
+
+        // Application data, DTLS 1.2, epoch 1.
+        let mut record = vec![23, 254, 253, 0, 1, 0, 0, 0, 0, 0, 1];
+        record.extend_from_slice(&(len as u16).to_be_bytes());
+        record.resize(record.len() + len, 7);
+        for _ in 0..1000 {
+            let (_, alert, err) =
+                DTLSConn::handle_incoming_packet(&mut ctx, record.clone(), true).await;
+            assert!(alert.is_none() && err.is_none());
+        }
+        let kept = ctx.encrypted_packets.len();
+        assert!(
+            (1..=max_kept).contains(&kept),
+            "{kept} records of {len} bytes kept, at most {max_kept} expected"
+        );
+    }
+}
