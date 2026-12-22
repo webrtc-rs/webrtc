@@ -103,13 +103,11 @@ async fn run(case: &str) -> Result<()> {
             20,
         )
         .await;
-    let stats = page.eval("__audio()").await?;
-    ensure!(
-        !sending.is_finished(),
-        "writing failed: {:?}",
-        sending.await
-    );
+    let stats = page.eval("__audio()").await;
+    let ended = sending.is_finished();
     sending.abort();
+    ensure!(!ended, "writing failed: {:?}", sending.await);
+    let stats = stats?;
     received.with_context(|| format!("{stats}"))?;
     let stat = |name: &str| stats[name].as_f64().unwrap_or(0.0);
     ensure!(stat("packetsLost") == 0.0, "lost: {stats}");
@@ -118,7 +116,7 @@ async fn run(case: &str) -> Result<()> {
     ensure!(total >= 48_000.0, "not played: {stats}");
     ensure!(concealed < total / 4.0, "concealed: {stats}");
     peer.pc.close().await?;
-    Ok(())
+    page.check_clean(&[])
 }
 
 chrome_test!(
