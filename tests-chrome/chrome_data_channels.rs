@@ -54,18 +54,21 @@ chrome_test!(chrome_creates_channel, 60, async {
 });
 
 /// A Chrome-created channel, open on both sides.
-pub(crate) async fn chrome_channel(
-    case: &str,
-) -> Result<(
+pub(crate) async fn chrome_channel(case: &str) -> Result<ChromeChannel> {
+    chrome_channel_to(case, Peer::new().await?).await
+}
+
+pub(crate) type ChromeChannel = (
     crate::cdp::Chrome,
     crate::cdp::Page,
     Peer,
     std::sync::Arc<dyn webrtc::data_channel::DataChannel>,
-)> {
+);
+
+pub(crate) async fn chrome_channel_to(case: &str, mut peer: Peer) -> Result<ChromeChannel> {
     let (chrome, page) = browser(case).await?;
     page.eval(&format!("watch(pc.createDataChannel({}))", js(LABEL)))
         .await?;
-    let mut peer = Peer::new().await?;
     let offer = sdp(&page, "offer()").await?;
     let answer = peer.answer(&offer).await?;
     page.eval(&format!("accept({})", js(&answer))).await?;

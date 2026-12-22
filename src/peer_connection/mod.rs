@@ -430,8 +430,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
         // pinned on the setting engine are known before any SDP exists, so they are handed to
         // the driver here and registered eagerly at the first bind — a duplicate pinned ufrag
         // then fails this `build` the way a failed bind does.
-        // A partial pair is completed by the agent and registered from SDP. Remember
-        // either pinned value because it would be reused on an ICE restart. One pinned pair
+        // A partial pair is completed by the agent and registered from SDP. One pinned pair
         // covers both muxes.
         let muxed = self.udp_mux.is_some() || self.tcp_mux.is_some();
         let mux_pinned_credentials = if muxed {
@@ -854,7 +853,6 @@ pub(crate) struct PeerConnectionImpl {
     /// relay-only ICE policy is rejected at `set_configuration` instead of silently gathering
     /// nothing.
     is_muxed: bool,
-    mux_has_pinned_credentials: bool,
 }
 
 pub(crate) struct PeerConnectionRef {
@@ -1132,15 +1130,6 @@ impl PeerConnectionRef {
 }
 
 impl PeerConnectionImpl {
-    fn check_mux_restart(&self) -> Result<()> {
-        if self.mux_has_pinned_credentials {
-            return Err(Error::Other(
-                "a UDP mux ICE restart requires both ICE credentials to rotate (RFC 8445 §9). Leave both credentials unpinned".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
     /// Create a new peer connection with a custom runtime
     #[allow(clippy::too_many_arguments)] // private constructor fanned out from the builder
     async fn new<A: ToSocketAddrs + Send + 'static>(
@@ -1191,7 +1180,6 @@ impl PeerConnectionImpl {
             driver_stopped: Mutex::new(None),
             dedicated_reactor: dedicated_reactor_pool_size > 0,
             is_muxed: udp_mux.is_some(),
-            mux_has_pinned_credentials: mux_pinned_credentials.is_some(),
         };
 
         // Init-result oneshot. `new()` awaits this so that socket wrapping and
@@ -1367,12 +1355,13 @@ impl PeerConnection for PeerConnectionImpl {
     ) -> Result<RTCSessionDescription> {
         // An application can restart either way — `restart_ice()` or the offer option — and both
         // have to reach the socket rebind.
-        if options.as_ref().is_some_and(|options| options.ice_restart) {
-            self.check_mux_restart()?;
+        let ice_restart = options.as_ref().is_some_and(|options| options.ice_restart);
+        let mut core = self.inner.core.lock().await;
+        let offer = core.create_offer(options)?;
+        if ice_restart {
             self.inner.mark_ice_restart_rebind_pending();
         }
-        let mut core = self.inner.core.lock().await;
-        core.create_offer(options)
+        Ok(offer)
     }
 
     async fn create_answer(
@@ -1386,7 +1375,17 @@ impl PeerConnection for PeerConnectionImpl {
     async fn set_local_description(&self, desc: RTCSessionDescription) -> Result<()> {
         {
             let mut core = self.inner.core.lock().await;
+            // A restart that the remote side asks for is one the core makes implicitly, while it
+            // applies the offer. The answer shows it: ICE restarted exactly if its credentials
+            // differ from the ones before (RFC 8445 section 9). For an offer of ours, the restart
+            // is already marked by `restart_ice()`/`create_offer()`.
+            let is_answer = matches!(desc.sdp_type, RTCSdpType::Answer | RTCSdpType::Pranswer);
+            let before = core.local_description().as_ref().and_then(ice_credentials);
             core.set_local_description(self.inner.runtime.now(), desc)?;
+            let after = core.local_description().as_ref().and_then(ice_credentials);
+            if is_answer && before.is_some() && after.is_some() && before != after {
+                self.inner.mark_ice_restart_rebind_pending();
+            }
         }
 
         // Wake the driver with MessageInner::IceGathering. Without this
@@ -1424,37 +1423,19 @@ impl PeerConnection for PeerConnectionImpl {
         let (tcp_passive, remote_restarted);
         {
             let mut core = self.inner.core.lock().await;
-            // An answerer is never told a restart is coming: it just receives a description
-            // carrying new ICE credentials, and the core restarts implicitly while applying it.
-            //
-            // Not the local credentials: they look like the obvious signal, but
-            // `with_ice_credentials` pins them, and the restart is seeded from exactly those.
             let new = ice_credentials(&desc);
             let expects_new = core
                 .remote_description()
                 .and_then(ice_credentials)
                 .is_some_and(|current| new.as_ref().is_some_and(|new| current != *new));
-            // An answer means that the restart, if any, is one we asked for, and was already armed
-            // at `restart_ice()`/`create_offer()`. Arming again here would rebind a working
-            // transport at the *next* negotiation, where the cause is far from the symptom.
-            let is_offer = desc.sdp_type != RTCSdpType::Answer;
-            if expects_new && is_offer {
-                // It has to be refused before the core restarts.
-                self.check_mux_restart()?;
-            }
-
             let before = applied_ice_credentials(&mut core);
             core.set_remote_description(self.inner.runtime.now(), desc.clone())?;
-            // The core accepted the description: a refused one changes nothing. Which of its
-            // sections count was up to the core, so go by the result if it can be seen.
+            // Which of its sections count was up to the core, so go by the result if it can be seen.
             let after = applied_ice_credentials(&mut core);
             remote_restarted = match (&before, &after) {
                 (Some(before), Some(after)) => before != after,
                 _ => expects_new,
             };
-            if remote_restarted && is_offer {
-                self.inner.mark_ice_restart_rebind_pending();
-            }
             tcp_passive = remote_tcp_passive_candidates(&desc, &after.or(new));
         }
         if remote_restarted || !tcp_passive.is_empty() {
@@ -1528,7 +1509,6 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn restart_ice(&self) -> Result<()> {
-        self.check_mux_restart()?;
         {
             let mut core = self.inner.core.lock().await;
             core.restart_ice();
@@ -1952,7 +1932,6 @@ mod tests {
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
                 is_muxed: false,
-                mux_has_pinned_credentials: false,
             };
 
             let _dc = pc.create_data_channel("test", None).await.unwrap();
@@ -1978,7 +1957,6 @@ mod tests {
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
                 is_muxed: false,
-                mux_has_pinned_credentials: false,
             };
             let registration = inner.data_channel_events_tx.lock().await;
             let mut creating = Box::pin(connection.create_data_channel("cancelled", None));

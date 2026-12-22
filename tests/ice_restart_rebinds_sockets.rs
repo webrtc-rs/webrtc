@@ -398,10 +398,9 @@ fn test_ice_restart_beside_a_disabled_section_rebinds() {
 
 /// Static ICE credentials must not blind the detector.
 ///
-/// `with_ice_credentials` pins the local ufrag/pwd, and `stage_ice_restart` seeds a restart from
-/// exactly those — so on a connection configured this way the *local* credentials never change
-/// across a restart. Detecting restarts by watching them would silently do nothing here, which is
-/// the worst shape of failure for this feature: the setting is on, and nothing rebinds.
+/// `with_ice_credentials` pins the local ufrag/pwd of the first generation only. A restart has to
+/// change both (RFC 8445 section 9), and that is what shows the answerer that it restarted. If they
+/// stayed, this would silently do nothing: the setting is on, and nothing rebinds.
 ///
 /// The *answerer* is the peer that pins its credentials, because the answerer is the side whose
 /// restart is detected rather than requested: the offerer arms explicitly in `restart_ice()` and
@@ -470,8 +469,7 @@ async fn ice_restart_rebinds_with_static_local_credentials() -> Result<()> {
 
     let a_ports_before = local_ports(&pc_a).await?;
 
-    // pc_b initiates. pc_a has to *notice* the restart while applying the offer — and its own
-    // local credentials are pinned, so they do not move when it restarts.
+    // pc_b initiates. pc_a has to *notice* the restart, and its pinned credentials are replaced.
     pc_b.restart_ice().await?;
     let restart_offer = pc_b.create_offer(None).await?;
     pc_b.set_local_description(restart_offer).await?;

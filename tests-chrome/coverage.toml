@@ -86,6 +86,7 @@ evidence = "scenario assertions in the named integration function"
 "chrome_data_channels::webrtc_closes_channel" = { id = "api/chrome_data_channels/webrtc_closes_channel", capabilities = [], risk = false }
 "chrome_data_channels::webrtc_creates_channel" = { id = "api/chrome_data_channels/webrtc_creates_channel", capabilities = [], risk = false }
 "chrome_ice_restart::chrome_restarts_ice" = { id = "api/chrome_ice_restart/chrome_restarts_ice", capabilities = [], risk = true }
+"chrome_ice_restart::pinned_credentials_restart" = { id = "api/chrome_ice_restart/pinned_credentials_restart", capabilities = [], risk = true }
 "chrome_ice_restart::webrtc_restarts_ice" = { id = "api/chrome_ice_restart/webrtc_restarts_ice", capabilities = [], risk = true }
 "chrome_media::on_track_exposes_ssrcs_and_codec" = { id = "api/chrome_media/on_track_exposes_ssrcs_and_codec", capabilities = [], risk = false }
 "chrome_media::simulcast_from_chrome" = { id = "api/chrome_media/simulcast_from_chrome", capabilities = [], risk = false }

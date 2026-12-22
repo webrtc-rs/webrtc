@@ -59,7 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries, at each gathering phase, so an ICE restart rotates the mux's routing ufrag as
   RFC 8445 §9 requires; the previous ufrag stays routable for a grace period (30 s by
   default). A fully pinned pair is registered at `build`, so a duplicate pinned ufrag
-  fails `build`. Muxed connections reject ICE restarts when either credential is pinned.
+  fails `build`. An ICE restart replaces pinned credentials as well.
   The mux verifies STUN checks with the crypto provider the application passes to
   `UDPMuxDefault::new`. Socket readiness wakes all waiting senders. `tests/udp_mux.rs` runs two connections on one
   fixed port end to end, including an ICE restart.
@@ -144,6 +144,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([webrtc#1001](https://github.com/webrtc-rs/webrtc/issues/1001)). The credentials of a disabled
   section of an offer could make `with_discard_local_candidates_during_ice_restart` replace working
   sockets, or keep them although ICE restarted. Nor are its ICE-TCP candidates dialed.
+- An ICE restart also replaces credentials set with `SettingEngineBuilder::with_ice_credentials`
+  (RFC 8445 §9), with generated ones or those that the new
+  `SettingEngineBuilder::with_ice_restart_credentials` provides. A connection on a UDP or TCP mux
+  refused to restart with them, going by a guess which section of an offer counts.
 - `SettingEngineBuilder::with_nat_1to1_ips` takes effect again
   ([#985](https://github.com/webrtc-rs/webrtc/issues/985)). With `RTCIceCandidateType::Host`,
   gathered host candidates are advertised at the external IP instead of the private one; with

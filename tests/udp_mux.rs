@@ -12,7 +12,7 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle, UDPMuxDefault};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    RTCPeerConnectionState, RTCSessionDescription,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -800,33 +800,128 @@ fn custom_mux_can_allocate_registration_handles() {
     assert_eq!(registrations.len(), 1);
 }
 
+/// What may be pinned: one half of the credentials, the other, or both.
+const PINNED: [(&str, &str); 3] = [
+    ("pinnedufrag", ""),
+    ("", "pinnedPasswordForTestingOnly"),
+    ("pinnedufrag", "pinnedPasswordForTestingOnly"),
+];
+
+/// The username fragment and the password in `sdp`.
+fn credentials(sdp: &str) -> [String; 2] {
+    ["a=ice-ufrag:", "a=ice-pwd:"].map(|key| {
+        let value = sdp.lines().find_map(|line| line.strip_prefix(key));
+        value.unwrap_or_default().to_owned()
+    })
+}
+
+/// `sdp` with an audio section in front that nobody can accept, which has the credentials `own`.
+/// Only the data channel section is in the BUNDLE group.
+fn with_unsupported_audio(sdp: &str, own: &str) -> String {
+    let at = sdp.find("m=application").expect("a data channel section");
+    let fingerprint = sdp
+        .lines()
+        .find(|line| line.starts_with("a=fingerprint:"))
+        .expect("a fingerprint");
+    format!(
+        "{}m=audio 9 UDP/TLS/RTP/SAVPF 77\r\nc=IN IP4 0.0.0.0\r\na=mid:unsupported\r\n\
+         a=ice-ufrag:{own}\r\na=ice-pwd:{own}{own}{own}{own}{own}{own}\r\n{fingerprint}\r\n\
+         a=setup:actpass\r\na=sendrecv\r\na=rtcp-mux\r\na=rtpmap:77 none/8000\r\n{}",
+        &sdp[..at],
+        &sdp[at..]
+    )
+}
+
+/// `answer` without the section that [`with_unsupported_audio`] added to the offer.
+fn without_unsupported_audio(answer: &str) -> String {
+    let start = answer.find("m=audio 0 ").expect("audio is rejected");
+    let end = answer.find("m=application").expect("data is answered");
+    format!("{}{}", &answer[..start], &answer[end..])
+}
+
+/// The client offers `ice_restart` or not, `change` is applied to the offer on its way. Returns the
+/// answer. The connection works afterwards.
+async fn reoffer(
+    server: &mut TestPeer,
+    client: &mut TestPeer,
+    ice_restart: bool,
+    change: impl Fn(&str) -> String,
+) -> Result<String> {
+    let options = RTCOfferOptions { ice_restart };
+    let offer = client.pc.create_offer(Some(options)).await?;
+    client.pc.set_local_description(offer).await?;
+    if ice_restart {
+        timeout(Duration::from_secs(5), client.gather_rx.recv()).await?;
+    }
+    let offer = client.pc.local_description().await.expect("offer").sdp;
+    let offer = RTCSessionDescription::offer(change(&offer))?;
+    server.pc.set_remote_description(offer).await?;
+    let answer = server.pc.create_answer(None).await?;
+    server.pc.set_local_description(answer).await?;
+    if ice_restart {
+        timeout(Duration::from_secs(5), server.gather_rx.recv()).await?;
+    }
+    let answer = server.pc.local_description().await.expect("answer").sdp;
+    let received = match answer.contains("m=audio") {
+        true => without_unsupported_audio(&answer),
+        false => answer.clone(),
+    };
+    let received = RTCSessionDescription::answer(received)?;
+    client.pc.set_remote_description(received).await?;
+
+    client.dc.as_ref().unwrap().send_text(TEST_MESSAGE).await?;
+    assert_eq!(
+        timeout(Duration::from_secs(10), server.msg_rx.recv())
+            .await?
+            .as_deref(),
+        Some(TEST_MESSAGE),
+        "{answer}"
+    );
+    Ok(answer)
+}
+
+/// Pinned credentials are those of the first generation. A restart replaces both, so that the mux
+/// can tell the generations apart (RFC 8445 section 9).
 #[test]
-fn mux_rejects_local_restarts_with_either_credential_pinned() {
+fn a_local_restart_replaces_pinned_credentials() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
-        for (ufrag, pwd) in [
-            ("pinnedufrag", ""),
-            ("", "pinnedPasswordForTestingOnly"),
-            ("pinnedufrag", "pinnedPasswordForTestingOnly"),
-        ] {
+        for (ufrag, pwd) in PINNED {
             let engine = SettingEngineBuilder::new()
                 .with_ice_credentials(ufrag.into(), pwd.into())
                 .build();
-            let peer = build_peer(Some(&mux), false, true, Some(engine)).await?;
-            assert!(peer.pc.restart_ice().await.is_err());
-            assert!(
-                peer.pc
-                    .create_offer(Some(RTCOfferOptions { ice_restart: true }))
-                    .await
-                    .is_err()
-            );
-            // Neither rejection should leave a restart staged or prevent the initial offer.
-            let offer = peer.pc.create_offer(None).await?;
-            if !ufrag.is_empty() {
-                assert!(offer.sdp.contains(&format!("a=ice-ufrag:{ufrag}")));
+            let mut server = build_peer(Some(&mux), true, false, Some(engine)).await?;
+            let mut client = build_peer(None, false, true, None).await?;
+            exercise_pair(&mut server, &mut client, mux.local_addr()?.port()).await?;
+            let first = credentials(&server.pc.local_description().await.unwrap().sdp);
+            for (value, pin) in first.iter().zip([ufrag, pwd]) {
+                assert!(pin.is_empty() || value == pin, "{value} is not {pin}");
             }
-            peer.pc.close().await?;
+
+            server.pc.restart_ice().await?;
+            let offer = server.pc.create_offer(None).await?;
+            let second = credentials(&offer.sdp);
+            assert!(first[0] != second[0] && first[1] != second[1], "{second:?}");
+            server.pc.set_local_description(offer).await?;
+            timeout(Duration::from_secs(5), server.gather_rx.recv()).await?;
+            let offer = server.pc.local_description().await.unwrap();
+            client.pc.set_remote_description(offer).await?;
+            let answer = client.pc.create_answer(None).await?;
+            client.pc.set_local_description(answer).await?;
+            timeout(Duration::from_secs(5), client.gather_rx.recv()).await?;
+            let answer = client.pc.local_description().await.unwrap();
+            server.pc.set_remote_description(answer).await?;
+
+            client.dc.as_ref().unwrap().send_text(TEST_MESSAGE).await?;
+            assert_eq!(
+                timeout(Duration::from_secs(10), server.msg_rx.recv())
+                    .await?
+                    .as_deref(),
+                Some(TEST_MESSAGE)
+            );
+            server.pc.close().await?;
+            client.pc.close().await?;
         }
         mux.close();
         Ok::<_, anyhow::Error>(())
@@ -834,25 +929,79 @@ fn mux_rejects_local_restarts_with_either_credential_pinned() {
     .unwrap();
 }
 
+/// Also when the remote side restarts, once more after that, and with an unsupported section in
+/// front of the one whose transport is used: only the credentials of the latter matter.
 #[test]
-fn mux_rejects_remote_restart_before_mutating_a_partially_pinned_session() {
+fn a_remote_restart_replaces_pinned_credentials() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
         let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        for (ufrag, pwd) in PINNED {
+            let engine = SettingEngineBuilder::new()
+                .with_ice_credentials(ufrag.into(), pwd.into())
+                .build();
+            let mut server = build_peer(Some(&mux), true, false, Some(engine)).await?;
+            let mut client = build_peer(None, false, true, None).await?;
+            exercise_pair(&mut server, &mut client, mux.local_addr()?.port()).await?;
+            let mut before = credentials(&server.pc.local_description().await.unwrap().sdp);
+
+            let same = |sdp: &str| with_unsupported_audio(sdp, "same");
+            let other = |sdp: &str| with_unsupported_audio(sdp, "other");
+            let disabled = |sdp: &str| same(sdp).replace("m=audio 9 ", "m=audio 0 ");
+            let changes: [(bool, &dyn Fn(&str) -> String); 5] = [
+                (false, &same),
+                // The transport in use restarts, and the unsupported section does not.
+                (true, &same),
+                // The unsupported section changes, and the transport in use does not.
+                (false, &other),
+                (false, &disabled),
+                (true, &disabled),
+            ];
+            for (step, (ice_restart, change)) in changes.into_iter().enumerate() {
+                let answer = reoffer(&mut server, &mut client, ice_restart, change).await?;
+                let at = answer.find("m=application").unwrap();
+                let after = credentials(&answer[at..]);
+                for i in 0..2 {
+                    assert_eq!(before[i] != after[i], ice_restart, "step {step}: {answer}");
+                }
+                before = after;
+            }
+            server.pc.close().await?;
+            client.pc.close().await?;
+        }
+        mux.close();
+        Ok::<_, anyhow::Error>(())
+    })
+    .unwrap();
+}
+
+/// The application provides the credentials for a restart. If they cannot be used, the offer is
+/// refused and the connection goes on.
+#[test]
+fn a_remote_restart_takes_the_credentials_of_the_application() {
+    block_on(async {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let (ufrag, pwd) = PINNED[2];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let engine = SettingEngineBuilder::new()
-            .with_ice_credentials("pinnedufrag".into(), String::new())
+            .with_ice_credentials(ufrag.into(), pwd.into())
+            .with_ice_restart_credentials(move || {
+                match calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) {
+                    0 => (ufrag.into(), "anotherPasswordForTesting".into()),
+                    n => (format!("{ufrag}{n}"), format!("{pwd}{n}")),
+                }
+            })
             .build();
         let mut server = build_peer(Some(&mux), true, false, Some(engine)).await?;
         let mut client = build_peer(None, false, true, None).await?;
         exercise_pair(&mut server, &mut client, mux.local_addr()?.port()).await?;
-        let original = server.pc.remote_description().await.unwrap();
-        let restart = client
-            .pc
-            .create_offer(Some(RTCOfferOptions { ice_restart: true }))
-            .await?;
-        let err = server.pc.set_remote_description(restart).await.unwrap_err();
-        assert!(err.to_string().contains("unpinned"));
-        assert!(server.pc.remote_description().await.unwrap().sdp == original.sdp);
+
+        let options = RTCOfferOptions { ice_restart: true };
+        let offer = client.pc.create_offer(Some(options)).await?;
+        let before = server.pc.remote_description().await.unwrap().sdp;
+        assert!(server.pc.set_remote_description(offer).await.is_err());
+        assert!(server.pc.remote_description().await.unwrap().sdp == before);
         client.dc.as_ref().unwrap().send_text(TEST_MESSAGE).await?;
         assert_eq!(
             timeout(Duration::from_secs(5), server.msg_rx.recv())
@@ -860,6 +1009,14 @@ fn mux_rejects_remote_restart_before_mutating_a_partially_pinned_session() {
                 .as_deref(),
             Some(TEST_MESSAGE)
         );
+
+        for n in 1..=2 {
+            let answer = reoffer(&mut server, &mut client, true, str::to_owned).await?;
+            assert_eq!(
+                credentials(&answer),
+                [format!("{ufrag}{n}"), format!("{pwd}{n}")]
+            );
+        }
         server.pc.close().await?;
         client.pc.close().await?;
         mux.close();
