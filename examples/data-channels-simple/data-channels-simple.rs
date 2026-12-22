@@ -131,78 +131,76 @@ async fn async_main() -> Result<()> {
 
     loop {
         futures::select! {
-            msg = offer_rx.recv().fuse() => {
-                let Some((offer, response_tx)) = msg else { break };
-                info!("Received offer from browser");
+                    msg = offer_rx.recv().fuse() => {
+                        let Some((offer, response_tx)) = msg else { break };
+                        info!("Received offer from browser");
 
-                let (gather_tx, mut gather_rx) = channel::<()>(1);
-                let handler = Arc::new(Handler {
-                    gather_complete_tx: gather_tx,
-                    runtime: runtime.clone(),
-                });
+                        let (gather_tx, mut gather_rx) = channel::<()>(1);
+                        let handler = Arc::new(Handler {
+                            gather_complete_tx: gather_tx,
+                            runtime: runtime.clone(),
+                        });
 
-                let config = RTCConfigurationBuilder::new()
-                    .with_ice_servers(vec![RTCIceServer {
-                        urls: vec!["stun:stun.l.google.com:19302".to_string()],
-                        ..Default::default()
-                    }])
-                    .build();
+                        let config = RTCConfigurationBuilder::new()
+                            .with_ice_servers(vec![RTCIceServer::default()
+        .with_urls(vec!["stun:stun.l.google.com:19302".to_string()])])
+                            .build();
 
-                match PeerConnectionBuilder::new()
-                    .with_configuration(config)
-                    .with_handler(handler)
-                    .with_runtime(runtime.clone())
-                    .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
-                    .build()
-                    .await
-                {
-                    Ok(pc) => {
-                        if let Err(e) = pc.set_remote_description(offer).await {
-                            response_tx.try_send(Err(e.to_string())).ok();
-                            continue;
-                        }
-                        match pc.create_answer(None).await {
-                            Ok(answer) => {
-                                if let Err(e) = pc.set_local_description(answer).await {
+                        match PeerConnectionBuilder::new()
+                            .with_configuration(config)
+                            .with_handler(handler)
+                            .with_runtime(runtime.clone())
+                            .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+                            .build()
+                            .await
+                        {
+                            Ok(pc) => {
+                                if let Err(e) = pc.set_remote_description(offer).await {
                                     response_tx.try_send(Err(e.to_string())).ok();
                                     continue;
                                 }
-                                // Wait for ICE gathering to complete before returning the answer
-                                let _ = timeout(Duration::from_secs(5), gather_rx.recv()).await;
-                                match pc.local_description().await {
-                                    Some(local_desc) => {
-                                        response_tx.try_send(Ok(local_desc)).ok();
+                                match pc.create_answer(None).await {
+                                    Ok(answer) => {
+                                        if let Err(e) = pc.set_local_description(answer).await {
+                                            response_tx.try_send(Err(e.to_string())).ok();
+                                            continue;
+                                        }
+                                        // Wait for ICE gathering to complete before returning the answer
+                                        let _ = timeout(Duration::from_secs(5), gather_rx.recv()).await;
+                                        match pc.local_description().await {
+                                            Some(local_desc) => {
+                                                response_tx.try_send(Ok(local_desc)).ok();
+                                            }
+                                            None => {
+                                                response_tx
+                                                    .try_send(Err("No local description".to_string()))
+                                                    .ok();
+                                                continue;
+                                            }
+                                        }
+                                        let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+                                        peer_connection = Some(pc);
                                     }
-                                    None => {
-                                        response_tx
-                                            .try_send(Err("No local description".to_string()))
-                                            .ok();
-                                        continue;
+                                    Err(e) => {
+                                        response_tx.try_send(Err(e.to_string())).ok();
                                     }
                                 }
-                                let pc: Arc<dyn PeerConnection> = Arc::new(pc);
-                                peer_connection = Some(pc);
                             }
                             Err(e) => {
                                 response_tx.try_send(Err(e.to_string())).ok();
                             }
                         }
                     }
-                    Err(e) => {
-                        response_tx.try_send(Err(e.to_string())).ok();
-                    }
-                }
-            }
 
-            msg = candidate_rx.recv().fuse() => {
-                let Some(candidate) = msg else { break };
-                if let Some(pc) = peer_connection.as_ref() {
-                    if let Err(e) = pc.add_ice_candidate(candidate).await {
-                        error!("Failed to add ICE candidate: {}", e);
+                    msg = candidate_rx.recv().fuse() => {
+                        let Some(candidate) = msg else { break };
+                        if let Some(pc) = peer_connection.as_ref() {
+                            if let Err(e) = pc.add_ice_candidate(candidate).await {
+                                error!("Failed to add ICE candidate: {}", e);
+                            }
+                        }
                     }
                 }
-            }
-        }
     }
 
     Ok(())

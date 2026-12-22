@@ -168,10 +168,11 @@ fn test_ice_restart_after_turn_credential_rotation_keeps_relay() {
         let server_addr: SocketAddr = turn_addr.parse().expect("WEBRTC_TURN_SERVER=host:port");
         let (proxy_addr, wire) = spawn_stun_counting_proxy(server_addr);
         let turn_url = format!("turn:{proxy_addr}?transport=udp");
-        let server = |user: &str, pass: &str| RTCIceServer {
-            urls: vec![turn_url.clone()],
-            username: user.to_owned(),
-            credential: pass.to_owned(),
+        let server = |user: &str, pass: &str| {
+            RTCIceServer::default()
+                .with_urls(vec![turn_url.clone()])
+                .with_username(user.to_owned())
+                .with_credential(pass.to_owned())
         };
 
         let mut media_engine = MediaEngine::default();

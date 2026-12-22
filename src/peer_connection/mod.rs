@@ -35,10 +35,8 @@
 //! let pc = PeerConnectionBuilder::new()
 //!     .with_configuration(
 //!         RTCConfigurationBuilder::default()
-//!             .with_ice_servers(vec![RTCIceServer {
-//!                 urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-//!                 ..Default::default()
-//!             }])
+//!             .with_ice_servers(vec![RTCIceServer::default()
+//!                 .with_urls(vec!["stun:stun.l.google.com:19302".to_owned()])])
 //!             .build(),
 //!     )
 //!     .with_handler(Arc::new(MyHandler))
@@ -2534,12 +2532,8 @@ mod relayed_close_tests {
                         .lock()
                         .unwrap()
                         .push((from, ControlDatagram::classify(&buf[..n])));
-                    let transport = TransportContext {
-                        local_addr: serving.addr,
-                        peer_addr: from,
-                        ecn: None,
-                        transport_protocol: TransportProtocol::UDP,
-                    };
+                    let transport =
+                        TransportContext::new(serving.addr, from, TransportProtocol::UDP);
                     let now = serving.runtime.now();
                     let _ =
                         serving
@@ -2706,11 +2700,12 @@ mod relayed_close_tests {
         let observed = Arc::new(Observed::default());
         *observed.runtime.lock().unwrap() = Some(Arc::clone(runtime));
         let configuration = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![turn.url()],
-                username: "user".into(),
-                credential: PASSWORD.into(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![turn.url()])
+                    .with_username("user".into())
+                    .with_credential(PASSWORD.into()),
+            ])
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
             .build();
         let setting_engine = SettingEngineBuilder::new()

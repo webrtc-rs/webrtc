@@ -94,9 +94,7 @@ chrome_test!(simulcast_from_chrome, 90, async {
         "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
     ] {
         media.register_header_extension(
-            RTCRtpHeaderExtensionCapability {
-                uri: uri.to_owned(),
-            },
+            RTCRtpHeaderExtensionCapability::default().with_uri(uri.to_owned()),
             RtpCodecKind::Video,
             None,
         )?;

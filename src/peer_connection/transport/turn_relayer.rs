@@ -361,11 +361,11 @@ impl RTCTurnRelayer {
                 return Ok(None);
             }
         };
-        let key = FiveTuple {
-            local_addr: four_tuple.local_addr,
-            peer_addr: four_tuple.peer_addr,
-            transport_protocol: TransportProtocol::TCP,
-        };
+        let key = FiveTuple::new(
+            four_tuple.local_addr,
+            four_tuple.peer_addr,
+            TransportProtocol::TCP,
+        );
         if self.clients.contains_key(&key) {
             warn!(
                 "TCP connection {:?} to {} collides with an existing TURN client",
@@ -382,22 +382,19 @@ impl RTCTurnRelayer {
         // Everything from here on is a way out of this function, and the pending entry is
         // already gone: an early `?` would leave gathering waiting for a candidate that is
         // never coming. Each failure settles it first.
-        let mut client = match TurnClient::new(
-            TurnClientConfig {
-                stun_serv_addr: four_tuple.peer_addr.to_string(),
-                turn_serv_addr: four_tuple.peer_addr.to_string(),
-                local_addr: four_tuple.local_addr,
-                // The connection is TCP; rtc-turn still asks for a UDP relay (RFC 8656 §7.1).
-                transport_protocol: TransportProtocol::TCP,
-                username: pending.username,
-                password: pending.password,
-                realm: String::new(),
-                software: String::new(),
-                rto_in_ms: 0,
-                allocation_refresh_interval_cap: self.allocation_refresh_interval_cap,
-            },
-            Arc::clone(&self.crypto_provider),
-        ) {
+        let mut config = TurnClientConfig::default()
+            .with_stun_serv_addr(four_tuple.peer_addr.to_string())
+            .with_turn_serv_addr(four_tuple.peer_addr.to_string())
+            .with_local_addr(four_tuple.local_addr)
+            // The connection is TCP; rtc-turn still asks for a UDP relay (RFC 8656 §7.1).
+            .with_transport_protocol(TransportProtocol::TCP)
+            .with_username(pending.username)
+            .with_password(pending.password)
+            .with_realm(String::new())
+            .with_software(String::new())
+            .with_rto_in_ms(0);
+        config.allocation_refresh_interval_cap = self.allocation_refresh_interval_cap;
+        let mut client = match TurnClient::new(config, Arc::clone(&self.crypto_provider)) {
             Ok(client) => client,
             Err(err) => {
                 warn!(
@@ -797,34 +794,28 @@ impl RTCTurnRelayer {
                     continue;
                 };
 
-                let key = FiveTuple {
-                    transport_protocol: TransportProtocol::UDP,
-                    local_addr,
-                    peer_addr,
-                };
+                let key = FiveTuple::new(local_addr, peer_addr, TransportProtocol::UDP);
                 if self.clients.contains_key(&key) {
                     continue;
                 }
 
-                let client = TurnClient::new(
-                    TurnClientConfig {
-                        stun_serv_addr: peer_addr.to_string(),
-                        turn_serv_addr: peer_addr.to_string(),
-                        local_addr,
-                        transport_protocol: TransportProtocol::UDP,
-                        username: url.username.clone(),
-                        password: url.password.clone(),
-                        realm: String::new(),
-                        software: String::new(),
-                        rto_in_ms: 0,
-                        allocation_refresh_interval_cap: self.allocation_refresh_interval_cap,
+                let mut config = TurnClientConfig::default()
+                    .with_stun_serv_addr(peer_addr.to_string())
+                    .with_turn_serv_addr(peer_addr.to_string())
+                    .with_local_addr(local_addr)
+                    .with_transport_protocol(TransportProtocol::UDP)
+                    .with_username(url.username.clone())
+                    .with_password(url.password.clone())
+                    .with_realm(String::new())
+                    .with_software(String::new())
+                    .with_rto_in_ms(0);
+                config.allocation_refresh_interval_cap = self.allocation_refresh_interval_cap;
+                let client = TurnClient::new(config, Arc::clone(&self.crypto_provider)).and_then(
+                    |mut client| {
+                        let allocate_tid = client.allocate(self.runtime.now())?;
+                        Ok((client, allocate_tid))
                     },
-                    Arc::clone(&self.crypto_provider),
-                )
-                .and_then(|mut client| {
-                    let allocate_tid = client.allocate(self.runtime.now())?;
-                    Ok((client, allocate_tid))
-                });
+                );
                 let (client, allocate_tid) = match client {
                     Ok(started) => started,
                     Err(err) => {
@@ -945,20 +936,19 @@ impl RTCTurnRelayer {
                 SocketAddr::from(([0; 8], 9))
             }
         });
-        let candidate = CandidateRelayConfig {
-            base_config: CandidateConfig {
-                network: "udp".to_owned(),
-                address: relay_addr.ip().to_string(),
-                port: relay_addr.port(),
-                component: 1,
-                priority,
-                ..Default::default()
-            },
-            rel_addr: related.ip().to_string(),
-            rel_port: related.port(),
-            url: Some(url.to_owned()),
-        }
-        .new_candidate_relay()?;
+        let candidate = CandidateRelayConfig::default()
+            .with_base_config(
+                CandidateConfig::default()
+                    .with_network("udp".to_owned())
+                    .with_address(relay_addr.ip().to_string())
+                    .with_port(relay_addr.port())
+                    .with_component(1)
+                    .with_priority(priority),
+            )
+            .with_rel_addr(related.ip().to_string())
+            .with_rel_port(related.port())
+            .with_url(url.to_owned())
+            .new_candidate_relay()?;
 
         let mut candidate_init = RTCIceCandidate::from(&candidate).to_json()?;
         candidate_init.url = Some(url.to_owned());
@@ -1138,10 +1128,8 @@ impl RTCTurnRelayer {
                     .retain(|(addr, _), _| *addr != relay_addr);
             }
             if key.transport_protocol == TransportProtocol::TCP {
-                self.released_tcp.push(FourTuple {
-                    local_addr: key.local_addr,
-                    peer_addr: key.peer_addr,
-                });
+                self.released_tcp
+                    .push(FourTuple::new(key.local_addr, key.peer_addr));
             }
         }
     }
@@ -1440,7 +1428,9 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                             );
                             allocation_outcome = Some(match err {
                                 Error::ErrTurnAllocateRejected { code, reason } => (
-                                    RTCIceCandidateErrorCause::AllocationRejected(ErrorCode(code)),
+                                    RTCIceCandidateErrorCause::AllocationRejected(ErrorCode::new(
+                                        code,
+                                    )),
                                     Some(reason),
                                 ),
                                 _ => (RTCIceCandidateErrorCause::Internal, None),
@@ -1466,16 +1456,15 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 relay: relay_addr, ..
                             } = managed_client.allocation
                             {
-                                read_msgs.push(TaggedBytesMut {
-                                    now: self.runtime.now(),
-                                    transport: TransportContext {
-                                        local_addr: relay_addr,
+                                read_msgs.push(TaggedBytesMut::new(
+                                    self.runtime.now(),
+                                    TransportContext::new(
+                                        relay_addr,
                                         peer_addr,
-                                        ecn: None,
-                                        transport_protocol: TransportProtocol::UDP,
-                                    },
-                                    message: data,
-                                });
+                                        TransportProtocol::UDP,
+                                    ),
+                                    data,
+                                ));
                             }
                         }
                         TurnEvent::TransactionTimeout(tid) => {
@@ -1590,26 +1579,22 @@ pub(crate) mod tests {
                 rtc::stun::message::METHOD_BINDING,
                 CLASS_SUCCESS_RESPONSE,
             )),
-            Box::new(XorMappedAddress {
-                ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
-                port: 51234,
-            }),
+            Box::new(
+                XorMappedAddress::default()
+                    .with_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)))
+                    .with_port(51234),
+            ),
         ])
         .expect("failed to build Binding success response");
         msg
     }
 
     fn tagged(local_addr: SocketAddr, peer_addr: SocketAddr, raw: &[u8]) -> TaggedBytesMut {
-        TaggedBytesMut {
-            now: Instant::now(), // Exemption: usage in #test code
-            transport: TransportContext {
-                local_addr,
-                peer_addr,
-                ecn: None,
-                transport_protocol: TransportProtocol::UDP,
-            },
-            message: BytesMut::from(raw),
-        }
+        TaggedBytesMut::new(
+            Instant::now(), // Exemption: usage in #test code
+            TransportContext::new(local_addr, peer_addr, TransportProtocol::UDP),
+            BytesMut::from(raw),
+        )
     }
 
     fn build_turn_allocate_unauthorized(transaction_id: TransactionId) -> StunMessage {
@@ -1635,11 +1620,12 @@ pub(crate) mod tests {
             let turn_peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", turn_peer_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", turn_peer_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -1657,16 +1643,15 @@ pub(crate) mod tests {
                 .expect("decode initial Allocate request");
 
             let response = build_turn_allocate_unauthorized(initial_request_msg.transaction_id);
-            let msg = TaggedBytesMut {
-                now: Instant::now(), // Exemption: usage in #test code
-                transport: TransportContext {
+            let msg = TaggedBytesMut::new(
+                Instant::now(), // Exemption: usage in #test code
+                TransportContext::new(
                     local_addr,
-                    peer_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 3478),
-                    ecn: None,
-                    transport_protocol: TransportProtocol::UDP,
-                },
-                message: BytesMut::from(&response.raw[..]),
-            };
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 3478),
+                    TransportProtocol::UDP,
+                ),
+                BytesMut::from(&response.raw[..]),
+            );
 
             assert!(
                 relayer.is_turn_message(&msg),
@@ -1698,11 +1683,12 @@ pub(crate) mod tests {
             let shared_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", shared_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", shared_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -1731,11 +1717,12 @@ pub(crate) mod tests {
             let shared_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", shared_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", shared_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -1769,11 +1756,12 @@ pub(crate) mod tests {
             let shared_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", shared_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", shared_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -1813,11 +1801,12 @@ pub(crate) mod tests {
             let shared_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", shared_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", shared_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -1855,10 +1844,11 @@ pub(crate) mod tests {
             let local_addr: SocketAddr = "127.0.0.1:50000".parse().unwrap();
             let server_addr: SocketAddr = "127.0.0.1:3478".parse().unwrap();
             let relay_addr: SocketAddr = "127.0.0.1:60000".parse().unwrap();
-            let server = |username: &str, password: &str| RTCIceServer {
-                urls: vec![format!("turn:{server_addr}?transport=udp")],
-                username: username.into(),
-                credential: password.into(),
+            let server = |username: &str, password: &str| {
+                RTCIceServer::default()
+                    .with_urls(vec![format!("turn:{server_addr}?transport=udp")])
+                    .with_username(username.into())
+                    .with_credential(password.into())
             };
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
@@ -1886,15 +1876,17 @@ pub(crate) mod tests {
                 .build(&[
                     Box::new(authenticated.transaction_id),
                     Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
-                    Box::new(RelayedAddress {
-                        ip: relay_addr.ip(),
-                        port: relay_addr.port(),
-                    }),
-                    Box::new(XorMappedAddress {
-                        ip: local_addr.ip(),
-                        port: local_addr.port(),
-                    }),
-                    Box::new(Lifetime(Duration::from_secs(600))),
+                    Box::new(
+                        RelayedAddress::default()
+                            .with_ip(relay_addr.ip())
+                            .with_port(relay_addr.port()),
+                    ),
+                    Box::new(
+                        XorMappedAddress::default()
+                            .with_ip(local_addr.ip())
+                            .with_port(local_addr.port()),
+                    ),
+                    Box::new(Lifetime::new(Duration::from_secs(600))),
                     Box::new(
                         MessageIntegrity::new_long_term_integrity_with_provider(
                             "original".to_owned(),
@@ -2014,15 +2006,12 @@ pub(crate) mod tests {
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
                 vec![
-                    RTCIceServer {
-                        urls: vec!["turn:127.0.0.1:3479?transport=udp".to_owned()],
-                        ..Default::default()
-                    },
-                    RTCIceServer {
-                        urls: vec![format!("turn:{}?transport=udp", valid_addr)],
-                        username: "user".to_owned(),
-                        credential: "pass".to_owned(),
-                    },
+                    RTCIceServer::default()
+                        .with_urls(vec!["turn:127.0.0.1:3479?transport=udp".to_owned()]),
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", valid_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
                 ],
                 RTCIceTransportPolicy::Relay,
                 None,
@@ -2055,16 +2044,14 @@ pub(crate) mod tests {
         let mut relayer = RTCTurnRelayer::new(
             vec![local_addr],
             vec![
-                RTCIceServer {
-                    urls: vec!["turn:blackhole.test:3478?transport=udp".to_owned()],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                },
-                RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", valid_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                },
+                RTCIceServer::default()
+                    .with_urls(vec!["turn:blackhole.test:3478?transport=udp".to_owned()])
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
+                RTCIceServer::default()
+                    .with_urls(vec![format!("turn:{}?transport=udp", valid_addr)])
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
             ],
             RTCIceTransportPolicy::Relay,
             None,
@@ -2110,11 +2097,12 @@ pub(crate) mod tests {
             let turn_server_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478);
             let mut relayer = RTCTurnRelayer::new(
                 vec![local_addr],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=udp", turn_server_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=udp", turn_server_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -2183,10 +2171,11 @@ pub(crate) mod tests {
                     )
                     .unwrap(),
                 ),
-                Box::new(XorMappedAddress {
-                    ip: "192.0.2.88".parse().unwrap(),
-                    port: 47888,
-                }),
+                Box::new(
+                    XorMappedAddress::default()
+                        .with_ip("192.0.2.88".parse().unwrap())
+                        .with_port(47888),
+                ),
             ])
             .unwrap();
         assert!(allocate_mapping(&response.raw).is_none());
@@ -2208,11 +2197,12 @@ pub(crate) mod tests {
         let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
         RTCTurnRelayer::new(
             vec![local_addr],
-            vec![RTCIceServer {
-                urls: vec![url.to_owned()],
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            }],
+            vec![
+                RTCIceServer::default()
+                    .with_urls(vec![url.to_owned()])
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
+            ],
             RTCIceTransportPolicy::Relay,
             None,
             crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -2226,10 +2216,10 @@ pub(crate) mod tests {
 
     /// What the host's TCP connection looks like: the kernel's source port, the server.
     fn tcp_tuple() -> FourTuple {
-        FourTuple {
-            local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001),
-            peer_addr: turn_server(),
-        }
+        FourTuple::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001),
+            turn_server(),
+        )
     }
 
     fn events(relayer: &mut RTCTurnRelayer) -> Vec<RTCTurnRelayEventOut> {
@@ -2241,14 +2231,15 @@ pub(crate) mod tests {
     fn relay_transport_is_derived_once_from_the_url() {
         let mut relayer = RTCTurnRelayer::new(
             vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)],
-            vec![RTCIceServer {
-                urls: vec![
-                    "turn:h:3478".to_owned(),
-                    "turn:h:3478?transport=tcp".to_owned(),
-                ],
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            }],
+            vec![
+                RTCIceServer::default()
+                    .with_urls(vec![
+                        "turn:h:3478".to_owned(),
+                        "turn:h:3478?transport=tcp".to_owned(),
+                    ])
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
+            ],
             RTCIceTransportPolicy::Relay,
             None,
             crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -2444,11 +2435,12 @@ pub(crate) mod tests {
                 .build(&[
                     Box::new(request.transaction_id),
                     Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
-                    Box::new(RelayedAddress {
-                        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                        port: 60000,
-                    }),
-                    Box::new(Lifetime(Duration::from_secs(600))),
+                    Box::new(
+                        RelayedAddress::default()
+                            .with_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                            .with_port(60000),
+                    ),
+                    Box::new(Lifetime::new(Duration::from_secs(600))),
                     Box::new(
                         MessageIntegrity::new_long_term_integrity_with_provider(
                             "user".to_owned(),
@@ -2464,11 +2456,11 @@ pub(crate) mod tests {
             while relayer.poll_event().is_some() {}
             assert_eq!(relayer.relay_addrs.len(), 1, "the allocation is live");
 
-            let key = FiveTuple {
-                local_addr: tcp_tuple().local_addr,
-                peer_addr: tcp_tuple().peer_addr,
-                transport_protocol: TransportProtocol::TCP,
-            };
+            let key = FiveTuple::new(
+                tcp_tuple().local_addr,
+                tcp_tuple().peer_addr,
+                TransportProtocol::TCP,
+            );
             relayer
                 .handle_event(RTCTurnRelayEventIn::StreamClosed(key))
                 .unwrap();
@@ -2528,10 +2520,10 @@ pub(crate) mod tests {
 
             // A connection whose ends disagree on address family: the client's own
             // constructor resolves the server for the local family and refuses this.
-            let mismatched = FourTuple {
-                local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001),
-                peer_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3478),
-            };
+            let mismatched = FourTuple::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40001),
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3478),
+            );
             assert!(
                 relayer.on_tcp_connected(id, Ok(mismatched)).is_err(),
                 "the caller hears that this connection came to nothing"
@@ -2553,11 +2545,12 @@ pub(crate) mod tests {
         futures::executor::block_on(async {
             let mut relayer = RTCTurnRelayer::new(
                 vec![],
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=tcp", turn_server())],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=tcp", turn_server())])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::Relay,
                 None,
                 crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -2903,10 +2896,10 @@ pub(crate) mod tests {
         );
         let tuples = [
             tcp_tuple(),
-            FourTuple {
-                local_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002),
-                peer_addr: turn_server(),
-            },
+            FourTuple::new(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 40002),
+                turn_server(),
+            ),
         ];
         for ((id, _), tuple) in connects.into_iter().zip(tuples) {
             assert_eq!(
@@ -2927,11 +2920,12 @@ pub(crate) mod tests {
             let udp_url = format!("turn:{}?transport=udp", turn_server());
             let tcp_url = format!("turn:{}?transport=tcp", turn_server());
             let servers = |credential: &str| {
-                vec![RTCIceServer {
-                    urls: vec![udp_url.clone(), tcp_url.clone()],
-                    username: "user".to_owned(),
-                    credential: credential.to_owned(),
-                }]
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![udp_url.clone(), tcp_url.clone()])
+                        .with_username("user".to_owned())
+                        .with_credential(credential.to_owned()),
+                ]
             };
             let local_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000);
             let mut relayer = RTCTurnRelayer::new(
@@ -2970,11 +2964,10 @@ pub(crate) mod tests {
                         rtc::stun::message::METHOD_ALLOCATE,
                         CLASS_SUCCESS_RESPONSE,
                     )),
-                    Box::new(rtc::turn::proto::relayaddr::RelayedAddress {
-                        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                        port: 49999,
-                    }),
-                    Box::new(rtc::turn::proto::lifetime::Lifetime(
+                    Box::new(rtc::turn::proto::relayaddr::RelayedAddress::default()
+.with_ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+.with_port(49999)),
+                    Box::new(rtc::turn::proto::lifetime::Lifetime::new(
                         std::time::Duration::from_secs(600),
                     )),
                     // A TURN client only accepts a response signed with its own credentials.
@@ -3081,11 +3074,12 @@ pub(crate) mod tests {
     fn turn_relayer_with(local_addrs: Vec<SocketAddr>, urls: &[&str]) -> RTCTurnRelayer {
         RTCTurnRelayer::new(
             local_addrs,
-            vec![RTCIceServer {
-                urls: urls.iter().map(|url| (*url).to_owned()).collect(),
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            }],
+            vec![
+                RTCIceServer::default()
+                    .with_urls(urls.iter().map(|url| (*url).to_owned()).collect())
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
+            ],
             RTCIceTransportPolicy::Relay,
             None,
             crate::runtime::default_runtime().expect("test requires a runtime feature"),
@@ -3136,10 +3130,11 @@ pub(crate) mod tests {
                 rtc::stun::message::METHOD_ALLOCATE,
                 CLASS_ERROR_RESPONSE,
             )),
-            Box::new(rtc::stun::error_code::ErrorCodeAttribute {
-                code: rtc::stun::error_code::ErrorCode(code),
-                reason: b"rejected".to_vec(),
-            }),
+            Box::new(
+                rtc::stun::error_code::ErrorCodeAttribute::default()
+                    .with_code(rtc::stun::error_code::ErrorCode::new(code))
+                    .with_reason(b"rejected".to_vec()),
+            ),
         ];
         if signed {
             return build_signed(setters);
@@ -3159,12 +3154,13 @@ pub(crate) mod tests {
             )),
         ];
         if let Some(relayed) = relayed {
-            setters.push(Box::new(rtc::turn::proto::relayaddr::RelayedAddress {
-                ip: relayed.ip(),
-                port: relayed.port(),
-            }));
+            setters.push(Box::new(
+                rtc::turn::proto::relayaddr::RelayedAddress::default()
+                    .with_ip(relayed.ip())
+                    .with_port(relayed.port()),
+            ));
         }
-        setters.push(Box::new(rtc::turn::proto::lifetime::Lifetime(
+        setters.push(Box::new(rtc::turn::proto::lifetime::Lifetime::new(
             Duration::from_secs(600),
         )));
         build_signed(setters)
@@ -3184,29 +3180,23 @@ pub(crate) mod tests {
     }
 
     fn reply_on(transport: TransportContext, raw: &[u8]) -> TaggedBytesMut {
-        TaggedBytesMut {
-            now: Instant::now(), // Exemption: usage in #test code
+        TaggedBytesMut::new(
+            Instant::now(), // Exemption: usage in #test code
             transport,
-            message: BytesMut::from(raw),
-        }
+            BytesMut::from(raw),
+        )
     }
 
     fn udp_transport(local_addr: SocketAddr) -> TransportContext {
-        TransportContext {
-            local_addr,
-            peer_addr: turn_server(),
-            ecn: None,
-            transport_protocol: TransportProtocol::UDP,
-        }
+        TransportContext::new(local_addr, turn_server(), TransportProtocol::UDP)
     }
 
     fn tcp_transport() -> TransportContext {
-        TransportContext {
-            local_addr: tcp_tuple().local_addr,
-            peer_addr: tcp_tuple().peer_addr,
-            ecn: None,
-            transport_protocol: TransportProtocol::TCP,
-        }
+        TransportContext::new(
+            tcp_tuple().local_addr,
+            tcp_tuple().peer_addr,
+            TransportProtocol::TCP,
+        )
     }
 
     fn tcp_key() -> FiveTuple {
@@ -3378,10 +3368,10 @@ pub(crate) mod tests {
         let mut relayer = tcp_relayer(&tcp_url());
         gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
         let id = connect_id(&mut relayer);
-        let mismatched = FourTuple {
-            local_addr: tcp_tuple().local_addr,
-            peer_addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3478),
-        };
+        let mismatched = FourTuple::new(
+            tcp_tuple().local_addr,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3478),
+        );
         assert!(relayer.on_tcp_connected(id, Ok(mismatched)).is_err());
         events(&mut relayer)
     }
@@ -3555,7 +3545,7 @@ pub(crate) mod tests {
         assert_eq!(
             error.cause(),
             Some(RTCIceCandidateErrorCause::AllocationRejected(
-                rtc::stun::error_code::ErrorCode(486)
+                rtc::stun::error_code::ErrorCode::new(486)
             ))
         );
         assert_eq!(error.error_code, 486);
@@ -3577,17 +3567,18 @@ pub(crate) mod tests {
                 rtc::stun::message::METHOD_ALLOCATE,
                 CLASS_ERROR_RESPONSE,
             )),
-            Box::new(rtc::stun::error_code::ErrorCodeAttribute {
-                code: rtc::stun::error_code::ErrorCode(486),
-                reason: Vec::new(),
-            }),
+            Box::new(
+                rtc::stun::error_code::ErrorCodeAttribute::default()
+                    .with_code(rtc::stun::error_code::ErrorCode::new(486)),
+            ),
         ]);
         relayer
             .handle_read(reply_on(transport, &rejection.raw))
             .unwrap();
         let error = only_candidate_error(&events(&mut relayer));
-        let cause =
-            RTCIceCandidateErrorCause::AllocationRejected(rtc::stun::error_code::ErrorCode(486));
+        let cause = RTCIceCandidateErrorCause::AllocationRejected(
+            rtc::stun::error_code::ErrorCode::new(486),
+        );
         assert_eq!(error.cause(), Some(cause));
         assert_eq!(error.error_text, cause.error_text());
     }
@@ -3613,7 +3604,7 @@ pub(crate) mod tests {
         assert_eq!(
             error.cause(),
             Some(RTCIceCandidateErrorCause::AllocationRejected(
-                rtc::stun::error_code::ErrorCode(403)
+                rtc::stun::error_code::ErrorCode::new(403)
             ))
         );
         assert_eq!(

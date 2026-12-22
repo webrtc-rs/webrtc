@@ -79,11 +79,12 @@ impl PeerConnectionEventHandler for Handler {
 
 fn relay_only(url: String, username: &str, credential: &str) -> RTCConfigurationBuilder {
     RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec![url],
-            username: username.to_owned(),
-            credential: credential.to_owned(),
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default()
+                .with_urls(vec![url])
+                .with_username(username.to_owned())
+                .with_credential(credential.to_owned()),
+        ])
         .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
 }
 

@@ -348,34 +348,31 @@ async fn async_main() -> Result<()> {
     let video_writer: Arc<std::sync::Mutex<Option<IVFWriter<File>>>> =
         Arc::new(std::sync::Mutex::new(Some(IVFWriter::new(
             File::create(&cli.video)?,
-            &IVFFileHeader {
-                signature: *b"DKIF",
-                version: 0,
-                header_size: 32,
-                four_cc: *b"VP80",
-                width: 640,
-                height: 480,
-                timebase_denominator: 30,
-                timebase_numerator: 1,
-                num_frames: 900,
-                unused: 0,
-            },
+            &IVFFileHeader::default()
+                .with_signature(*b"DKIF")
+                .with_version(0)
+                .with_header_size(32)
+                .with_four_cc(*b"VP80")
+                .with_width(640)
+                .with_height(480)
+                .with_timebase_denominator(30)
+                .with_timebase_numerator(1)
+                .with_num_frames(900)
+                .with_unused(0),
         )?)));
 
     // Create a MediaEngine object to configure the supported codec
     let mut media_engine = MediaEngine::default();
 
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 96,
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_VP8.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0),
+            )
+            .with_payload_type(96),
         RtpCodecKind::Video,
     )?;
 
@@ -383,16 +380,15 @@ async fn async_main() -> Result<()> {
     // the offer's `a=rtpmap:49 flexfec-03/90000` to be answered — and if it is not, everything
     // still runs and nothing is ever recovered.
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_FLEX_FEC03.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "repair-window=10000000".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: FLEX_FEC_PAYLOAD_TYPE,
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_FLEX_FEC03.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("repair-window=10000000".to_owned()),
+            )
+            .with_payload_type(FLEX_FEC_PAYLOAD_TYPE),
         RtpCodecKind::Video,
     )?;
 
@@ -408,10 +404,9 @@ async fn async_main() -> Result<()> {
     let registry = register_default_interceptors(registry, &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let (done_tx, mut done_rx) = channel::<()>(1);
@@ -443,10 +438,10 @@ async fn async_main() -> Result<()> {
     peer_connection
         .add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                ..Default::default()
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly),
+            ),
         )
         .await?;
 

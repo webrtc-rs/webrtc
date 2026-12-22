@@ -563,18 +563,15 @@ mod tests {
             "current".to_owned(),
             "current".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(1234),
-                    ..Default::default()
-                },
-                codec: RTCRtpCodec {
-                    mime_type: "video/VP8".to_owned(),
-                    clock_rate: 90000,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(1234))
+                    .with_codec(
+                        RTCRtpCodec::default()
+                            .with_mime_type("video/VP8".to_owned())
+                            .with_clock_rate(90000),
+                    ),
+            ],
         );
         let id: RTCRtpTransceiverId = core
             .add_track(track.clone())

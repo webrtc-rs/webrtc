@@ -73,10 +73,9 @@ impl PeerConnectionEventHandler for TestHandler {
 
                     futures::select! {
                         _ = timeout.fuse() =>{
-                            result = trace_remote.write_rtcp(vec![Box::new(PictureLossIndication{
-                                    sender_ssrc: 0,
-                                    media_ssrc,
-                            })]).await;
+                            result = trace_remote.write_rtcp(vec![Box::new(PictureLossIndication::default()
+.with_sender_ssrc(0)
+.with_media_ssrc(media_ssrc))]).await;
                         }
                     };
                 }
@@ -185,29 +184,23 @@ async fn async_main() -> anyhow::Result<()> {
     // Create a MediaEngine object to configure the supported codec
     let mut media_engine = MediaEngine::default();
 
-    let audio_codec = RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48000,
-            channels: 2,
-            sdp_fmtp_line: "".to_owned(),
-            rtcp_feedback: vec![],
-        },
-        payload_type: 120,
-        ..Default::default()
-    };
+    let audio_codec = RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                .with_clock_rate(48000)
+                .with_channels(2),
+        )
+        .with_payload_type(120);
 
-    let video_codec = RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_VP8.to_owned(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "".to_owned(),
-            rtcp_feedback: vec![],
-        },
-        payload_type: 96,
-        ..Default::default()
-    };
+    let video_codec = RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_VP8.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0),
+        )
+        .with_payload_type(96);
 
     // Setup the codecs you want to use.
     if audio {
@@ -226,10 +219,9 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Create RTC peer connection configuration
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let (done_tx, mut done_rx) = channel::<()>(1);
@@ -274,14 +266,13 @@ async fn async_main() -> anyhow::Result<()> {
                 format!("webrtc-rs-track-id-{}", kind),
                 format!("webrtc-rs-track-label-{}", kind),
                 kind,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(rand::random::<u32>()),
-                        ..Default::default()
-                    },
-                    codec: codec.rtp_codec.clone(),
-                    ..Default::default()
-                }],
+                vec![
+                    RTCRtpEncodingParameters::default()
+                        .with_rtp_coding_parameters(
+                            RTCRtpCodingParameters::default().with_ssrc(rand::random::<u32>()),
+                        )
+                        .with_codec(codec.rtp_codec.clone()),
+                ],
             )));
 
         // Add this newly created track to the PeerConnection

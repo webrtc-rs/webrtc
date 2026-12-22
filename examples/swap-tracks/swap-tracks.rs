@@ -127,10 +127,11 @@ impl PeerConnectionEventHandler for SwapTracksHandler {
                                     continue;
                                 }
                                 if pli_track
-                                    .write_rtcp(vec![Box::new(PictureLossIndication {
-                                        sender_ssrc: 0,
-                                        media_ssrc,
-                                    })])
+                                    .write_rtcp(vec![Box::new(
+                                        PictureLossIndication::default()
+                                            .with_sender_ssrc(0)
+                                            .with_media_ssrc(media_ssrc),
+                                    )])
                                     .await
                                     .is_err()
                                 {
@@ -164,10 +165,11 @@ impl PeerConnectionEventHandler for SwapTracksHandler {
                             };
                             if let Some((ssrc, track_ref)) = ssrc_and_track {
                                 let _ = track_ref
-                                    .write_rtcp(vec![Box::new(PictureLossIndication {
-                                        sender_ssrc: 0,
-                                        media_ssrc: ssrc,
-                                    })])
+                                    .write_rtcp(vec![Box::new(
+                                        PictureLossIndication::default()
+                                            .with_sender_ssrc(0)
+                                            .with_media_ssrc(ssrc),
+                                    )])
                                     .await;
                             }
                         }
@@ -261,27 +263,22 @@ async fn async_main() -> Result<()> {
     // ── Media engine: VP8 only ────────────────────────────────────────────────
 
     let mut media_engine = MediaEngine::default();
-    let video_codec = RTCRtpCodec {
-        mime_type: MIME_TYPE_VP8.to_owned(),
-        clock_rate: 90000,
-        ..Default::default()
-    };
+    let video_codec = RTCRtpCodec::default()
+        .with_mime_type(MIME_TYPE_VP8.to_owned())
+        .with_clock_rate(90000);
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: video_codec.clone(),
-            payload_type: 96,
-            ..Default::default()
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(video_codec.clone())
+            .with_payload_type(96),
         RtpCodecKind::Video,
     )?;
 
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     // ── Output track ──────────────────────────────────────────────────────────
@@ -292,14 +289,13 @@ async fn async_main() -> Result<()> {
         "video".to_string(),
         "video".to_string(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(output_ssrc),
-                ..Default::default()
-            },
-            codec: video_codec.clone(),
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(
+                    RTCRtpCodingParameters::default().with_ssrc(output_ssrc),
+                )
+                .with_codec(video_codec.clone()),
+        ],
     )));
 
     // ── Shared state ──────────────────────────────────────────────────────────
@@ -400,10 +396,11 @@ async fn async_main() -> Result<()> {
             };
             if let Some((ssrc, track_ref)) = ssrc_and_track {
                 let _ = track_ref
-                    .write_rtcp(vec![Box::new(PictureLossIndication {
-                        sender_ssrc: 0,
-                        media_ssrc: ssrc,
-                    })])
+                    .write_rtcp(vec![Box::new(
+                        PictureLossIndication::default()
+                            .with_sender_ssrc(0)
+                            .with_media_ssrc(ssrc),
+                    )])
                     .await;
             }
         }

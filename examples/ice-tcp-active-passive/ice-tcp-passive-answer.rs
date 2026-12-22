@@ -205,12 +205,10 @@ async fn remote_handler(
             };
 
             println!("[Answer] Received remote candidate: {}", candidate_str);
-            let candidate_init = webrtc::peer_connection::RTCIceCandidateInit {
-                candidate: candidate_str,
-                sdp_mid: Some("".to_owned()),
-                sdp_mline_index: Some(0),
-                ..Default::default()
-            };
+            let candidate_init = webrtc::peer_connection::RTCIceCandidateInit::default()
+                .with_candidate(candidate_str)
+                .with_sdp_mid("".to_owned())
+                .with_sdp_mline_index(0);
 
             if let Err(e) = pc.add_ice_candidate(candidate_init).await {
                 eprintln!("[Answer] Failed to add remote candidate: {e}");

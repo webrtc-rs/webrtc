@@ -67,17 +67,14 @@ impl PeerConnectionEventHandler for Handler {
 }
 
 fn vp8() -> RTCRtpCodecParameters {
-    RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_VP8.to_owned(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: String::new(),
-            rtcp_feedback: vec![],
-        },
-        payload_type: 96,
-        ..Default::default()
-    }
+    RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_VP8.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0),
+        )
+        .with_payload_type(96)
 }
 
 fn video_track() -> Arc<TrackLocalStaticRTP> {
@@ -86,14 +83,13 @@ fn video_track() -> Arc<TrackLocalStaticRTP> {
         "video".to_string(),
         "video".to_string(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(0x1234_5678),
-                ..Default::default()
-            },
-            codec: vp8().rtp_codec.clone(),
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(
+                    RTCRtpCodingParameters::default().with_ssrc(0x1234_5678),
+                )
+                .with_codec(vp8().rtp_codec.clone()),
+        ],
     )))
 }
 
@@ -287,17 +283,15 @@ async fn transport_objects_are_reachable() -> Result<()> {
         runtime.clone().spawn(Box::pin(async move {
             for sequence_number in 0..200u16 {
                 let _ = track
-                    .write_rtp(rtp::packet::Packet {
-                        header: rtp::header::Header {
-                            version: 2,
-                            payload_type: 96,
-                            sequence_number,
-                            timestamp: u32::from(sequence_number) * 3000,
-                            ssrc: 0x1234_5678,
-                            ..Default::default()
-                        },
-                        payload: bytes::Bytes::from_static(&[0x90, 0x90, 0x90, 0x90]),
-                    })
+                    .write_rtp(rtp::packet::Packet::new(
+                        rtp::header::Header::default()
+                            .with_version(2)
+                            .with_payload_type(96)
+                            .with_sequence_number(sequence_number)
+                            .with_timestamp(u32::from(sequence_number) * 3000)
+                            .with_ssrc(0x1234_5678),
+                        bytes::Bytes::from_static(&[0x90, 0x90, 0x90, 0x90]),
+                    ))
                     .await;
                 runtime.sleep(Duration::from_millis(20)).await;
             }
@@ -444,17 +438,15 @@ async fn media_only_connection_reaches_dtls_through_the_sender() -> Result<()> {
         runtime.clone().spawn(Box::pin(async move {
             for sequence_number in 0..200u16 {
                 let _ = track
-                    .write_rtp(rtp::packet::Packet {
-                        header: rtp::header::Header {
-                            version: 2,
-                            payload_type: 96,
-                            sequence_number,
-                            timestamp: u32::from(sequence_number) * 3000,
-                            ssrc: 0x1234_5678,
-                            ..Default::default()
-                        },
-                        payload: bytes::Bytes::from_static(&[0x90, 0x90, 0x90, 0x90]),
-                    })
+                    .write_rtp(rtp::packet::Packet::new(
+                        rtp::header::Header::default()
+                            .with_version(2)
+                            .with_payload_type(96)
+                            .with_sequence_number(sequence_number)
+                            .with_timestamp(u32::from(sequence_number) * 3000)
+                            .with_ssrc(0x1234_5678),
+                        bytes::Bytes::from_static(&[0x90, 0x90, 0x90, 0x90]),
+                    ))
                     .await;
                 runtime.sleep(Duration::from_millis(20)).await;
             }

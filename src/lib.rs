@@ -84,10 +84,7 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // 2. Configure the peer connection
 //!     let config = RTCConfigurationBuilder::default()
-//!         .with_ice_servers(vec![RTCIceServer {
-//!             urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-//!             ..Default::default()
-//!         }])
+//!         .with_ice_servers(vec![RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_owned()])])
 //!         .build();
 //!
 //!     // 3. Build the PeerConnection
@@ -101,7 +98,7 @@
 //!     // 4. Create an SDP offer and set it as local description
 //!     let offer = pc.create_offer(None).await?;
 //!     pc.set_local_description(offer).await?;
-//!     
+//!
 //!     println!("Local description set successfully!");
 //!     Ok(())
 //! }
@@ -176,11 +173,10 @@
 //! let tls = TurnTlsConfig::new(TurnTlsTrust::Roots(Arc::new(roots)))?;
 //!
 //! let config = RTCConfigurationBuilder::default()
-//!     .with_ice_servers(vec![RTCIceServer {
-//!         urls: vec!["turns:turn.example.com:5349?transport=tcp".to_owned()],
-//!         username: "user".to_owned(),
-//!         credential: "secret".to_owned(),
-//!     }])
+//!     .with_ice_servers(vec![RTCIceServer::default()
+//!         .with_urls(vec!["turns:turn.example.com:5349?transport=tcp".to_owned()])
+//!         .with_username("user".to_owned())
+//!         .with_credential("secret".to_owned())])
 //!     .build();
 //!
 //! let pc = PeerConnectionBuilder::new()

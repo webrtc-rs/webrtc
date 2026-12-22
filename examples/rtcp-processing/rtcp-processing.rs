@@ -42,7 +42,7 @@ use common::runtime;
 
 /// Builder for the [`RtcpForwarderInterceptor`].
 #[derive(Default)]
-pub struct RtcpForwarderBuilder;
+struct RtcpForwarderBuilder;
 
 impl RtcpForwarderBuilder {
     /// Create a new builder.
@@ -83,7 +83,7 @@ impl RtcpForwarderBuilder {
 /// end. Marking works because it does not try to: the packet finishes the walk and the stage that
 /// ends the inbound RTCP path reads the mark. It also keeps the judgement per-packet, which is the
 /// point — everything this does not mark still stops there.
-pub struct RtcpForwarderInterceptor {
+struct RtcpForwarderInterceptor {
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
@@ -303,33 +303,27 @@ async fn run(input_sdp_file: String) -> anyhow::Result<()> {
 
     // Register VP8 codec for video
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_string(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 96,
-            ..Default::default()
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_VP8.to_string())
+                    .with_clock_rate(90000)
+                    .with_channels(0),
+            )
+            .with_payload_type(96),
         RtpCodecKind::Video,
     )?;
 
     // Register Opus codec for audio
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_OPUS.to_string(),
-                clock_rate: 48000,
-                channels: 2,
-                sdp_fmtp_line: "".to_string(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 111,
-            ..Default::default()
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_OPUS.to_string())
+                    .with_clock_rate(48000)
+                    .with_channels(2),
+            )
+            .with_payload_type(111),
         RtpCodecKind::Audio,
     )?;
 
@@ -342,10 +336,9 @@ async fn run(input_sdp_file: String) -> anyhow::Result<()> {
     let registry = registry.with(Slot::from(14_000), RtcpForwarderBuilder::new().build());
 
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let (done_tx, mut done_rx) = channel::<()>(1);
@@ -378,19 +371,19 @@ async fn run(input_sdp_file: String) -> anyhow::Result<()> {
     peer_connection
         .add_transceiver_from_kind(
             RtpCodecKind::Audio,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                ..Default::default()
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly),
+            ),
         )
         .await?;
     peer_connection
         .add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                ..Default::default()
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly),
+            ),
         )
         .await?;
 

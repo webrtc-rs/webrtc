@@ -847,7 +847,7 @@ async fn reoffer(
     ice_restart: bool,
     change: impl Fn(&str) -> String,
 ) -> Result<String> {
-    let options = RTCOfferOptions { ice_restart };
+    let options = RTCOfferOptions::default().with_ice_restart(ice_restart);
     let offer = client.pc.create_offer(Some(options)).await?;
     client.pc.set_local_description(offer).await?;
     if ice_restart {
@@ -997,7 +997,7 @@ fn a_remote_restart_takes_the_credentials_of_the_application() {
         let mut client = build_peer(None, false, true, None).await?;
         exercise_pair(&mut server, &mut client, mux.local_addr()?.port()).await?;
 
-        let options = RTCOfferOptions { ice_restart: true };
+        let options = RTCOfferOptions::default().with_ice_restart(true);
         let offer = client.pc.create_offer(Some(options)).await?;
         let before = server.pc.remote_description().await.unwrap().sdp;
         assert!(server.pc.set_remote_description(offer).await.is_err());

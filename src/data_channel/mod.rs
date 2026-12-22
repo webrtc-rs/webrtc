@@ -815,25 +815,20 @@ mod tests {
         let sender_addr = "127.0.0.1:49100".parse::<std::net::SocketAddr>().unwrap();
         let recipient_addr = "127.0.0.1:49101".parse::<std::net::SocketAddr>().unwrap();
         for (peer, address) in [(&mut sender, sender_addr), (&mut recipient, recipient_addr)] {
-            let candidate = CandidateHostConfig {
-                base_config: CandidateConfig {
-                    network: "udp".to_owned(),
-                    address: address.ip().to_string(),
-                    port: address.port(),
-                    component: 1,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-            .new_candidate_host()
-            .unwrap();
+            let candidate = CandidateHostConfig::default()
+                .with_base_config(
+                    CandidateConfig::default()
+                        .with_network("udp".to_owned())
+                        .with_address(address.ip().to_string())
+                        .with_port(address.port())
+                        .with_component(1),
+                )
+                .new_candidate_host()
+                .unwrap();
             peer.add_local_candidate(RTCIceCandidate::from(&candidate).to_json().unwrap())
                 .unwrap();
         }
-        let options = RTCDataChannelInit {
-            negotiated: Some(1),
-            ..Default::default()
-        };
+        let options = RTCDataChannelInit::default().with_negotiated(1);
         let id = sender
             .create_data_channel("bounded", Some(options.clone()))
             .unwrap()

@@ -252,6 +252,8 @@ jobs:
         uses: actions-rs/cargo@v1
         with:
           command: clippy
+      - name: Every public struct and enum is `#[non_exhaustive]`
+        run: cargo clippy --all-features -- -D clippy::exhaustive_structs -D clippy::exhaustive_enums
       - name: Check formating
         uses: actions-rs/cargo@v1
         with:

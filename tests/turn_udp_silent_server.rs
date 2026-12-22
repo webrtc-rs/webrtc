@@ -65,11 +65,12 @@ fn a_silent_udp_turn_server_does_not_hold_gathering_for_ever() {
         let peer = PeerConnectionBuilder::new()
             .with_configuration(
                 RTCConfigurationBuilder::new()
-                    .with_ice_servers(vec![RTCIceServer {
-                        urls: vec![format!("turn:{server}")],
-                        username: "user".to_owned(),
-                        credential: "pass".to_owned(),
-                    }])
+                    .with_ice_servers(vec![
+                        RTCIceServer::default()
+                            .with_urls(vec![format!("turn:{server}")])
+                            .with_username("user".to_owned())
+                            .with_credential("pass".to_owned()),
+                    ])
                     .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
                     .build(),
             )

@@ -60,18 +60,15 @@ fn video_track(ssrc: u32) -> Arc<dyn TrackLocal> {
         format!("track-{ssrc}"),
         "label".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: "video/VP8".to_owned(),
-                clock_rate: 90000,
-                ..Default::default()
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type("video/VP8".to_owned())
+                        .with_clock_rate(90000),
+                ),
+        ],
     )))
 }
 
@@ -140,17 +137,15 @@ fn receivers_are_listed_in_the_order_they_were_added() {
         let receivers = timeout(Duration::from_secs(10), async {
             loop {
                 for (ssrc, track) in (1..=TRACKS).rev().zip(tracks.iter().rev()) {
-                    let header = rtp::header::Header {
-                        version: 2,
-                        payload_type: 96,
-                        sequence_number,
-                        ssrc,
-                        ..Default::default()
-                    };
+                    let header = rtp::header::Header::default()
+                        .with_version(2)
+                        .with_payload_type(96)
+                        .with_sequence_number(sequence_number)
+                        .with_ssrc(ssrc);
                     let payload = vec![0x10, 0x00].into();
                     // Fails until the connection is up.
                     let _ = track
-                        .write_rtp(rtp::packet::Packet { header, payload })
+                        .write_rtp(rtp::packet::Packet::new(header, payload))
                         .await;
                 }
                 sequence_number += 1;

@@ -167,7 +167,7 @@ fn build_turn_refresh_success(transaction_id: rtc::stun::message::TransactionId)
     msg.build(&[
         Box::new(transaction_id),
         Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
-        Box::new(Lifetime(Duration::from_secs(600))),
+        Box::new(Lifetime::new(Duration::from_secs(600))),
     ])
     .expect("failed to build TURN refresh success response");
     msg
@@ -196,15 +196,17 @@ fn build_turn_allocate_success(
     msg.build(&[
         Box::new(transaction_id),
         Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
-        Box::new(RelayedAddress {
-            ip: relay_addr.ip(),
-            port: relay_addr.port(),
-        }),
-        Box::new(rtc::stun::xoraddr::XorMappedAddress {
-            ip: "192.0.2.88".parse().unwrap(),
-            port: 47888,
-        }),
-        Box::new(Lifetime(Duration::from_secs(600))),
+        Box::new(
+            RelayedAddress::default()
+                .with_ip(relay_addr.ip())
+                .with_port(relay_addr.port()),
+        ),
+        Box::new(
+            rtc::stun::xoraddr::XorMappedAddress::default()
+                .with_ip("192.0.2.88".parse().unwrap())
+                .with_port(47888),
+        ),
+        Box::new(Lifetime::new(Duration::from_secs(600))),
     ])
     .expect("failed to build TURN allocate success response");
     msg
@@ -288,13 +290,10 @@ fn test_add_ice_candidate() {
             .expect("Failed to set remote description");
 
         // Now we can add ICE candidates
-        let candidate_init = RTCIceCandidateInit {
-            candidate: "candidate:1 1 UDP 2130706431 192.168.1.100 54321 typ host".to_string(),
-            sdp_mid: Some("0".to_string()),
-            sdp_mline_index: Some(0),
-            username_fragment: None,
-            url: None,
-        };
+        let candidate_init = RTCIceCandidateInit::default()
+            .with_candidate("candidate:1 1 UDP 2130706431 192.168.1.100 54321 typ host".to_string())
+            .with_sdp_mid("0".to_string())
+            .with_sdp_mline_index(0);
 
         // Should succeed after remote description is set
         let result = pc_a.add_ice_candidate(candidate_init);
@@ -422,11 +421,9 @@ fn test_stun_gathering_with_google_stun() {
             .register_default_codecs()
             .expect("Failed to register codecs");
 
-        let ice_servers = vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            username: String::new(),
-            credential: String::new(),
-        }];
+        let ice_servers = vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ];
 
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(ice_servers)
@@ -595,11 +592,12 @@ fn test_turn_relay_gathering_with_mock_turn_server() {
             .register_default_codecs()
             .expect("Failed to register codecs");
 
-        let ice_servers = vec![RTCIceServer {
-            urls: vec![format!("turn:{}?transport=udp", turn_addr)],
-            username: "user".to_owned(),
-            credential: "pass".to_owned(),
-        }];
+        let ice_servers = vec![
+            RTCIceServer::default()
+                .with_urls(vec![format!("turn:{}?transport=udp", turn_addr)])
+                .with_username("user".to_owned())
+                .with_credential("pass".to_owned()),
+        ];
 
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(ice_servers)
@@ -680,11 +678,12 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
 
         let turn_url = format!("turn:{}?transport=udp", turn_addr);
         let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![turn_url.clone()],
-                username: "username-a".to_owned(),
-                credential: "password-a".to_owned(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![turn_url.clone()])
+                    .with_username("username-a".to_owned())
+                    .with_credential("password-a".to_owned()),
+            ])
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
             .build();
 
@@ -724,11 +723,12 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
         );
 
         let new_config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![turn_url],
-                username: "username-b".to_owned(),
-                credential: "password-b".to_owned(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![turn_url])
+                    .with_username("username-b".to_owned())
+                    .with_credential("password-b".to_owned()),
+            ])
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
             .build();
         pc.set_configuration(new_config)
@@ -1080,11 +1080,12 @@ fn test_turn_relay_gathering_over_tcp_with_mock_turn_server() {
             )));
 
             let (gathered, sdp) = gather_with_policy(
-                vec![RTCIceServer {
-                    urls: vec![format!("turn:{}?transport=tcp", turn_addr)],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{}?transport=tcp", turn_addr)])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 policy,
                 Duration::from_secs(5),
             )
@@ -1131,11 +1132,12 @@ fn test_turn_over_tcp_to_a_closed_port_completes_gathering_without_a_relay() {
             .unwrap();
 
         let (gathered, _) = gather_with_policy(
-            vec![RTCIceServer {
-                urls: vec![format!("turn:{}?transport=tcp", closed)],
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            }],
+            vec![
+                RTCIceServer::default()
+                    .with_urls(vec![format!("turn:{}?transport=tcp", closed)])
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
+            ],
             RTCIceTransportPolicy::Relay,
             Duration::from_secs(5),
         )

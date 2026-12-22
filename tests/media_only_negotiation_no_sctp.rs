@@ -108,20 +108,16 @@ fn new_video_track(stream_id: &str, track_id: &str, ssrc: u32) -> Arc<TrackLocal
         track_id.to_owned(),
         format!("track-{track_id}"),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: vec![],
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_VP8.to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0),
+                ),
+        ],
     )))
 }
 
@@ -238,17 +234,15 @@ async fn run_test() -> anyhow::Result<()> {
 
     for seq in 0u16..20 {
         video_track
-            .write_rtp(rtc::rtp::packet::Packet {
-                header: rtc::rtp::header::Header {
-                    version: 2,
-                    payload_type: 96,
-                    sequence_number: seq,
-                    timestamp: seq as u32 * 3000,
-                    ssrc: video_ssrc,
-                    ..Default::default()
-                },
-                payload: bytes::Bytes::from_static(&[0xAA, 0xBB, 0xCC, 0xDD]),
-            })
+            .write_rtp(rtc::rtp::packet::Packet::new(
+                rtc::rtp::header::Header::default()
+                    .with_version(2)
+                    .with_payload_type(96)
+                    .with_sequence_number(seq)
+                    .with_timestamp(seq as u32 * 3000)
+                    .with_ssrc(video_ssrc),
+                bytes::Bytes::from_static(&[0xAA, 0xBB, 0xCC, 0xDD]),
+            ))
             .await?;
         sleep(Duration::from_millis(10)).await;
     }

@@ -1624,7 +1624,7 @@ where
                                     trace!("Ignoring TCP mux stream on filtered address {local_addr}");
                                 }
                             (Ok(local_addr), Ok(peer_addr)) => self.tcp_transport.register_stream(
-                                FourTuple { local_addr, peer_addr }, stream,
+                                FourTuple::new(local_addr, peer_addr), stream,
                             ),
                             _ => warn!("TCP mux dispatched a stream with unusable addresses"),
                         },
@@ -1752,16 +1752,11 @@ where
         while off < n {
             let end = (off + step).min(n);
             if let Err(err) = self
-                .handle_read(TaggedBytesMut {
-                    now: self.inner.runtime.now(),
-                    transport: TransportContext {
-                        local_addr,
-                        peer_addr,
-                        ecn: None,
-                        transport_protocol: TransportProtocol::UDP,
-                    },
-                    message: BytesMut::from(&buf[off..end]),
-                })
+                .handle_read(TaggedBytesMut::new(
+                    self.inner.runtime.now(),
+                    TransportContext::new(local_addr, peer_addr, TransportProtocol::UDP),
+                    BytesMut::from(&buf[off..end]),
+                ))
                 .await
             {
                 error!("handle_read error: {}", err);
@@ -1841,13 +1836,7 @@ where
                             .local_addr()
                             .and_then(|local_addr| {
                                 let peer_addr = stream.peer_addr()?;
-                                Ok((
-                                    FourTuple {
-                                        local_addr,
-                                        peer_addr,
-                                    },
-                                    stream,
-                                ))
+                                Ok((FourTuple::new(local_addr, peer_addr), stream))
                             })
                             .map_err(TurnStreamConnectError::Connect)
                     });
@@ -2239,7 +2228,9 @@ where
     async fn handle_rtc_message(&mut self, message: TaggedRTCMessage) {
         // The core reports when the packet was observed at the socket; the async layer above
         // does not need it yet, but discarding it here would be the wrong default.
-        let TaggedRTCMessage { now: _, message } = message;
+        let TaggedRTCMessage {
+            now: _, message, ..
+        } = message;
         match message {
             RTCMessage::DataChannelMessage(channel_id, dc_message) => {
                 // overflow: retained — **this was webrtc#858**. A reliable ordered channel
@@ -2947,11 +2938,11 @@ where
                 // Move the message out (writes[i] is never read again) rather than
                 // cloning it — this runs for every packet on a TURN-relayed connection,
                 // so a per-packet deep copy here would be a real cost.
-                let msg = TaggedBytesMut {
-                    now: writes[i].now,
-                    transport: writes[i].transport,
-                    message: std::mem::take(&mut writes[i].message),
-                };
+                let msg = TaggedBytesMut::new(
+                    writes[i].now,
+                    writes[i].transport,
+                    std::mem::take(&mut writes[i].message),
+                );
                 let four_tuple: FourTuple = FourTuple::from(&msg.transport);
                 if let Err(err) = self.handle_write(msg).await {
                     error!(
@@ -3059,11 +3050,11 @@ where
         for four_tuple in self.tcp_transport.take_closed_turn_streams() {
             if let Err(err) = self
                 .turn_relayer
-                .handle_event(RTCTurnRelayEventIn::StreamClosed(FiveTuple {
-                    local_addr: four_tuple.local_addr,
-                    peer_addr: four_tuple.peer_addr,
-                    transport_protocol: TransportProtocol::TCP,
-                }))
+                .handle_event(RTCTurnRelayEventIn::StreamClosed(FiveTuple::new(
+                    four_tuple.local_addr,
+                    four_tuple.peer_addr,
+                    TransportProtocol::TCP,
+                )))
             {
                 error!("TURN relayer could not drop {:?}: {}", four_tuple, err);
             }
@@ -3386,10 +3377,7 @@ mod tests {
                     local_addr.set_ip("100.64.0.1".parse().unwrap());
                 }
                 let generation = driver.tcp_passive.start(remote_addr).unwrap();
-                let tuple = FourTuple {
-                    local_addr,
-                    peer_addr: remote_addr,
-                };
+                let tuple = FourTuple::new(local_addr, remote_addr);
                 driver
                     .handle_driver_event(PeerConnectionDriverEvent::TcpDialFinished {
                         remote_addr,
@@ -3557,16 +3545,14 @@ mod tests {
                 None,
                 None,
                 None,
-                MulticastDNS {
-                    mode: MulticastDnsMode::Disabled,
-                    ..Default::default()
-                },
+                MulticastDNS::default().with_mode(MulticastDnsMode::Disabled),
                 IceCandidateFilters::default(),
-                vec![RTCIceServer {
-                    urls: vec!["turn:127.0.0.1:3478?transport=sctp".to_owned()],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec!["turn:127.0.0.1:3478?transport=sctp".to_owned()])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
                 false,
@@ -3690,10 +3676,7 @@ mod tests {
                 None,
                 None,
                 None,
-                MulticastDNS {
-                    mode: MulticastDnsMode::Disabled,
-                    ..Default::default()
-                },
+                MulticastDNS::default().with_mode(MulticastDnsMode::Disabled),
                 IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
@@ -3717,16 +3700,13 @@ mod tests {
             // A server-reflexive candidate shows the host end as its related address.
             driver
                 .handle_rtc_event(RTCPeerConnectionEvent::OnIceCandidateEvent(
-                    RTCPeerConnectionIceEvent {
-                        candidate: RTCIceCandidate {
-                            address: "198.51.100.9".to_owned(),
-                            port: 40000,
-                            related_address: host.ip().to_string(),
-                            related_port: host.port(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    },
+                    RTCPeerConnectionIceEvent::default().with_candidate(
+                        RTCIceCandidate::default()
+                            .with_address("198.51.100.9".to_owned())
+                            .with_port(40000)
+                            .with_related_address(host.ip().to_string())
+                            .with_related_port(host.port()),
+                    ),
                 ))
                 .await;
             driver.handle_turn_relay_event(fail_from(host)).await;
@@ -3784,16 +3764,14 @@ mod tests {
                 None,
                 None,
                 None,
-                MulticastDNS {
-                    mode: MulticastDnsMode::Disabled,
-                    ..Default::default()
-                },
+                MulticastDNS::default().with_mode(MulticastDnsMode::Disabled),
                 IceCandidateFilters::default(),
-                vec![RTCIceServer {
-                    urls: vec![url.to_owned()],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }],
+                vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![url.to_owned()])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ],
                 RTCIceTransportPolicy::All,
                 rtc::crypto::default_provider().unwrap(),
                 false,
@@ -3846,10 +3824,7 @@ mod tests {
                 None,
                 None,
                 None,
-                MulticastDNS {
-                    mode: MulticastDnsMode::Disabled,
-                    ..Default::default()
-                },
+                MulticastDNS::default().with_mode(MulticastDnsMode::Disabled),
                 IceCandidateFilters::default(),
                 vec![],
                 RTCIceTransportPolicy::All,
@@ -3942,17 +3917,17 @@ mod tests {
         use rtc::shared::ifaces::Kind;
         let iface = |name: &str, address: &str| {
             let addr: SocketAddr = address.parse().unwrap();
-            Interface {
-                name: name.into(),
-                kind: if addr.is_ipv4() {
+            Interface::new(
+                name.into(),
+                if addr.is_ipv4() {
                     Kind::Ipv4
                 } else {
                     Kind::Ipv6
                 },
-                addr: Some(addr),
-                mask: None,
-                hop: None,
-            }
+                Some(addr),
+                None,
+                None,
+            )
         };
         let interfaces = [
             iface("utun0", "192.0.2.1:0"),
@@ -4113,10 +4088,11 @@ mod tests {
     }
 
     fn test_message(byte: u8) -> DataChannelEvent {
-        DataChannelEvent::OnMessage(RTCDataChannelMessage {
-            is_string: false,
-            data: bytes::BytesMut::from(&[byte][..]),
-        })
+        DataChannelEvent::OnMessage(
+            RTCDataChannelMessage::default()
+                .with_is_string(false)
+                .with_data(bytes::BytesMut::from(&[byte][..])),
+        )
     }
 
     #[test]
@@ -4321,11 +4297,9 @@ mod tests {
 
         let lan = Ipv4Addr::new(10, 0, 0, 2);
         let wifi = Ipv4Addr::new(192, 168, 1, 25);
-        let settings = MulticastDNS {
-            mode: MulticastDnsMode::QueryAndGather,
-            local_ip: Some(wifi.into()),
-            ..Default::default()
-        };
+        let settings = MulticastDNS::default()
+            .with_mode(MulticastDnsMode::QueryAndGather)
+            .with_local_ip(wifi.into());
         // Both links work, but only Wi-Fi can advertise the configured A record.
         let binding = bind_mdns_socket_with(&settings, &[lan, wifi], Ok).unwrap();
         assert_eq!(binding.socket, Some(wifi));
@@ -4361,11 +4335,9 @@ mod tests {
     fn mdns_failed_advertised_interface_keeps_fallback_query_only() {
         let lan = Ipv4Addr::new(10, 0, 0, 2);
         let wifi = Ipv4Addr::new(192, 168, 1, 25);
-        let settings = MulticastDNS {
-            mode: MulticastDnsMode::QueryAndGather,
-            local_ip: Some(wifi.into()),
-            ..Default::default()
-        };
+        let settings = MulticastDNS::default()
+            .with_mode(MulticastDnsMode::QueryAndGather)
+            .with_local_ip(wifi.into());
         let mut attempted = Vec::new();
         let binding = bind_mdns_socket_with(&settings, &[lan, wifi], |iface| {
             attempted.push(iface);
@@ -4385,11 +4357,9 @@ mod tests {
     fn mdns_bind_uses_default_interface_when_available() {
         let mut attempted = Vec::new();
         let socket = bind_mdns_socket_with(
-            &MulticastDNS {
-                mode: MulticastDnsMode::QueryOnly,
-                local_ip: Some(Ipv4Addr::new(192, 168, 1, 25).into()),
-                ..Default::default()
-            },
+            &MulticastDNS::default()
+                .with_mode(MulticastDnsMode::QueryOnly)
+                .with_local_ip(Ipv4Addr::new(192, 168, 1, 25).into()),
             &[Ipv4Addr::new(192, 168, 1, 25)],
             |iface| {
                 attempted.push(iface);

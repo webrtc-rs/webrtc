@@ -214,11 +214,11 @@ async fn run() -> Result<()> {
     let dc = sender_pc
         .create_data_channel(
             "unreliable",
-            Some(RTCDataChannelInit {
-                ordered: false,
-                max_retransmits: Some(0),
-                ..Default::default()
-            }),
+            Some(
+                RTCDataChannelInit::default()
+                    .with_ordered(false)
+                    .with_max_retransmits(0),
+            ),
         )
         .await?;
 

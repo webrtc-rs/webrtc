@@ -117,17 +117,14 @@ fn vp8_media_engine() -> MediaEngine {
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_VP8.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: 96,
-                ..Default::default()
-            },
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_VP8.to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0),
+                )
+                .with_payload_type(96),
             RtpCodecKind::Video,
         )
         .expect("register VP8");
@@ -140,20 +137,16 @@ fn video_track() -> Arc<TrackLocalStaticRTP> {
         "mixed-video".to_owned(),
         "mixed-label".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(VIDEO_SSRC),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(VIDEO_SSRC))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_VP8.to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0),
+                ),
+        ],
     )))
 }
 
@@ -248,17 +241,15 @@ async fn media_survives_a_data_channel_stall() -> Result<()> {
         let track = Arc::clone(&track);
         runtime.spawn(Box::pin(async move {
             for seq in 0u16..u16::MAX {
-                let packet = rtc::rtp::packet::Packet {
-                    header: rtc::rtp::header::Header {
-                        version: 2,
-                        payload_type: 96,
-                        sequence_number: seq,
-                        timestamp: (seq as u32).wrapping_mul(3000),
-                        ssrc: VIDEO_SSRC,
-                        ..Default::default()
-                    },
-                    payload: bytes::Bytes::from(vec![0xAAu8; 200]),
-                };
+                let packet = rtc::rtp::packet::Packet::new(
+                    rtc::rtp::header::Header::default()
+                        .with_version(2)
+                        .with_payload_type(96)
+                        .with_sequence_number(seq)
+                        .with_timestamp((seq as u32).wrapping_mul(3000))
+                        .with_ssrc(VIDEO_SSRC),
+                    bytes::Bytes::from(vec![0xAAu8; 200]),
+                );
                 if track.write_rtp(packet).await.is_err() {
                     break;
                 }

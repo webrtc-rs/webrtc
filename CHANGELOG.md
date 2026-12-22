@@ -88,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Every public struct and enum is `#[non_exhaustive]`**, here and in `rtc`
+  ([#1028](https://github.com/webrtc-rs/webrtc/issues/1028),
+  [rtc#448](https://github.com/webrtc-rs/rtc/issues/448)), so that a field or variant can be added
+  without a breaking release. The configuration types re-exported from `rtc` are no longer built
+  with a struct literal, not even with `..Default::default()`: use
+  `RTCIceServer::default().with_urls(urls)`, `RTCDataChannelInit::default().with_ordered(false)`
+  and so on, or set the public fields. A `with_` method takes the inner value of an `Option`. In
+  this crate, `TokioRuntime` and `SmolRuntime` are built with `default()`, and a `match` on
+  `TrySendError`, `TryRecvError` or `BroadcastRecvError` needs a `_` arm.
 - A received RTP packet with the padding bit set and a padding count of 0 is dropped, as RFC 3550
   section 5.1 does not allow it ([rtc#327](https://github.com/webrtc-rs/rtc/issues/327)).
 - `rtc` is on `sansio` 2.0, whose `Protocol::close` takes the time

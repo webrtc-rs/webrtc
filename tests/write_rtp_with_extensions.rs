@@ -75,21 +75,16 @@ impl PeerConnectionEventHandler for Handler {
 }
 
 fn vp8() -> RTCRtpCodec {
-    RTCRtpCodec {
-        mime_type: MIME_TYPE_VP8.to_owned(),
-        clock_rate: 90000,
-        channels: 0,
-        sdp_fmtp_line: String::new(),
-        rtcp_feedback: vec![],
-    }
+    RTCRtpCodec::default()
+        .with_mime_type(MIME_TYPE_VP8.to_owned())
+        .with_clock_rate(90000)
+        .with_channels(0)
 }
 
 fn register_playout_delay(media_engine: &mut MediaEngine) {
     media_engine
         .register_header_extension(
-            RTCRtpHeaderExtensionCapability {
-                uri: PLAYOUT_DELAY_URI.to_owned(),
-            },
+            RTCRtpHeaderExtensionCapability::default().with_uri(PLAYOUT_DELAY_URI.to_owned()),
             RtpCodecKind::Video,
             None,
         )
@@ -104,10 +99,9 @@ async fn build_peer(
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: vp8(),
-                payload_type: PAYLOAD_TYPE,
-            },
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(vp8())
+                .with_payload_type(PAYLOAD_TYPE),
             RtpCodecKind::Video,
         )
         .expect("register VP8");
@@ -168,11 +162,10 @@ fn test_write_rtp_with_extensions_uses_negotiated_ids() {
         offerer
             .add_transceiver_from_kind(
                 RtpCodecKind::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Recvonly,
-                    streams: vec![],
-                    send_encodings: vec![],
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Recvonly),
+                ),
             )
             .await
             .expect("add recvonly transceiver");
@@ -193,14 +186,13 @@ fn test_write_rtp_with_extensions_uses_negotiated_ids() {
             "video".to_owned(),
             "video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(VIDEO_SSRC),
-                    ..Default::default()
-                },
-                codec: vp8(),
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(
+                        RTCRtpCodingParameters::default().with_ssrc(VIDEO_SSRC),
+                    )
+                    .with_codec(vp8()),
+            ],
         )));
         // Before the offer is applied, as an answering server typically does.
         answerer
@@ -243,19 +235,17 @@ fn test_write_rtp_with_extensions_uses_negotiated_ids() {
             let mut sequence_number: u16 = 0;
             loop {
                 let _ = ticker.tick().await;
-                let packet = rtc::rtp::Packet {
-                    header: rtc::rtp::Header {
-                        version: 2,
-                        marker: true,
-                        payload_type: PAYLOAD_TYPE,
-                        sequence_number,
-                        timestamp: u32::from(sequence_number) * 3000,
-                        ssrc: VIDEO_SSRC,
-                        ..Default::default()
-                    },
+                let packet = rtc::rtp::Packet::new(
+                    rtc::rtp::Header::default()
+                        .with_version(2)
+                        .with_marker(true)
+                        .with_payload_type(PAYLOAD_TYPE)
+                        .with_sequence_number(sequence_number)
+                        .with_timestamp(u32::from(sequence_number) * 3000)
+                        .with_ssrc(VIDEO_SSRC),
                     // A VP8 payload descriptor (start of partition) and one byte.
-                    payload: Bytes::from_static(&[0x10, 0x00]),
-                };
+                    Bytes::from_static(&[0x10, 0x00]),
+                );
                 sequence_number = sequence_number.wrapping_add(1);
                 if writer
                     .write_rtp_with_extensions(packet, &[HeaderExtension::PlayoutDelay(delay)])

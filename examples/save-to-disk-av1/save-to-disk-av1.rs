@@ -113,10 +113,9 @@ impl PeerConnectionEventHandler for Handler {
                 futures::select! {
                     _ = timeout.fuse() => {
                         result = pli_track
-                            .write_rtcp(vec![Box::new(PictureLossIndication {
-                                sender_ssrc: 0,
-                                media_ssrc,
-                            })])
+                            .write_rtcp(vec![Box::new(PictureLossIndication::default()
+.with_sender_ssrc(0)
+.with_media_ssrc(media_ssrc))])
                             .await;
                     }
                 }
@@ -186,18 +185,17 @@ async fn async_main() -> Result<()> {
 
     let video_writer = Arc::new(std::sync::Mutex::new(Some(IVFWriter::new(
         File::create(&cli.video)?,
-        &IVFFileHeader {
-            signature: *b"DKIF",
-            version: 0,
-            header_size: 32,
-            four_cc: *b"AV01",
-            width: 640,
-            height: 480,
-            timebase_denominator: 30,
-            timebase_numerator: 1,
-            num_frames: 900,
-            unused: 0,
-        },
+        &IVFFileHeader::default()
+            .with_signature(*b"DKIF")
+            .with_version(0)
+            .with_header_size(32)
+            .with_four_cc(*b"AV01")
+            .with_width(640)
+            .with_height(480)
+            .with_timebase_denominator(30)
+            .with_timebase_numerator(1)
+            .with_num_frames(900)
+            .with_unused(0),
     )?)));
 
     let setting_engine = SettingEngineBuilder::new()
@@ -210,27 +208,23 @@ async fn async_main() -> Result<()> {
 
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_AV1.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 96,
-            ..Default::default()
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_AV1.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0),
+            )
+            .with_payload_type(96),
         RtpCodecKind::Video,
     )?;
 
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let (done_tx, mut done_rx) = channel::<()>(1);
@@ -263,10 +257,10 @@ async fn async_main() -> Result<()> {
     peer_connection
         .add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                ..Default::default()
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly),
+            ),
         )
         .await?;
 

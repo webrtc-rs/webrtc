@@ -8,7 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 /// A WebRTC runtime for smol
-#[derive(Debug)]
+#[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct SmolRuntime;
 
 // Dropping a `smol::Task` cancels it, so we store it in an Option and call

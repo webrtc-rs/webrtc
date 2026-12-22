@@ -445,10 +445,7 @@ impl RTCTcpTransport {
         let (stream, peer_addr) = accepted?;
 
         let stream_local_addr = stream.local_addr().unwrap_or(local_addr);
-        let four_tuple = FourTuple {
-            local_addr: stream_local_addr,
-            peer_addr,
-        };
+        let four_tuple = FourTuple::new(stream_local_addr, peer_addr);
         trace!(
             "Accepted TCP stream on {} from {}",
             stream_local_addr, peer_addr
@@ -501,16 +498,15 @@ impl RTCTcpTransport {
                         None => {}
                     }
                     for packet in packets {
-                        out.push(TaggedBytesMut {
+                        out.push(TaggedBytesMut::new(
                             now,
-                            transport: TransportContext {
-                                local_addr: four_tuple.local_addr,
-                                peer_addr: four_tuple.peer_addr,
-                                ecn: None,
-                                transport_protocol: TransportProtocol::TCP,
-                            },
-                            message: BytesMut::from(&packet[..]),
-                        });
+                            TransportContext::new(
+                                four_tuple.local_addr,
+                                four_tuple.peer_addr,
+                                TransportProtocol::TCP,
+                            ),
+                            BytesMut::from(&packet[..]),
+                        ));
                     }
                     match after {
                         AfterRead::Continue(outgoing) => {
@@ -564,10 +560,7 @@ impl RTCTcpTransport {
                         .local_addr()
                         .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
                     let peer_addr = stream.peer_addr().unwrap_or(remote_addr);
-                    let four_tuple = FourTuple {
-                        local_addr,
-                        peer_addr,
-                    };
+                    let four_tuple = FourTuple::new(local_addr, peer_addr);
                     Some((four_tuple, stream))
                 }
                 Err(err) => {
@@ -662,16 +655,15 @@ pub(crate) fn tcp_host_candidates(
     let mut candidates = Vec::new();
     for local_addr in addrs {
         // Gather passive TCP candidate
-        let passive_config = CandidateHostConfig {
-            base_config: CandidateConfig {
-                network: "tcp".to_owned(),
-                address: local_addr.ip().to_string(),
-                port: local_addr.port(),
-                component: 1,
-                ..Default::default()
-            },
-            tcp_type: rtc::ice::tcp_type::TcpType::Passive,
-        };
+        let passive_config = CandidateHostConfig::default()
+            .with_base_config(
+                CandidateConfig::default()
+                    .with_network("tcp".to_owned())
+                    .with_address(local_addr.ip().to_string())
+                    .with_port(local_addr.port())
+                    .with_component(1),
+            )
+            .with_tcp_type(rtc::ice::tcp_type::TcpType::Passive);
         if let Ok(candidate) = passive_config.new_candidate_host()
             && let Ok(candidate_init) = RTCIceCandidate::from(&candidate).to_json()
         {
@@ -679,16 +671,15 @@ pub(crate) fn tcp_host_candidates(
         }
 
         // Gather active TCP candidate
-        let active_config = CandidateHostConfig {
-            base_config: CandidateConfig {
-                network: "tcp".to_owned(),
-                address: local_addr.ip().to_string(),
-                port: 9, // Discard port placeholder for active candidates
-                component: 1,
-                ..Default::default()
-            },
-            tcp_type: rtc::ice::tcp_type::TcpType::Active,
-        };
+        let active_config = CandidateHostConfig::default()
+            .with_base_config(
+                CandidateConfig::default()
+                    .with_network("tcp".to_owned())
+                    .with_address(local_addr.ip().to_string())
+                    .with_port(9) // Discard port placeholder for active candidates
+                    .with_component(1),
+            )
+            .with_tcp_type(rtc::ice::tcp_type::TcpType::Active);
         if let Ok(candidate) = active_config.new_candidate_host()
             && let Ok(candidate_init) = RTCIceCandidate::from(&candidate).to_json()
         {
@@ -729,13 +720,7 @@ mod tests {
                 clients.push(std::net::TcpStream::connect(local_addr).unwrap());
                 let (stream, peer_addr) = listener.accept().await.unwrap();
                 peers.push((peer_addr, Arc::downgrade(&stream)));
-                transport.register_stream(
-                    FourTuple {
-                        local_addr,
-                        peer_addr,
-                    },
-                    stream,
-                );
+                transport.register_stream(FourTuple::new(local_addr, peer_addr), stream);
             }
             transport.begin_rebind();
             assert_eq!(transport.read_futures.len(), 2);
@@ -747,10 +732,7 @@ mod tests {
             assert!(peers[1].1.upgrade().is_none());
 
             transport.begin_rebind();
-            let udp = RTCIceCandidate {
-                protocol: RTCIceProtocol::Udp,
-                ..Default::default()
-            };
+            let udp = RTCIceCandidate::default().with_protocol(RTCIceProtocol::Udp);
             transport.finish_rebind(&RTCIceCandidatePair::new(udp.clone(), udp));
             assert!(transport.read_futures.is_empty());
             assert!(peers[0].1.upgrade().is_none());
@@ -853,24 +835,20 @@ mod stream_framing_tests {
             futures::future::join(runtime.connect_tcp(addr), listener.accept()).await;
         let ours = ours.unwrap();
         let (theirs, _) = theirs.unwrap();
-        let four_tuple = FourTuple {
-            local_addr: ours.local_addr().unwrap(),
-            peer_addr: ours.peer_addr().unwrap(),
-        };
+        let four_tuple = FourTuple::new(ours.local_addr().unwrap(), ours.peer_addr().unwrap());
         (ours, four_tuple, theirs)
     }
 
     fn outgoing(four_tuple: FourTuple, bytes: &[u8]) -> TaggedBytesMut {
-        TaggedBytesMut {
-            now: Instant::now(),
-            transport: TransportContext {
-                local_addr: four_tuple.local_addr,
-                peer_addr: four_tuple.peer_addr,
-                ecn: None,
-                transport_protocol: TransportProtocol::TCP,
-            },
-            message: BytesMut::from(bytes),
-        }
+        TaggedBytesMut::new(
+            Instant::now(),
+            TransportContext::new(
+                four_tuple.local_addr,
+                four_tuple.peer_addr,
+                TransportProtocol::TCP,
+            ),
+            BytesMut::from(bytes),
+        )
     }
 
     async fn read_exactly(stream: &Arc<dyn AsyncTcpStream>, n: usize) -> Vec<u8> {
@@ -1069,10 +1047,7 @@ mod stream_framing_tests {
             transport.register_turn_stream(turn_tuple, ours, TurnStreamSecurity::Plain);
             // Same peer, different local address: the peer-address fallback that ICE-TCP
             // relies on must not pick the TURN connection.
-            let stranger = FourTuple {
-                local_addr: "127.0.0.1:9".parse().unwrap(),
-                peer_addr: turn_tuple.peer_addr,
-            };
+            let stranger = FourTuple::new("127.0.0.1:9".parse().unwrap(), turn_tuple.peer_addr);
             let written = transport.write(&outgoing(stranger, &STUN)).await.unwrap();
             assert_eq!(written, 0, "nothing was sent");
             // Proving an absence: on loopback anything written arrives in microseconds, so
@@ -1119,23 +1094,22 @@ mod tls_stream_tests {
     const CHANNEL_DATA: [u8; 8] = [0x40, 0x00, 0x00, 0x03, b'a', b'b', b'c', 0x00];
 
     fn four_tuple() -> FourTuple {
-        FourTuple {
-            local_addr: SocketAddr::from(([127, 0, 0, 1], 40001)),
-            peer_addr: SocketAddr::from(([127, 0, 0, 1], 5349)),
-        }
+        FourTuple::new(
+            SocketAddr::from(([127, 0, 0, 1], 40001)),
+            SocketAddr::from(([127, 0, 0, 1], 5349)),
+        )
     }
 
     fn outgoing_message(bytes: &[u8]) -> TaggedBytesMut {
-        TaggedBytesMut {
-            now: Instant::now(),
-            transport: TransportContext {
-                local_addr: four_tuple().local_addr,
-                peer_addr: four_tuple().peer_addr,
-                ecn: None,
-                transport_protocol: TransportProtocol::TCP,
-            },
-            message: BytesMut::from(bytes),
-        }
+        TaggedBytesMut::new(
+            Instant::now(),
+            TransportContext::new(
+                four_tuple().local_addr,
+                four_tuple().peer_addr,
+                TransportProtocol::TCP,
+            ),
+            BytesMut::from(bytes),
+        )
     }
 
     fn received(bytes: &[u8]) -> TcpReadResult {

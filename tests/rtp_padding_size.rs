@@ -80,22 +80,18 @@ impl PeerConnectionEventHandler for Handler {
 }
 
 fn vp8() -> RTCRtpCodec {
-    RTCRtpCodec {
-        mime_type: MIME_TYPE_VP8.to_owned(),
-        clock_rate: 90000,
-        channels: 0,
-        sdp_fmtp_line: "".to_owned(),
-        rtcp_feedback: vec![],
-    }
+    RTCRtpCodec::default()
+        .with_mime_type(MIME_TYPE_VP8.to_owned())
+        .with_clock_rate(90000)
+        .with_channels(0)
 }
 
 fn media_engine() -> Result<MediaEngine> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: vp8(),
-            payload_type: VIDEO_PAYLOAD_TYPE,
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(vp8())
+            .with_payload_type(VIDEO_PAYLOAD_TYPE),
         RtpCodecKind::Video,
     )?;
     Ok(media_engine)
@@ -132,14 +128,11 @@ async fn run() -> Result<()> {
         "padding-video".to_owned(),
         "padding-label".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(VIDEO_SSRC),
-                ..Default::default()
-            },
-            codec: vp8(),
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(VIDEO_SSRC))
+                .with_codec(vp8()),
+        ],
     )));
     offerer_pc
         .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
@@ -181,19 +174,17 @@ async fn run() -> Result<()> {
     for sequence_number in 0..PACKETS {
         let (payload_len, padding_size) = shape(sequence_number);
         track
-            .write_rtp(rtp::Packet {
-                header: rtp::Header {
-                    version: 2,
-                    padding: padding_size != 0,
-                    padding_size,
-                    payload_type: VIDEO_PAYLOAD_TYPE,
-                    sequence_number,
-                    timestamp: u32::from(sequence_number).wrapping_mul(3000),
-                    ssrc: VIDEO_SSRC,
-                    ..Default::default()
-                },
-                payload: Bytes::from(vec![0xAB; payload_len]),
-            })
+            .write_rtp(rtp::Packet::new(
+                rtp::Header::default()
+                    .with_version(2)
+                    .with_padding(padding_size != 0)
+                    .with_padding_size(padding_size)
+                    .with_payload_type(VIDEO_PAYLOAD_TYPE)
+                    .with_sequence_number(sequence_number)
+                    .with_timestamp(u32::from(sequence_number).wrapping_mul(3000))
+                    .with_ssrc(VIDEO_SSRC),
+                Bytes::from(vec![0xAB; payload_len]),
+            ))
             .await?;
         let _ = ticker.tick().await;
     }

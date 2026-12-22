@@ -33,6 +33,11 @@ turn-tls = ["rtc/turn-tls"]
 # An in-memory certificate authority and TLS server, for tests of `turns:` support.
 turn-tls-test-support = ["turn-tls", "rtc/turn-tls-test-support"]
 
+# Every public struct and enum is `#[non_exhaustive]`, see docs/semver.md.
+[lints.clippy]
+exhaustive_enums = "deny"
+exhaustive_structs = "deny"
+
 [dependencies]
 rtc = { version = "0.22.0-alpha.1", path = "rtc", default-features = false }
 

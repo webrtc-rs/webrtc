@@ -90,11 +90,12 @@ fn answer(msg: &StunMessage, relay_addr: SocketAddr, counts: &Counts) -> Option<
             response.build(&[
                 Box::new(msg.transaction_id),
                 Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
-                Box::new(RelayedAddress {
-                    ip: relay_addr.ip(),
-                    port: relay_addr.port(),
-                }),
-                Box::new(Lifetime(Duration::from_secs(600))),
+                Box::new(
+                    RelayedAddress::default()
+                        .with_ip(relay_addr.ip())
+                        .with_port(relay_addr.port()),
+                ),
+                Box::new(Lifetime::new(Duration::from_secs(600))),
             ])
         }
         METHOD_REFRESH => {
@@ -106,7 +107,7 @@ fn answer(msg: &StunMessage, relay_addr: SocketAddr, counts: &Counts) -> Option<
             response.build(&[
                 Box::new(msg.transaction_id),
                 Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
-                Box::new(Lifetime(if release {
+                Box::new(Lifetime::new(if release {
                     Duration::ZERO
                 } else {
                     Duration::from_secs(600)
@@ -247,11 +248,12 @@ async fn allocate_then_close(dedicated_reactor: bool, close_in_callback: bool) -
         .register_default_codecs()
         .expect("register default codecs");
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec![format!("turn:{turn_addr}?transport=udp")],
-            username: "user".to_owned(),
-            credential: "pass".to_owned(),
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default()
+                .with_urls(vec![format!("turn:{turn_addr}?transport=udp")])
+                .with_username("user".to_owned())
+                .with_credential("pass".to_owned()),
+        ])
         .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
         .build();
     let (gathered_tx, mut gathered_rx) = channel(4);
@@ -378,11 +380,12 @@ fn ice_restart_rebind_releases_the_previous_allocation() {
             .register_default_codecs()
             .expect("register default codecs");
         let config = RTCConfigurationBuilder::new()
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![format!("turn:{turn_addr}?transport=udp")],
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![format!("turn:{turn_addr}?transport=udp")])
+                    .with_username("user".to_owned())
+                    .with_credential("pass".to_owned()),
+            ])
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
             .build();
         let (gathered_tx, mut gathered_rx) = channel(4);
@@ -472,11 +475,12 @@ fn ice_restart_rebind_releases_and_closes_a_turn_tcp_connection() {
                 .register_default_codecs()
                 .expect("register default codecs");
             let config = RTCConfigurationBuilder::new()
-                .with_ice_servers(vec![RTCIceServer {
-                    urls: vec![format!("turn:{turn_addr}?transport=tcp")],
-                    username: "user".to_owned(),
-                    credential: "pass".to_owned(),
-                }])
+                .with_ice_servers(vec![
+                    RTCIceServer::default()
+                        .with_urls(vec![format!("turn:{turn_addr}?transport=tcp")])
+                        .with_username("user".to_owned())
+                        .with_credential("pass".to_owned()),
+                ])
                 .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
                 .build();
             let (gathered_tx, mut gathered_rx) = channel(4);

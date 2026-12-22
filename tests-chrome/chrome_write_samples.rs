@@ -26,20 +26,17 @@ fn track() -> Result<Arc<TrackLocalStaticSample>> {
         "mic".to_owned(),
         "mic".to_owned(),
         RtpCodecKind::Audio,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(SSRC),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                clock_rate: 48_000,
-                channels: 2,
-                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(SSRC))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                        .with_clock_rate(48_000)
+                        .with_channels(2)
+                        .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned()),
+                ),
+        ],
     );
     Ok(Arc::new(TrackLocalStaticSample::new(
         Instant::now(),
@@ -82,10 +79,10 @@ async fn run(case: &str) -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_millis(60));
         loop {
             tick.tick().await;
-            let sample = || Sample {
-                data: Bytes::from_static(SILENCE),
-                duration: Duration::from_millis(20),
-                ..Sample::new(Instant::now())
+            let sample = || {
+                Sample::new(Instant::now())
+                    .with_data(Bytes::from_static(SILENCE))
+                    .with_duration(Duration::from_millis(20))
             };
             let samples = [sample(), sample(), sample()];
             let writer = track.sample_writer(SSRC, payload_type);
