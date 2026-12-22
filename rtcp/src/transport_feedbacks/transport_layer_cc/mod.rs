@@ -609,7 +609,7 @@ impl Unmarshal for TransportLayerCc {
         let mut packet_status_pos = HEADER_LENGTH + PACKET_CHUNK_OFFSET;
         let mut processed_packet_num = 0u16;
         while processed_packet_num < packet_status_count {
-            if packet_status_pos + PACKET_STATUS_CHUNK_LENGTH >= total_length {
+            if packet_status_pos + PACKET_STATUS_CHUNK_LENGTH > total_length {
                 return Err(Error::PacketTooShort.into());
             }
 

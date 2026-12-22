@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Accept a `TransportLayerCc` whose last packet status chunk is the end of the packet [#979](https://github.com/webrtc-rs/webrtc/issues/979)
+
 ## v0.8.0
 
 * Fix over-NACK due not resetting lost_packets bitmask [\#372](https://github.com/webrtc-rs/webrtc/pull/372/).
