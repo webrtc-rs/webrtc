@@ -1,5 +1,6 @@
 //! `get_transceivers`, `get_senders` and `get_receivers` list what they return in the order the
-//! transceivers were added (webrtc#1026; W3C webrtc-pc, "CollectTransceivers").
+//! transceivers were added (webrtc#1026; W3C webrtc-pc, "CollectTransceivers"), and a transceiver
+//! stays usable when the rollback of a remote offer removes one that was added before it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCIceGatheringState,
+    RTCIceGatheringState, RTCSessionDescription,
 };
 use webrtc::runtime::{Receiver, Sender, channel};
 
@@ -171,5 +172,54 @@ fn receivers_are_listed_in_the_order_they_were_added() {
 
         offerer.close().await.unwrap();
         answerer.close().await.unwrap();
+    });
+}
+
+#[test]
+fn rollback_of_a_remote_offer_keeps_a_transceiver_added_after_it() {
+    block_on(async {
+        let remote = peer().await;
+        remote
+            .add_transceiver_from_kind(RtpCodecKind::Audio, None)
+            .await
+            .unwrap();
+        let offer = remote.create_offer(None).await.unwrap();
+
+        let pc = peer().await;
+        let first = pc.add_track(video_track(1)).await.unwrap();
+        pc.set_remote_description(offer).await.unwrap();
+        let created_by_offer = pc.get_transceivers().await.pop().unwrap();
+        assert_ne!(created_by_offer.id(), RTCRtpTransceiverId::from(first.id()));
+        let last = pc
+            .add_transceiver_from_track(video_track(2), None)
+            .await
+            .unwrap();
+        let last_sender = last.sender().await.unwrap().unwrap();
+
+        pc.set_remote_description(RTCSessionDescription::rollback(None).unwrap())
+            .await
+            .unwrap();
+
+        let listed = pc.get_transceivers().await;
+        let listed: Vec<_> = listed.iter().map(|t| t.id()).collect();
+        assert_eq!(listed, [first.id().into(), last.id()]);
+        let listed = pc.get_senders().await;
+        let listed: Vec<_> = listed.iter().map(|sender| sender.id()).collect();
+        assert_eq!(listed, [first.id(), last_sender.id()]);
+
+        // The handles from before the rollback.
+        last.direction().await.expect("the transceiver is there");
+        last_sender
+            .get_parameters()
+            .await
+            .expect("the sender is there");
+        last_sender
+            .replace_track(video_track(2))
+            .await
+            .expect("the sender can replace its track");
+        assert!(created_by_offer.direction().await.is_err());
+
+        remote.close().await.unwrap();
+        pc.close().await.unwrap();
     });
 }

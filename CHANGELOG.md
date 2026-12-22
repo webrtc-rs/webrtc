@@ -136,6 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A transceiver added after a remote offer was applied, and its sender, keep working when that offer
+  is rolled back.
 - `PeerConnection::get_transceivers`, `get_senders` and `get_receivers` return what they list in the
   order the transceivers were added, instead of a random one
   ([webrtc#1026](https://github.com/webrtc-rs/webrtc/issues/1026)).
