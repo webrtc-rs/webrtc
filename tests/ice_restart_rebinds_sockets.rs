@@ -18,7 +18,7 @@
 use anyhow::Result;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use webrtc::data_channel::RTCDataChannelInit;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
@@ -33,7 +33,16 @@ use rtc::peer_connection::transport::{
 };
 
 mod common;
-use common::{block_on, runtime, sleep, timeout};
+use common::{runtime, sleep, timeout};
+
+/// Held for writing by the test that counts descriptors. The count is of the whole process, so no
+/// other test may open a socket meanwhile.
+static SOCKETS: RwLock<()> = RwLock::new(());
+
+fn block_on<F: Future>(test: F) -> F::Output {
+    let _shared = SOCKETS.read().unwrap_or_else(PoisonError::into_inner);
+    common::block_on(test)
+}
 
 struct Handler {
     gather_tx: Sender<()>,
@@ -796,6 +805,9 @@ async fn ice_restart_rebinds_udp_and_tcp() -> Result<()> {
 /// either kind shows up as growth.
 async fn ice_restart_does_not_leak_sockets() -> Result<()> {
     const ROUNDS: usize = 8;
+    /// Each peer may open a TCP connection to the other, and both ends of it are in this process.
+    /// How many there are differs from restart to restart, while a leak grows with each of them.
+    const TCP_CONNECTIONS: usize = 4;
 
     let Some(_) = open_fd_count() else {
         eprintln!("skipping: no readable fd directory on this platform");
@@ -885,7 +897,7 @@ async fn ice_restart_does_not_leak_sockets() -> Result<()> {
         match baseline {
             None => baseline = Some(open),
             Some(baseline) => assert!(
-                open <= baseline,
+                open <= baseline + TCP_CONNECTIONS,
                 "restart {round} leaked descriptors: {baseline} open after the first rebind, \
                  {open} now — sockets or listeners from a previous generation are still open"
             ),
@@ -908,7 +920,8 @@ fn test_ice_restart_rebinds_udp_and_tcp() {
 
 #[test]
 fn test_ice_restart_does_not_leak_sockets() {
-    block_on(ice_restart_does_not_leak_sockets()).unwrap();
+    let _alone = SOCKETS.write().unwrap_or_else(PoisonError::into_inner);
+    common::block_on(ice_restart_does_not_leak_sockets()).unwrap();
 }
 
 #[test]
