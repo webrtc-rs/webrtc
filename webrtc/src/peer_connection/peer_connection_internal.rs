@@ -530,7 +530,14 @@ impl PeerConnectionInternal {
 
         let mut opened_dc_count = 0;
         for d in data_channels {
-            if d.ready_state() == RTCDataChannelState::Connecting {
+            // A negotiated channel is open already if the accept loop gave it the stream that its
+            // remote opened first; `open` then only records the transport.
+            let state = d.ready_state();
+            if state == RTCDataChannelState::Connecting
+                || (d.negotiated
+                    && state == RTCDataChannelState::Open
+                    && d.transport().await.is_none())
+            {
                 if let Err(err) = d.open(Arc::clone(&self.sctp_transport)).await {
                     log::warn!("failed to open data channel: {err}");
                     continue;
