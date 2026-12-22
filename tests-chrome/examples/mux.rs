@@ -29,6 +29,47 @@ async fn send(ex: &Example, page: &Page, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Checks that `page` connected over the shared port, by `protocol`.
+///
+/// Every candidate the example signaled is on that port, active TCP candidates aside (RFC 6544
+/// signals those on the discard port 9, as they only dial out), and Chrome's selected pair ends
+/// there.
+///
+/// The remote end of a peer-reflexive pair is the source of a check Chrome received, though,
+/// which a NAT on the host can rewrite: Docker masquerades traffic from its bridge address on
+/// CI runners, so a check the example sends from that address can reach Chrome from another
+/// port, and Chrome hides a peer-reflexive address. Such a pair is accepted over UDP, as the
+/// example has no other socket to have sent the check from.
+async fn check_pair(page: &Page, protocol: &str, what: &str) -> Result<()> {
+    let sdp = page.eval_str("pc.remoteDescription.sdp").await?;
+    let candidates: Vec<Vec<&str>> = sdp
+        .lines()
+        .filter_map(|line| line.strip_prefix("a=candidate:"))
+        .map(|candidate| candidate.split_whitespace().collect::<Vec<_>>())
+        .filter(|fields| !fields.windows(2).any(|w| w == ["tcptype", "active"]))
+        .collect();
+    ensure!(
+        !candidates.is_empty()
+            && candidates.iter().all(|fields| {
+                fields
+                    .get(2)
+                    .is_some_and(|t| t.eq_ignore_ascii_case(protocol))
+                    && fields.get(5) == Some(&PORT.to_string().as_str())
+            }),
+        "{what} was signaled candidates off the shared port: {sdp}"
+    );
+    let pair = page.eval("__pair()").await?;
+    ensure!(
+        pair["protocol"] == protocol
+            && (pair["remotePort"] == PORT || (protocol == "udp" && pair["remote"] == "prflx")),
+        "{what} connected over {pair}"
+    );
+    if protocol == "tcp" {
+        ensure!(pair["remote"] == "host", "{what} pair {pair}");
+    }
+    Ok(())
+}
+
 async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Result<()> {
     let mut ex = Example::spawn(example, &[]).await?;
     wait_listening(8080, 60).await?;
@@ -55,14 +96,7 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
             20,
         )
         .await?;
-        let pair = page.eval("__pair()").await?;
-        ensure!(
-            pair["protocol"] == protocol && pair["remotePort"] == PORT,
-            "tab {n} connected over {pair}"
-        );
-        if protocol == "tcp" {
-            ensure!(pair["remote"] == "host", "tab {n} pair {pair}");
-        }
+        check_pair(page, protocol, &format!("tab {n}")).await?;
         ids.push(page.eval_str("sessionId").await?);
     }
     ids.sort();
@@ -207,11 +241,7 @@ async fn mux(case: &str, example: &str, protocol: &str, greeting: &str) -> Resul
         20,
     )
     .await?;
-    let pair = late.eval("__pair()").await?;
-    ensure!(
-        pair["protocol"] == protocol && pair["remotePort"] == PORT,
-        "the late tab connected over {pair}"
-    );
+    check_pair(&late, protocol, "the late tab").await?;
     send(&ex, &late, "late message").await?;
 
     for page in tabs.iter().chain([&late]) {
