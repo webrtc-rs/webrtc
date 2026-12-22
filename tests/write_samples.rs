@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use rtc::media::Sample;
 use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
+use rtc::peer_connection::configuration::media_engine::{
+    MIME_TYPE_AV1, MIME_TYPE_OPUS, MediaEngine,
+};
 use rtc::rtp::Packet;
 use rtc::rtp_transceiver::PayloadType;
 use rtc::rtp_transceiver::rtp_sender::{
@@ -106,11 +108,15 @@ fn opus_track() -> Arc<TrackLocalStaticSample> {
         sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
         rtcp_feedback: vec![],
     };
+    track_of(RtpCodecKind::Audio, codec)
+}
+
+fn track_of(kind: RtpCodecKind, codec: RTCRtpCodec) -> Arc<TrackLocalStaticSample> {
     let track = MediaStreamTrack::new(
         "stream".to_owned(),
-        "audio".to_owned(),
-        "audio".to_owned(),
-        RtpCodecKind::Audio,
+        "track".to_owned(),
+        "track".to_owned(),
+        kind,
         vec![RTCRtpEncodingParameters {
             rtp_coding_parameters: RTCRtpCodingParameters {
                 ssrc: Some(SSRC),
@@ -222,5 +228,56 @@ fn samples_written_together() {
         assert!(unknown.await.is_err());
         offerer.pc.close().await.unwrap();
         answerer.pc.close().await.unwrap();
+    });
+}
+
+/// The timestamp wraps around if much was dropped.
+#[test]
+fn many_dropped_packets_wrap_the_timestamp() {
+    block_on(async {
+        let (offerer, mut answerer, track, payload_type) = connect().await;
+        let mut late = sample(1, 3 * RATE);
+        late.prev_dropped_packets = 30_000;
+        let writer = track.sample_writer(SSRC, payload_type);
+        let samples = [sample(0, 960), late];
+        writer.write_samples(&samples).await.unwrap();
+        let packets = [
+            soon(&mut answerer.packets).await,
+            soon(&mut answerer.packets).await,
+        ];
+        let skipped = (3 * RATE).wrapping_mul(30_000);
+        assert_eq!(steps(&packets), [(1, 30_001, 960 + skipped)]);
+        offerer.pc.close().await.unwrap();
+        answerer.pc.close().await.unwrap();
+    });
+}
+
+/// Packets made before a sample that can't be packetized are still written, and what went wrong
+/// with them is reported too. This track isn't bound, so no packet can be written.
+#[test]
+fn all_errors_are_reported() {
+    block_on(async {
+        let codec = RTCRtpCodec {
+            mime_type: MIME_TYPE_AV1.to_owned(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: String::new(),
+            rtcp_feedback: vec![],
+        };
+        let track = track_of(RtpCodecKind::Video, codec);
+        let writer = || track.sample_writer(SSRC, 45);
+        let av1 = |data: &'static [u8], dropped| Sample {
+            data: data.into(),
+            prev_dropped_packets: dropped,
+            ..Sample::new(Instant::now())
+        };
+        // A frame OBU, then one without the size that its header announces.
+        let (good, bad) = (av1(&[0x32, 0x01, 0xAA], 0), av1(&[0x32], 1));
+        let unbound = writer().write_sample(&good).await.unwrap_err();
+        let malformed = writer().write_sample(&bad).await.unwrap_err();
+        assert_ne!(unbound.to_string(), malformed.to_string());
+
+        let both = writer().write_samples(&[good, bad]).await.unwrap_err();
+        assert_eq!(both.to_string(), format!("{unbound}\n{malformed}"));
     });
 }

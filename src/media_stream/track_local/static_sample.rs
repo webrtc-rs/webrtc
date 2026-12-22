@@ -162,27 +162,49 @@ impl TrackLocalStaticSample {
             return Err(Error::CodecNotFound);
         };
 
-        let mut write_errs = vec![];
-        // A packet can't carry samples from before and after dropped packets.
-        for run in samples.chunk_by(|_, next| next.prev_dropped_packets == 0) {
-            for mut pkt in self.packetize(ssrc, clock_rate, run).await? {
-                pkt.header.payload_type = payload_type;
-                if let Err(err) = self
-                    .rtp_track
-                    .write_rtp_with_extensions(pkt, extensions)
-                    .await
-                {
-                    write_errs.push(err);
+        let mut packets = vec![];
+        let mut failed = None;
+        if let Some(packetizer) = self.packetizers.get(&ssrc) {
+            // Held for all samples, so that no other writer numbers packets in between.
+            let mut packetizer = packetizer.lock().await;
+            // A packet can't carry samples from before and after dropped packets.
+            for run in samples.chunk_by(|_, next| next.prev_dropped_packets == 0) {
+                match self.packetize(packetizer.as_mut(), ssrc, clock_rate, run) {
+                    Ok(made) => packets.extend(made),
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
                 }
             }
         }
 
-        flatten_errs(write_errs)
+        // Packets made before a failure have their sequence numbers, so they are still sent.
+        let mut write_errs = vec![];
+        for mut pkt in packets {
+            pkt.header.payload_type = payload_type;
+            if let Err(err) = self
+                .rtp_track
+                .write_rtp_with_extensions(pkt, extensions)
+                .await
+            {
+                write_errs.push(err);
+            }
+        }
+
+        match failed {
+            Some(err) if write_errs.is_empty() => Err(err),
+            failed => {
+                write_errs.extend(failed);
+                flatten_errs(write_errs)
+            }
+        }
     }
 
     /// The packets for samples of which only the first can follow dropped packets.
-    async fn packetize(
+    fn packetize(
         &self,
+        packetizer: &mut dyn Packetizer,
         ssrc: SSRC,
         clock_rate: f64,
         samples: &[Sample],
@@ -199,19 +221,17 @@ impl TrackLocalStaticSample {
             return Ok(vec![]);
         };
 
-        // skip packets by the number of previously dropped packets
+        // skip packets by the number of previously dropped packets, which are missing even if
+        // these samples can't be packetized
         if let Some(sequencer) = self.sequencers.get(&ssrc) {
             for _ in 0..first.prev_dropped_packets {
                 sequencer.next_sequence_number();
             }
         }
 
-        let Some(packetizer) = self.packetizers.get(&ssrc) else {
-            return Ok(vec![]);
-        };
-        let mut packetizer = packetizer.lock().await;
         if first.prev_dropped_packets > 0 {
-            packetizer.skip_samples(frames[0].samples * first.prev_dropped_packets as u32);
+            let dropped = first.prev_dropped_packets as u32;
+            packetizer.skip_samples(frames[0].samples.wrapping_mul(dropped));
         }
         // The sample's own instant: when the frame was generated, which is what the
         // absolute-send-time extension should carry — not when this task got round to it.
