@@ -155,7 +155,8 @@ impl TrackLocalStaticSample {
 
         let packets = if let Some(packetizer) = self.packetizers.get(&ssrc) {
             let mut packetizer = packetizer.lock().await;
-            let samples = (sample.duration.as_secs_f64() * clock_rate) as u32;
+            // Rounded: a duration rarely is a whole number of nanoseconds.
+            let samples = (sample.duration.as_secs_f64() * clock_rate).round() as u32;
             if sample.prev_dropped_packets > 0 {
                 packetizer.skip_samples(samples * sample.prev_dropped_packets as u32);
             }

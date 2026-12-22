@@ -133,6 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `TrackLocalStaticSample::write_sample` rounds the duration of a sample to the RTP clock. It rounded
+  down, so the RTP timestamps of 30 fps video fell behind by one unit per frame.
 - **A refused offer no longer makes a later one replace the sockets**
   ([webrtc#1001](https://github.com/webrtc-rs/webrtc/issues/1001)). With
   `with_discard_local_candidates_during_ice_restart`, an offer to restart ICE that
