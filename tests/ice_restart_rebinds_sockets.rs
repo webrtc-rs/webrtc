@@ -305,6 +305,97 @@ async fn ice_restart_rebinds(discard_local_candidates: bool) -> Result<()> {
     Ok(())
 }
 
+/// Only the section whose transport is used counts, not a disabled one before it: neither do new
+/// credentials there mean a restart, nor old ones that there is none.
+async fn a_disabled_section_does_not_count(restart: bool) -> Result<()> {
+    let (gather_tx, mut gather_rx) = channel::<()>(1);
+    let (conn_tx, mut conn_rx) = channel::<()>(1);
+    let (b_gather_tx, mut b_gather_rx) = channel::<()>(1);
+    let (b_conn_tx, mut _b_conn_rx) = channel::<()>(1);
+    let build = |gather_tx, connected_tx| {
+        PeerConnectionBuilder::new()
+            .with_handler(Arc::new(Handler {
+                gather_tx,
+                connected_tx,
+            }))
+            .with_runtime(runtime())
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_discard_local_candidates_during_ice_restart(true)
+                    .build(),
+            )
+            .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+            .build()
+    };
+    let pc_a = build(gather_tx, conn_tx).await?;
+    let pc_b = build(b_gather_tx, b_conn_tx).await?;
+    let _dc = pc_a.create_data_channel("rebind", None).await?;
+
+    let mut ports = vec![];
+    for round in 0..2 {
+        if round == 1 && restart {
+            pc_a.restart_ice().await?;
+        }
+        let offer = pc_a.create_offer(None).await?;
+        pc_a.set_local_description(offer).await?;
+        let _ = timeout(Duration::from_secs(5), gather_rx.recv()).await;
+        let offer = pc_a.local_description().await.expect("offer").sdp;
+
+        // The credentials of the disabled section change if those of the other one do not.
+        let ufrag = if restart { 0 } else { round };
+        let disabled = format!(
+            "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:disabled\r\n\
+             a=ice-ufrag:disabled{ufrag}\r\na=ice-pwd:disableddisableddisabled{ufrag}\r\n"
+        );
+        let offer = offer.replacen("m=application", &format!("{disabled}m=application"), 1);
+        assert!(offer.contains("a=mid:disabled"));
+        pc_b.set_remote_description(RTCSessionDescription::offer(offer)?)
+            .await?;
+        let answer = pc_b.create_answer(None).await?;
+        pc_b.set_local_description(answer).await?;
+        let _ = timeout(Duration::from_secs(5), b_gather_rx.recv()).await;
+        let answer = pc_b.local_description().await.expect("answer").sdp;
+
+        // The offerer does not know of the section.
+        let start = answer.find("m=audio").expect("a section for each offered");
+        let end = answer.find("m=application").expect("data section");
+        let answer = answer[..start].to_owned() + &answer[end..];
+        pc_a.set_remote_description(RTCSessionDescription::answer(answer)?)
+            .await?;
+        if round == 0 {
+            timeout(Duration::from_secs(15), conn_rx.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("timeout: initial connect"))?;
+        }
+        ports.push(local_ports(&pc_b).await?);
+    }
+    wait_ice_connected(&pc_a).await?;
+    wait_ice_connected(&pc_b).await?;
+
+    let [before, after] = &ports[..] else {
+        unreachable!()
+    };
+    assert!(!before.is_empty() && !after.is_empty());
+    if restart {
+        assert!(before.is_disjoint(after), "{before:?} {after:?}");
+    } else {
+        assert_eq!(before, after);
+    }
+    pc_a.close().await?;
+    pc_b.close().await?;
+    Ok(())
+}
+
+#[test]
+fn test_new_credentials_of_a_disabled_section_do_not_rebind() {
+    block_on(a_disabled_section_does_not_count(false)).unwrap();
+}
+
+#[test]
+fn test_ice_restart_beside_a_disabled_section_rebinds() {
+    block_on(a_disabled_section_does_not_count(true)).unwrap();
+}
+
 /// Static ICE credentials must not blind the detector.
 ///
 /// `with_ice_credentials` pins the local ufrag/pwd, and `stage_ice_restart` seeds a restart from

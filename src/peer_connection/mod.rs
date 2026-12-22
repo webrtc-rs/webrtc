@@ -80,7 +80,8 @@ use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
-use rtc::sdp::description::session::ATTR_KEY_INACTIVE;
+use rtc::sdp::description::media::MediaDescription;
+use rtc::sdp::description::session::SessionDescription;
 use rtc::shared::error::{Error, Result};
 pub use rtc::statistics::StatsSelector;
 pub use rtc::statistics::report::{RTCStatsReport, RTCStatsReportEntry};
@@ -933,81 +934,75 @@ pub(crate) struct PeerConnectionRef {
     pub(crate) ice_restart_rebind_pending: AtomicBool,
 }
 
-/// The ICE credentials a description carries, resolved the way the core resolves them.
-///
-/// Session-level `ice-ufrag`/`ice-pwd` win; otherwise the first media section carrying them that
-/// is not `a=inactive`; otherwise an inactive one, for the corner case where every section is.
-/// This mirrors `rtc`'s `extract_ice_details`.
-///
-/// Values are compared exactly, never normalised: the core splits `a=key:value` on the first
-/// colon and keeps the remainder verbatim, so trimming here would let this layer and the core
-/// disagree about whether a restart happened.
-fn ice_credentials(desc: &RTCSessionDescription) -> Option<(String, String)> {
-    let parsed = desc.unmarshal().ok()?;
-
-    let mut ufrag = parsed.attribute("ice-ufrag").map(String::as_str);
-    let mut pwd = parsed.attribute("ice-pwd").map(String::as_str);
-    let (mut backup_ufrag, mut backup_pwd) = (None, None);
-
-    for media in &parsed.media_descriptions {
-        let media_ufrag = media.attribute("ice-ufrag").and_then(|value| value);
-        let media_pwd = media.attribute("ice-pwd").and_then(|value| value);
-
-        if media.attribute("inactive").is_some() {
-            backup_ufrag = backup_ufrag.or(media_ufrag);
-            backup_pwd = backup_pwd.or(media_pwd);
-            continue;
-        }
-        ufrag = ufrag.or(media_ufrag);
-        pwd = pwd.or(media_pwd);
-    }
-
-    Some((
-        ufrag.or(backup_ufrag)?.to_owned(),
-        pwd.or(backup_pwd)?.to_owned(),
-    ))
+/// Whether a section is disabled. One with port 0 and `a=bundle-only` is not (RFC 9143 section 6).
+fn is_disabled(media: &MediaDescription) -> bool {
+    media.media_name.port.value == 0 && media.attribute("bundle-only").is_none()
 }
 
-/// Whether applying `desc` will make the core restart ICE.
+/// The ICE credentials of a section, or else of the session (RFC 8839 section 5.4).
+fn section_ice_credentials(
+    desc: &SessionDescription,
+    media: &MediaDescription,
+) -> Option<(String, String)> {
+    let get = |key| {
+        let own = media.attribute(key).flatten();
+        own.or_else(|| desc.attribute(key).map(String::as_str))
+    };
+    Some((get("ice-ufrag")?.to_owned(), get("ice-pwd")?.to_owned()))
+}
+
+/// The ICE credentials that a description has for the one transport of the connection: those of the
+/// tagged section of its BUNDLE group (RFC 9143 section 7.1.3), or else of the first section.
 ///
-/// A mirror of the core's own condition in `set_remote_description`, clause for clause:
+/// For a remote description this is a forecast. Which sections are accepted is up to the core, and
+/// [`applied_ice_credentials`] tells afterwards. Values are compared exactly, never normalised, as
+/// the core does.
+fn ice_credentials(desc: &RTCSessionDescription) -> Option<(String, String)> {
+    let parsed = desc.unmarshal().ok()?;
+    let sections = || {
+        parsed.media_descriptions.iter().filter(|media| {
+            let kind = media.media_name.media.as_str();
+            !is_disabled(media) && matches!(kind, "audio" | "video" | "application")
+        })
+    };
+    let group = parsed
+        .attribute("group")
+        .and_then(|group| group.strip_prefix("BUNDLE "))
+        .unwrap_or_default();
+    group
+        .split_whitespace()
+        .filter_map(|tag| sections().find(|m| m.attribute("mid").flatten() == Some(tag)))
+        .chain(sections())
+        .find_map(|media| section_ice_credentials(&parsed, media))
+}
+
+/// The remote ICE credentials in use, by `RTCIceTransport.getRemoteParameters()`.
 ///
-/// ```text
-/// is_renegotiation && have_remote_credentials_change(ufrag, pwd) && !we_offer
-/// ```
-///
-/// Mirrored rather than approximated, because the two must not disagree. If this says "restart"
-/// and the core does not, a working transport is replaced mid-session; if the core restarts and
-/// this stays silent, the restarted generation checks over the very transport the restart was
-/// meant to replace — the failure webrtc#868 reports.
-///
-/// Note what is deliberately *not* used: the local credentials. They look like the obvious
-/// signal — a restart does replace them — but
-/// [`with_ice_credentials`](rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder::with_ice_credentials)
-/// pins them and `stage_ice_restart` seeds the restart from exactly those, so a connection with
-/// static credentials would restart without its local ufrag ever changing.
-fn will_restart_ice(core: &RTCPeerConnection, desc: &RTCSessionDescription) -> bool {
-    // `we_offer`: an answer means the restart, if any, is one we asked for, and was already armed
-    // at `restart_ice()`/`create_offer()`. Arming again here would rebind a working transport at
-    // the *next* negotiation, where the cause is far from the symptom.
-    if desc.sdp_type == RTCSdpType::Answer {
-        return false;
+/// `None` before there are any, and also while there is nothing to reach the transport by: that
+/// takes a data channel section, or a sender or receiver that is not inactive.
+fn applied_ice_credentials(core: &mut RTCPeerConnection) -> Option<(String, String)> {
+    let credentials = |transport: rtc::peer_connection::transport::RTCDtlsTransport<'_>| {
+        let parameters = transport.ice_transport().get_remote_parameters()?;
+        Some((parameters.username_fragment, parameters.password))
+    };
+    if let Some(sctp) = core.sctp() {
+        return credentials(sctp.transport());
     }
-
-    // `is_renegotiation` and the credentials to compare against come from the same place: the
-    // last remote description the core actually applied. Reading them from there rather than from
-    // the ICE transport keeps this independent of whether SCTP or a transceiver happens to be
-    // reachable yet.
-    let Some(current) = core.current_remote_description() else {
-        return false;
-    };
-    let (Some((current_ufrag, current_pwd)), Some((ufrag, pwd))) =
-        (ice_credentials(current), ice_credentials(desc))
-    else {
-        return false;
-    };
-
-    ufrag != current_ufrag || pwd != current_pwd
+    let receivers: Vec<_> = core.get_receivers().collect();
+    let senders: Vec<_> = core.get_senders().collect();
+    for id in receivers {
+        let receiver = core.rtp_receiver(id);
+        if let Some(found) = receiver.and_then(|r| r.transport().and_then(credentials)) {
+            return Some(found);
+        }
+    }
+    for id in senders {
+        let sender = core.rtp_sender(id);
+        if let Some(found) = sender.and_then(|s| s.transport().and_then(credentials)) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Whether `c` is a passive ICE-TCP candidate, the only kind this side dials.
@@ -1021,17 +1016,25 @@ fn is_tcp_passive(c: &Candidate) -> bool {
 /// back, and the driver only dials what it is told about — so without this, a peer that puts
 /// its candidates in the SDP instead of trickling them is never dialed over TCP (webrtc#920).
 ///
-/// Follows the core's own rules (`extract_ice_details`): candidates on an `inactive` m-line are
-/// ignored. Anything that does not parse is skipped rather than reported, because by the time
-/// this runs the core has already accepted the description.
-fn remote_tcp_passive_candidates(desc: &RTCSessionDescription) -> Vec<Candidate> {
+/// Only those of the transport with these `credentials` count: not the ones of a disabled section,
+/// or of one with a transport of its own that is not used. Anything that does not parse is skipped
+/// rather than reported, because by the time this runs the core has already accepted the
+/// description.
+fn remote_tcp_passive_candidates(
+    desc: &RTCSessionDescription,
+    credentials: &Option<(String, String)>,
+) -> Vec<Candidate> {
     let Ok(parsed) = desc.unmarshal() else {
         return Vec::new();
     };
     parsed
         .media_descriptions
         .iter()
-        .filter(|m| m.attribute(ATTR_KEY_INACTIVE).is_none())
+        .filter(|m| !is_disabled(m))
+        .filter(|m| {
+            let own = section_ice_credentials(&parsed, m);
+            own.is_none() || own == *credentials
+        })
         .flat_map(|m| m.attributes.iter())
         .filter(|a| a.is_ice_candidate())
         .filter_map(|a| a.value.as_deref())
@@ -1423,28 +1426,36 @@ impl PeerConnection for PeerConnectionImpl {
             let mut core = self.inner.core.lock().await;
             // An answerer is never told a restart is coming: it just receives a description
             // carrying new ICE credentials, and the core restarts implicitly while applying it.
-            // Compare before applying, because the core updates the remote credentials as it goes —
-            // afterwards there is nothing left to compare against.
-            let will_restart = (self.mux_has_pinned_credentials
-                || self.inner.discard_local_candidates_during_ice_restart)
-                && will_restart_ice(&core, &desc);
-            if will_restart {
+            //
+            // Not the local credentials: they look like the obvious signal, but
+            // `with_ice_credentials` pins them, and the restart is seeded from exactly those.
+            let new = ice_credentials(&desc);
+            let expects_new = core
+                .remote_description()
+                .and_then(ice_credentials)
+                .is_some_and(|current| new.as_ref().is_some_and(|new| current != *new));
+            // An answer means that the restart, if any, is one we asked for, and was already armed
+            // at `restart_ice()`/`create_offer()`. Arming again here would rebind a working
+            // transport at the *next* negotiation, where the cause is far from the symptom.
+            let is_offer = desc.sdp_type != RTCSdpType::Answer;
+            if expects_new && is_offer {
+                // It has to be refused before the core restarts.
                 self.check_mux_restart()?;
             }
 
-            // Read before `desc` moves into the core; acted on only once the core accepts it, so
-            // a rejected description never triggers a dial.
-            tcp_passive = remote_tcp_passive_candidates(&desc);
-            remote_restarted = core
-                .remote_description()
-                .and_then(ice_credentials)
-                .zip(ice_credentials(&desc))
-                .is_some_and(|(current, new)| current != new);
-            core.set_remote_description(self.inner.runtime.now(), desc)?;
-            // Only for a description the core accepted: a refused one changes nothing.
-            if will_restart {
+            let before = applied_ice_credentials(&mut core);
+            core.set_remote_description(self.inner.runtime.now(), desc.clone())?;
+            // The core accepted the description: a refused one changes nothing. Which of its
+            // sections count was up to the core, so go by the result if it can be seen.
+            let after = applied_ice_credentials(&mut core);
+            remote_restarted = match (&before, &after) {
+                (Some(before), Some(after)) => before != after,
+                _ => expects_new,
+            };
+            if remote_restarted && is_offer {
                 self.inner.mark_ice_restart_rebind_pending();
             }
+            tcp_passive = remote_tcp_passive_candidates(&desc, &after.or(new));
         }
         if remote_restarted || !tcp_passive.is_empty() {
             // overflow: awaited — producer is the application in `set_remote_description`. One
@@ -1982,6 +1993,10 @@ mod tests {
         }));
     }
 
+    fn tcp_passive_of(desc: &RTCSessionDescription) -> Vec<Candidate> {
+        remote_tcp_passive_candidates(desc, &ice_credentials(desc))
+    }
+
     fn remote_offer(media: &str) -> RTCSessionDescription {
         let sdp = format!(
             "v=0\r\n\
@@ -2011,22 +2026,58 @@ mod tests {
              a=candidate:4 1 tcp 1671430143 10.0.0.1 5002 typ host tcptype so\r\n"
         ));
 
-        let found = remote_tcp_passive_candidates(&desc);
+        let found = tcp_passive_of(&desc);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].address(), "10.0.0.1");
         assert_eq!(found[0].port(), 5001);
         assert_eq!(found[0].tcp_type(), TcpType::Passive);
     }
 
+    // Nobody listens on a transport that is not used.
     #[test]
-    fn remote_tcp_passive_candidates_ignores_inactive_m_line() {
-        let desc = remote_offer(&format!(
-            "{APP_M_LINE}\
-             a=inactive\r\n\
-             a=candidate:1 1 tcp 1671430143 10.0.0.1 5001 typ host tcptype passive\r\n"
-        ));
+    fn remote_tcp_passive_candidates_ignores_other_transports() {
+        let candidate = "a=candidate:1 1 tcp 1671430143 10.0.0.1 5001 typ host tcptype passive";
+        for section in [
+            format!("m=audio 0 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\n{candidate}\r\n"),
+            format!(
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=ice-ufrag:other\r\n\
+                 a=ice-pwd:otherotherotherotherother\r\n{candidate}\r\n"
+            ),
+        ] {
+            let desc = remote_offer(&format!("{APP_M_LINE}{section}"));
+            assert!(tcp_passive_of(&desc).is_empty(), "{section}");
+        }
+    }
 
-        assert!(remote_tcp_passive_candidates(&desc).is_empty());
+    #[test]
+    fn ice_credentials_are_those_of_the_transport() {
+        let section = |port: u16, mid: &str, ufrag: &str| {
+            format!(
+                "m=audio {port} UDP/TLS/RTP/SAVPF 111\r\na=mid:{mid}\r\na=ice-ufrag:{ufrag}\r\n\
+                 a=ice-pwd:{}\r\n",
+                ufrag.repeat(24)
+            )
+        };
+        let (a, b) = (section(9, "0", "a"), section(9, "1", "b"));
+        let session = "a=ice-ufrag:s\r\na=ice-pwd:ssssssssssssssssssssssss\r\n";
+        for (sdp, expected) in [
+            (a.clone() + &b, "a"),
+            (section(0, "0", "a") + &b, "b"),
+            (a.replace("m=audio", "m=text") + &b, "b"),
+            (format!("a=group:BUNDLE 1 0\r\n{a}{b}"), "b"),
+            (
+                format!("a=group:BUNDLE 0 1\r\n{}{b}", section(0, "0", "a")),
+                "b",
+            ),
+            (format!("{session}{a}"), "a"),
+            (
+                format!("{session}m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\n"),
+                "s",
+            ),
+        ] {
+            let (ufrag, _) = ice_credentials(&remote_offer(&sdp)).unwrap();
+            assert_eq!(ufrag, expected, "{sdp}");
+        }
     }
 
     #[test]
@@ -2037,14 +2088,14 @@ mod tests {
              a=candidate:3 1 tcp 1671430143 10.0.0.1 5001 typ host tcptype passive\r\n"
         ));
 
-        let found = remote_tcp_passive_candidates(&desc);
+        let found = tcp_passive_of(&desc);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].port(), 5001);
     }
 
     #[test]
     fn remote_tcp_passive_candidates_empty_without_candidates() {
-        assert!(remote_tcp_passive_candidates(&remote_offer(APP_M_LINE)).is_empty());
+        assert!(tcp_passive_of(&remote_offer(APP_M_LINE)).is_empty());
     }
 }
 

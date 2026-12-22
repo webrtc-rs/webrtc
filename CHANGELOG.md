@@ -140,6 +140,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session as a whole, and offers as endpoints other than browsers make them are handled
   ([webrtc#994](https://github.com/webrtc-rs/webrtc/issues/994) to
   [webrtc#1000](https://github.com/webrtc-rs/webrtc/issues/1000)).
+- **Only the section whose transport is used counts for an ICE restart**
+  ([webrtc#1001](https://github.com/webrtc-rs/webrtc/issues/1001)). The credentials of a disabled
+  section of an offer could make `with_discard_local_candidates_during_ice_restart` replace working
+  sockets, or keep them although ICE restarted. Nor are its ICE-TCP candidates dialed.
 - `SettingEngineBuilder::with_nat_1to1_ips` takes effect again
   ([#985](https://github.com/webrtc-rs/webrtc/issues/985)). With `RTCIceCandidateType::Host`,
   gathered host candidates are advertised at the external IP instead of the private one; with
