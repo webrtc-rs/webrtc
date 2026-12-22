@@ -1,10 +1,15 @@
 //! ICE restart in both directions over a live data channel.
-use crate::chrome_data_channels::{LABEL, chrome_channel};
+use crate::chrome_data_channels::{LABEL, chrome_channel, chrome_channel_to};
 use crate::peer::{Channel, Events, Peer, browser, credentials, js, observe, sdp};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use webrtc::data_channel::DataChannel;
-use webrtc::peer_connection::RTCPeerConnectionState;
+use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
+use webrtc::peer_connection::{
+    PeerConnectionBuilder, RTCPeerConnectionState, SettingEngineBuilder, crypto,
+};
+use webrtc::runtime::default_runtime;
 
 /// Chrome sends `text`; webrtc must get it and echo it back.
 async fn chrome_says(
@@ -127,5 +132,51 @@ chrome_test!(webrtc_restarts_ice, 90, async {
     webrtc_says(&dc, &mut events, "Hello after restart!").await?;
     still_connected(&peer)?;
     peer.pc.close().await?;
+    page.check_clean(&[])
+});
+
+// The application provides webrtc's credentials, the first ones and those of each restart, whoever
+// offers it, and webrtc shares a UDP socket.
+chrome_test!(pinned_credentials_restart, 90, async {
+    const PINNED: (&str, &str) = ("pinnedufrag", "pinnedPasswordForTestingOnly");
+    let runtime = default_runtime().context("no runtime")?;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let mux = UDPMuxDefault::new(runtime, socket, crypto::default_provider()?)?;
+    let provided = |n| (format!("{}{n}", PINNED.0), format!("{}{n}", PINNED.1));
+    let restarts = AtomicUsize::new(0);
+    let settings = SettingEngineBuilder::new()
+        .with_ice_credentials(PINNED.0.into(), PINNED.1.into())
+        .with_ice_restart_credentials(move || {
+            provided(restarts.fetch_add(1, Ordering::Relaxed) + 1)
+        });
+    let builder = PeerConnectionBuilder::new()
+        .with_setting_engine(settings.build())
+        .with_udp_mux(mux.clone());
+    let peer = Peer::build(builder).await?;
+    let (_chrome, page, mut peer, dc) =
+        chrome_channel_to("pinned_credentials_restart", peer).await?;
+    let mut events = observe(dc.clone());
+    chrome_says(&page, &dc, &mut events, "Hello before restart!").await?;
+    let webrtc_before = local_ufrag(&peer).await?;
+    ensure!(webrtc_before == PINNED.0, "webrtc has {webrtc_before}");
+
+    let chrome_before = credentials(&page.eval_str("pc.localDescription.sdp").await?).0;
+    let offer = sdp(&page, "restart()").await?;
+    let answer = peer.answer(&offer).await?;
+    ensure!(credentials(&answer) == provided(1), "answer: {answer}");
+    page.eval(&format!("accept({})", js(&answer))).await?;
+    restarted(&page, &peer, (chrome_before, webrtc_before)).await?;
+    chrome_says(&page, &dc, &mut events, "Hello after Chrome's restart!").await?;
+
+    let before = (credentials(&offer).0, credentials(&answer).0);
+    let offer = peer.offer(true).await?;
+    ensure!(credentials(&offer) == provided(2), "offer: {offer}");
+    let answer = sdp(&page, &format!("reanswer({})", js(&offer))).await?;
+    peer.accept(&answer).await?;
+    restarted(&page, &peer, before).await?;
+    chrome_says(&page, &dc, &mut events, "Hello after webrtc's restart!").await?;
+    still_connected(&peer)?;
+    peer.pc.close().await?;
+    mux.close();
     page.check_clean(&[])
 });

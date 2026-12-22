@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webrtc::data_channel::RTCDataChannelInit;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
-use webrtc::peer_connection::{RTCIceGatheringState, RTCPeerConnectionState};
+use webrtc::peer_connection::{
+    RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
+};
 use webrtc::runtime::{Sender, channel};
 
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -253,6 +255,20 @@ async fn ice_restart_rebinds(discard_local_candidates: bool) -> Result<()> {
         let _ = timeout(Duration::from_secs(5), a_gather_rx.recv()).await;
         let renegotiate_sdp = pc_a.local_description().await.expect("renegotiation offer");
 
+        // Nor must it because of a restart that the core refused in between.
+        let refused: String = renegotiate_sdp
+            .sdp
+            .lines()
+            .map(|line| match line.split_once(':') {
+                Some((key @ ("a=ice-ufrag" | "a=ice-pwd"), value)) => {
+                    format!("{key}:{}\r\n", value.chars().rev().collect::<String>())
+                }
+                _ => format!("{line}\r\n"),
+            })
+            .collect();
+        let refused = RTCSessionDescription::offer(refused + "a=candidate:nonsense\r\n")?;
+        assert!(pc_b.set_remote_description(refused).await.is_err());
+
         pc_b.set_remote_description(renegotiate_sdp).await?;
         let renegotiate_answer = pc_b.create_answer(None).await?;
         pc_b.set_local_description(renegotiate_answer).await?;
@@ -289,12 +305,102 @@ async fn ice_restart_rebinds(discard_local_candidates: bool) -> Result<()> {
     Ok(())
 }
 
+/// Only the section whose transport is used counts, not a disabled one before it: neither do new
+/// credentials there mean a restart, nor old ones that there is none.
+async fn a_disabled_section_does_not_count(restart: bool) -> Result<()> {
+    let (gather_tx, mut gather_rx) = channel::<()>(1);
+    let (conn_tx, mut conn_rx) = channel::<()>(1);
+    let (b_gather_tx, mut b_gather_rx) = channel::<()>(1);
+    let (b_conn_tx, mut _b_conn_rx) = channel::<()>(1);
+    let build = |gather_tx, connected_tx| {
+        PeerConnectionBuilder::new()
+            .with_handler(Arc::new(Handler {
+                gather_tx,
+                connected_tx,
+            }))
+            .with_runtime(runtime())
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_discard_local_candidates_during_ice_restart(true)
+                    .build(),
+            )
+            .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+            .build()
+    };
+    let pc_a = build(gather_tx, conn_tx).await?;
+    let pc_b = build(b_gather_tx, b_conn_tx).await?;
+    let _dc = pc_a.create_data_channel("rebind", None).await?;
+
+    let mut ports = vec![];
+    for round in 0..2 {
+        if round == 1 && restart {
+            pc_a.restart_ice().await?;
+        }
+        let offer = pc_a.create_offer(None).await?;
+        pc_a.set_local_description(offer).await?;
+        let _ = timeout(Duration::from_secs(5), gather_rx.recv()).await;
+        let offer = pc_a.local_description().await.expect("offer").sdp;
+
+        // The credentials of the disabled section change if those of the other one do not.
+        let ufrag = if restart { 0 } else { round };
+        let disabled = format!(
+            "m=audio 0 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\na=mid:disabled\r\n\
+             a=ice-ufrag:disabled{ufrag}\r\na=ice-pwd:disableddisableddisabled{ufrag}\r\n"
+        );
+        let offer = offer.replacen("m=application", &format!("{disabled}m=application"), 1);
+        assert!(offer.contains("a=mid:disabled"));
+        pc_b.set_remote_description(RTCSessionDescription::offer(offer)?)
+            .await?;
+        let answer = pc_b.create_answer(None).await?;
+        pc_b.set_local_description(answer).await?;
+        let _ = timeout(Duration::from_secs(5), b_gather_rx.recv()).await;
+        let answer = pc_b.local_description().await.expect("answer").sdp;
+
+        // The offerer does not know of the section.
+        let start = answer.find("m=audio").expect("a section for each offered");
+        let end = answer.find("m=application").expect("data section");
+        let answer = answer[..start].to_owned() + &answer[end..];
+        pc_a.set_remote_description(RTCSessionDescription::answer(answer)?)
+            .await?;
+        if round == 0 {
+            timeout(Duration::from_secs(15), conn_rx.recv())
+                .await
+                .map_err(|_| anyhow::anyhow!("timeout: initial connect"))?;
+        }
+        ports.push(local_ports(&pc_b).await?);
+    }
+    wait_ice_connected(&pc_a).await?;
+    wait_ice_connected(&pc_b).await?;
+
+    let [before, after] = &ports[..] else {
+        unreachable!()
+    };
+    assert!(!before.is_empty() && !after.is_empty());
+    if restart {
+        assert!(before.is_disjoint(after), "{before:?} {after:?}");
+    } else {
+        assert_eq!(before, after);
+    }
+    pc_a.close().await?;
+    pc_b.close().await?;
+    Ok(())
+}
+
+#[test]
+fn test_new_credentials_of_a_disabled_section_do_not_rebind() {
+    block_on(a_disabled_section_does_not_count(false)).unwrap();
+}
+
+#[test]
+fn test_ice_restart_beside_a_disabled_section_rebinds() {
+    block_on(a_disabled_section_does_not_count(true)).unwrap();
+}
+
 /// Static ICE credentials must not blind the detector.
 ///
-/// `with_ice_credentials` pins the local ufrag/pwd, and `stage_ice_restart` seeds a restart from
-/// exactly those — so on a connection configured this way the *local* credentials never change
-/// across a restart. Detecting restarts by watching them would silently do nothing here, which is
-/// the worst shape of failure for this feature: the setting is on, and nothing rebinds.
+/// `with_ice_credentials` pins the local ufrag/pwd of the first generation only. A restart has to
+/// change both (RFC 8445 section 9), and that is what shows the answerer that it restarted. If they
+/// stayed, this would silently do nothing: the setting is on, and nothing rebinds.
 ///
 /// The *answerer* is the peer that pins its credentials, because the answerer is the side whose
 /// restart is detected rather than requested: the offerer arms explicitly in `restart_ice()` and
@@ -363,8 +469,7 @@ async fn ice_restart_rebinds_with_static_local_credentials() -> Result<()> {
 
     let a_ports_before = local_ports(&pc_a).await?;
 
-    // pc_b initiates. pc_a has to *notice* the restart while applying the offer — and its own
-    // local credentials are pinned, so they do not move when it restarts.
+    // pc_b initiates. pc_a has to *notice* the restart, and its pinned credentials are replaced.
     pc_b.restart_ice().await?;
     let restart_offer = pc_b.create_offer(None).await?;
     pc_b.set_local_description(restart_offer).await?;

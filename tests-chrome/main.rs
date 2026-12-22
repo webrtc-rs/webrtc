@@ -27,6 +27,7 @@ macro_rules! chrome_test {
 mod chrome_data_channels;
 mod chrome_ice_restart;
 mod chrome_media;
+mod chrome_replace_track;
 mod chrome_track_lifecycle;
 mod chrome_transceiver_stop;
 

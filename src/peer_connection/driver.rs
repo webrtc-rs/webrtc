@@ -3838,7 +3838,6 @@ mod tests {
                 driver_stopped: Mutex::new(None),
                 dedicated_reactor: false,
                 is_muxed: false,
-                mux_has_pinned_credentials: false,
             };
             let mut driver = PeerConnectionDriver::<SocketAddr>::new(
                 inner.clone(),
