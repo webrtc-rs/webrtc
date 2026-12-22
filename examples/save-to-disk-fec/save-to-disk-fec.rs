@@ -27,7 +27,7 @@ use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
 use rtc::interceptor::{
-    Attribute, FlexFec03ReceiveBuilder, Interceptor, Packet, Registry, Slot, StreamInfo,
+    Attribute, FlexFec03ReceiveBuilder, Interceptor, Packet, Place, Registry, Slot, StreamInfo,
     TaggedPacket,
 };
 use rtc::media::io::Writer;
@@ -63,13 +63,13 @@ use common::{block_on, runtime};
 /// The FlexFEC-03 payload type, matching what `play-from-disk-fec` offers.
 const FLEX_FEC_PAYLOAD_TYPE: u8 = 49;
 
-/// Where [`RecoveryCounter`] sits: immediately application-ward of `Slot::FecDecoder` (6_000).
+/// Where [`RecoveryCounter`] sits: immediately application-ward of `Slot::FecDecoder`.
 ///
 /// The read walk runs from the wire up to the application, so this is the first thing a packet
 /// meets after the decoder has had its say — the earliest point at which
 /// [`Attribute::RecoveredByFec`] exists to be counted. Anywhere wire-ward of the decoder it would
 /// count nothing and report a recovery rate of zero on a connection recovering perfectly well.
-const RECOVERY_COUNTER_SLOT: usize = 6_500;
+const RECOVERY_COUNTER_PLACE: Place = Slot::FecDecoder.app_side(1);
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -395,12 +395,12 @@ async fn async_main() -> Result<()> {
     // The interceptor chain. Slots decide the order, not the sequence of these calls. On the read
     // walk, from the wire up to the application:
     //
-    //   6_000  FlexFec03Receive — rebuilds media from the repair stream
-    //   6_500  RecoveryCounter  — reports what was rebuilt
+    //   FecDecoder              FlexFec03Receive — rebuilds media from the repair stream
+    //   FecDecoder.app_side(1)  RecoveryCounter  — reports what was rebuilt
     //   …             everything `register_default_interceptors` adds
     let registry = Registry::new()
         .with(Slot::FecDecoder, FlexFec03ReceiveBuilder::new().build())
-        .with(Slot::from(RECOVERY_COUNTER_SLOT), RecoveryCounter::new());
+        .with(RECOVERY_COUNTER_PLACE, RecoveryCounter::new());
     let registry = register_default_interceptors(registry, &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()

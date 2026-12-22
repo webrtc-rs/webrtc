@@ -18,7 +18,7 @@
 //!
 //! # Where the drop sits
 //!
-//! At [`DROP_FILTER_SLOT`], below every built-in interceptor, because it is standing in for the
+//! At [`DROP_FILTER_PLACE`], below every built-in interceptor, because it is standing in for the
 //! network. Anywhere higher and some sender-side mechanism would be told about a loss the network
 //! caused: above the FEC encoder, nothing would ever be protected and the example would recover
 //! nothing; above the NACK responder, dropped packets would never enter the retransmission buffer;
@@ -29,7 +29,7 @@ use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
 use rtc::interceptor::{
-    FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket,
+    FlexFec03SendBuilder, Interceptor, Packet, Place, Registry, Slot, StreamInfo, TaggedPacket,
 };
 use rtc::media::Sample;
 use rtc::media::io::ivf_reader::IVFReader;
@@ -84,13 +84,13 @@ const FLEX_FEC_PAYLOAD_TYPE: u8 = 49;
 const NUM_MEDIA_PACKETS: u32 = 10;
 const NUM_FEC_PACKETS: u32 = 1;
 
-/// Where [`DropFilter`] sits: below `Slot::CongestionControl` (1_000), the lowest built-in slot.
+/// Where [`DropFilter`] sits: closest to the wire, below every built-in interceptor.
 ///
 /// The write walk runs from the application down to the wire, so this is the last thing a
 /// departing packet meets — exactly where a network loss belongs. It matches where pion's
 /// `packetDropInterceptorFactory` ends up, since pion's chain puts the first-registered
 /// interceptor closest to the wire.
-const DROP_FILTER_SLOT: usize = 500;
+const DROP_FILTER_PLACE: Place = Slot::Wire.app_side(1);
 
 // ── CLI ───────────────────────────────────────────────────────────────────────
 
@@ -351,9 +351,9 @@ async fn async_main() -> Result<()> {
     // The interceptor chain. Slots decide the order, not the sequence of these calls. On the write
     // walk, from the application down to the wire:
     //
-    //   5_000  FlexFec03Send  — builds the repair block from the complete media stream
-    //   …             everything `register_default_interceptors` adds
-    //     500  DropFilter     — the "network", discarding media last of all
+    //   FecEncoder        FlexFec03Send — builds the repair block from the complete media stream
+    //   …                 everything `register_default_interceptors` adds
+    //   Wire.app_side(1)  DropFilter    — the "network", discarding media last of all
     let registry = Registry::new()
         .with(
             Slot::FecEncoder,
@@ -362,7 +362,7 @@ async fn async_main() -> Result<()> {
                 .with_num_fec_packets(NUM_FEC_PACKETS)
                 .build(),
         )
-        .with(Slot::from(DROP_FILTER_SLOT), DropFilter::new(drop_one_in));
+        .with(DROP_FILTER_PLACE, DropFilter::new(drop_one_in));
     let registry = register_default_interceptors(registry, &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()

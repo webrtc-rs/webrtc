@@ -331,9 +331,9 @@ async fn build_peer(
     // Both arms mark; they differ in what they are willing to vouch for. Application-most either
     // way, so every interceptor has already seen the whole of the inbound RTCP first.
     let registry = if keyframe_requests_only {
-        registry.with(Slot::from(14_000), RtcpForwarderBuilder::new().build())
+        registry.with(Slot::App.wire_side(1), RtcpForwarderBuilder::new().build())
     } else {
-        registry.with(Slot::from(14_000), DeliverAllRtcp::default())
+        registry.with(Slot::App.wire_side(1), DeliverAllRtcp::default())
     };
 
     let pc = PeerConnectionBuilder::new()

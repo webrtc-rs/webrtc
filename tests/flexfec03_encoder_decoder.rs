@@ -21,8 +21,8 @@
 //! perfectly good recovery mechanism; it is just not the one under test.
 
 use rtc::interceptor::{
-    Attribute, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Registry, Slot,
-    StreamInfo, TaggedPacket,
+    Attribute, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Place, Registry,
+    Slot, StreamInfo, TaggedPacket,
 };
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::media_engine::{
@@ -74,11 +74,11 @@ const MEDIA_PACKETS_TO_SEND: u16 = 200;
 
 /// The drop filter stands in for the network: below every built-in slot, so the packet is gone only
 /// after everything on the sending side has already accounted for it.
-const DROP_FILTER_SLOT: usize = 500;
+const DROP_FILTER_PLACE: Place = Slot::Wire.app_side(1);
 
-/// The recorder sits immediately application-ward of `Slot::FecDecoder` (6_000) — the earliest
+/// The recorder sits immediately application-ward of `Slot::FecDecoder` — the earliest
 /// point at which [`Attribute::RecoveredByFec`] exists to be read.
-const RECOVERY_RECORDER_SLOT: usize = 6_500;
+const RECOVERY_RECORDER_PLACE: Place = Slot::FecDecoder.app_side(1);
 
 // ── Interceptors ──────────────────────────────────────────────────────────────
 
@@ -330,7 +330,7 @@ fn flexfec03_recovers_every_dropped_packet() {
                     .with_num_fec_packets(NUM_FEC_PACKETS)
                     .build(),
             )
-            .with(Slot::from(DROP_FILTER_SLOT), DropFilter::new(dropped_tx));
+            .with(DROP_FILTER_PLACE, DropFilter::new(dropped_tx));
 
         let (off_gather_tx, mut off_gather_rx) = channel(1);
         let (off_conn_tx, mut off_conn_rx) = channel(1);
@@ -373,10 +373,7 @@ fn flexfec03_recovers_every_dropped_packet() {
         let mut answerer_media_engine = media_engine();
         let answerer_registry = Registry::new()
             .with(Slot::FecDecoder, FlexFec03ReceiveBuilder::new().build())
-            .with(
-                Slot::from(RECOVERY_RECORDER_SLOT),
-                RecoveryRecorder::new(arrivals_tx),
-            );
+            .with(RECOVERY_RECORDER_PLACE, RecoveryRecorder::new(arrivals_tx));
 
         let (ans_gather_tx, mut ans_gather_rx) = channel(1);
         let (ans_conn_tx, mut ans_conn_rx) = channel(1);

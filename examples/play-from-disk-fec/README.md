@@ -72,11 +72,11 @@ Two interceptors do the work, and their order is the whole point:
 
 | Slot | Interceptor | Role |
 |---|---|---|
-| 5_000 | `FlexFec03Send` (`Slot::FecEncoder`) | builds the repair block |
+| `Slot::FecEncoder` | `FlexFec03Send` | builds the repair block |
 | … | everything `register_default_interceptors` adds, plus congestion control | |
-| 500 | `DropFilter` (in this example) | the "network", discarding media packets |
+| `Slot::Wire.app_side(1)` | `DropFilter` (in this example) | the "network", discarding media packets |
 
-The write walk runs from the application down to the wire, so the *higher* slot is reached first. The encoder sees the
+The write walk runs from the application down to the wire, so what is closer to the application is reached first. The encoder sees the
 complete media stream and computes repair over it. `DropFilter` then runs last of all — below every built-in
 interceptor — and throws some of that media away. The repair packets still go out, so the browser can reconstruct what
 was lost.

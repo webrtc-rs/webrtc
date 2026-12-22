@@ -333,7 +333,7 @@ async fn run(input_sdp_file: String) -> anyhow::Result<()> {
     // Inbound RTCP is for the interceptors unless one of them marks a packet for the application.
     // Application-most, so every interceptor has already seen the whole of the inbound RTCP before
     // this one narrows it to keyframe requests and marks those.
-    let registry = registry.with(Slot::from(14_000), RtcpForwarderBuilder::new().build());
+    let registry = registry.with(Slot::App.wire_side(1), RtcpForwarderBuilder::new().build());
 
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![

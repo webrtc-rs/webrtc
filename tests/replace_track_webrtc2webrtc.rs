@@ -208,7 +208,7 @@ async fn build_peer(
         .expect("register RTX");
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .expect("default interceptors")
-        .with(Slot::from(14_000), DeliverAllRtcp::default());
+        .with(Slot::App.wire_side(1), DeliverAllRtcp::default());
     let pc = PeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)

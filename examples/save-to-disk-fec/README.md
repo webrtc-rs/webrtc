@@ -75,12 +75,12 @@ Two things, and neither is much code:
   it out and everything still runs: the connection comes up, the file fills, and the sender's induced loss goes
   straight to disk. That silent no-op is why the example prints `FEC negotiated: …` on bind, and says so loudly when
   a media stream binds without a repair SSRC.
-- **`FlexFec03Receive` at `Slot::FecDecoder`** (6_000), wire-ward of everything that inspects sequence numbers. A
+- **`FlexFec03Receive` at `Slot::FecDecoder`**, wire-ward of everything that inspects sequence numbers. A
   rebuilt packet has to be indistinguishable from one that arrived, so it must rejoin the stream before the NACK
   generator — which would otherwise ask the sender for a packet already being rebuilt here — and before the jitter
   buffer, which has to order it along with the rest.
 
-`RecoveryCounter` at slot 6_500 adds nothing to that. It only reports, and it sits immediately application-ward of
+`RecoveryCounter` at `Slot::FecDecoder.app_side(1)` adds nothing to that. It only reports, and it sits immediately application-ward of
 the decoder because that is the earliest point at which `Attribute::RecoveredByFec` exists to be counted. Wire-ward
 of the decoder it would count nothing and report a recovery rate of zero on a connection recovering perfectly well.
 
