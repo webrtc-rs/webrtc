@@ -22,7 +22,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webrtc::data_channel::RTCDataChannelInit;
 use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
-use webrtc::peer_connection::{RTCIceGatheringState, RTCPeerConnectionState};
+use webrtc::peer_connection::{
+    RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription,
+};
 use webrtc::runtime::{Sender, channel};
 
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
@@ -252,6 +254,20 @@ async fn ice_restart_rebinds(discard_local_candidates: bool) -> Result<()> {
         pc_a.set_local_description(renegotiate_offer).await?;
         let _ = timeout(Duration::from_secs(5), a_gather_rx.recv()).await;
         let renegotiate_sdp = pc_a.local_description().await.expect("renegotiation offer");
+
+        // Nor must it because of a restart that the core refused in between.
+        let refused: String = renegotiate_sdp
+            .sdp
+            .lines()
+            .map(|line| match line.split_once(':') {
+                Some((key @ ("a=ice-ufrag" | "a=ice-pwd"), value)) => {
+                    format!("{key}:{}\r\n", value.chars().rev().collect::<String>())
+                }
+                _ => format!("{line}\r\n"),
+            })
+            .collect();
+        let refused = RTCSessionDescription::offer(refused + "a=candidate:nonsense\r\n")?;
+        assert!(pc_b.set_remote_description(refused).await.is_err());
 
         pc_b.set_remote_description(renegotiate_sdp).await?;
         let renegotiate_answer = pc_b.create_answer(None).await?;

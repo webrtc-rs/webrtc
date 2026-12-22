@@ -1423,14 +1423,13 @@ impl PeerConnection for PeerConnectionImpl {
             let mut core = self.inner.core.lock().await;
             // An answerer is never told a restart is coming: it just receives a description
             // carrying new ICE credentials, and the core restarts implicitly while applying it.
-            // Arm before applying, because the core updates the remote credentials as it goes —
+            // Compare before applying, because the core updates the remote credentials as it goes —
             // afterwards there is nothing left to compare against.
-            if (self.mux_has_pinned_credentials
+            let will_restart = (self.mux_has_pinned_credentials
                 || self.inner.discard_local_candidates_during_ice_restart)
-                && will_restart_ice(&core, &desc)
-            {
+                && will_restart_ice(&core, &desc);
+            if will_restart {
                 self.check_mux_restart()?;
-                self.inner.mark_ice_restart_rebind_pending();
             }
 
             // Read before `desc` moves into the core; acted on only once the core accepts it, so
@@ -1442,6 +1441,10 @@ impl PeerConnection for PeerConnectionImpl {
                 .zip(ice_credentials(&desc))
                 .is_some_and(|(current, new)| current != new);
             core.set_remote_description(self.inner.runtime.now(), desc)?;
+            // Only for a description the core accepted: a refused one changes nothing.
+            if will_restart {
+                self.inner.mark_ice_restart_rebind_pending();
+            }
         }
         if remote_restarted || !tcp_passive.is_empty() {
             // overflow: awaited — producer is the application in `set_remote_description`. One
