@@ -255,11 +255,11 @@ async fn start_requester(
     let dc = requester
         .create_data_channel(
             "data",
-            Some(RTCDataChannelInit {
-                ordered: false,
-                max_retransmits: Some(0),
-                ..Default::default()
-            }),
+            Some(
+                RTCDataChannelInit::default()
+                    .with_ordered(false)
+                    .with_max_retransmits(0),
+            ),
         )
         .await?;
     dc.set_buffered_amount_low_threshold(BUFFERED_LOW).await?;

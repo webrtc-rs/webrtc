@@ -70,16 +70,14 @@ fn new_video_track(stream_id: &str, track_id: &str, _ssrc: u32) -> Arc<TrackLoca
         track_id.to_owned(),
         format!("track-{track_id}"),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            codec: RTCRtpCodec {
-                mime_type: "video/VP8".to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: vec![],
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default().with_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type("video/VP8".to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0),
+            ),
+        ],
     )))
 }
 

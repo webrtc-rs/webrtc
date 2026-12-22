@@ -30,14 +30,9 @@
 //!     "track-id".to_owned(),
 //!     "track-label".to_owned(),
 //!     RtpCodecKind::Video,
-//!     vec![RTCRtpEncodingParameters {
-//!         rtp_coding_parameters: RTCRtpCodingParameters {
-//!             ssrc: Some(ssrc),
-//!             ..Default::default()
-//!         },
-//!         codec: video_codec,
-//!         ..Default::default()
-//!     }],
+//!     vec![RTCRtpEncodingParameters::default()
+//!         .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+//!         .with_codec(video_codec)],
 //! ))?;
 //! # let _ = track;
 //! # Ok(())

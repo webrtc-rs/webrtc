@@ -398,7 +398,7 @@ async fn restart_with_check(
     let before = ice_ufrag(&server.pc.local_description().await.expect("answer").sdp);
     let offer = client
         .pc
-        .create_offer(Some(RTCOfferOptions { ice_restart: true }))
+        .create_offer(Some(RTCOfferOptions::default().with_ice_restart(true)))
         .await?;
     client.pc.set_local_description(offer).await?;
     timeout(Duration::from_secs(5), client.gather_rx.recv()).await?;

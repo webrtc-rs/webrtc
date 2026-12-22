@@ -44,10 +44,9 @@ async fn async_main() -> Result<()> {
         shared,
         TrickleExampleConfig {
             name: "trickle-ice-srflx",
-            ice_servers: vec![RTCIceServer {
-                urls: vec![format!("stun:{}", cli.stun_server)],
-                ..Default::default()
-            }],
+            ice_servers: vec![
+                RTCIceServer::default().with_urls(vec![format!("stun:{}", cli.stun_server)]),
+            ],
             ice_transport_policy: RTCIceTransportPolicy::All,
         },
     )

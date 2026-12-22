@@ -177,16 +177,14 @@ impl PeerConnectionEventHandler for AnswererHandler {
 fn vp8_media_engine() -> Result<MediaEngine> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: VIDEO_PAYLOAD_TYPE,
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_VP8.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0),
+            )
+            .with_payload_type(VIDEO_PAYLOAD_TYPE),
         RtpCodecKind::Video,
     )?;
     Ok(media_engine)
@@ -205,20 +203,16 @@ fn video_track() -> Arc<TrackLocalStaticRTP> {
         "provider-test-video".to_owned(),
         "provider-test-label".to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(VIDEO_SSRC),
-                ..Default::default()
-            },
-            codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(VIDEO_SSRC))
+                .with_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_VP8.to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0),
+                ),
+        ],
     )))
 }
 
@@ -296,17 +290,15 @@ async fn connect_and_exchange(offerer: Provider, answerer: Provider) -> Result<(
     // ── Media across the link (SRTP) ──────────────────────────────────────────
     let mut ticker = interval(Duration::from_millis(5));
     for sequence_number in 0u16..60 {
-        let packet = rtc::rtp::packet::Packet {
-            header: rtc::rtp::header::Header {
-                version: 2,
-                payload_type: VIDEO_PAYLOAD_TYPE,
-                sequence_number,
-                timestamp: u32::from(sequence_number).wrapping_mul(3000),
-                ssrc: VIDEO_SSRC,
-                ..Default::default()
-            },
-            payload: bytes::Bytes::from(vec![0xABu8; 120]),
-        };
+        let packet = rtc::rtp::packet::Packet::new(
+            rtc::rtp::header::Header::default()
+                .with_version(2)
+                .with_payload_type(VIDEO_PAYLOAD_TYPE)
+                .with_sequence_number(sequence_number)
+                .with_timestamp(u32::from(sequence_number).wrapping_mul(3000))
+                .with_ssrc(VIDEO_SSRC),
+            bytes::Bytes::from(vec![0xABu8; 120]),
+        );
         let _ = track.write_rtp(packet).await;
         let _ = ticker.tick().await;
     }

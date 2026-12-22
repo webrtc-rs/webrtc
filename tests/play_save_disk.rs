@@ -129,11 +129,11 @@ async fn stream_video(
 
         video_track
             .sample_writer(ssrc, payload_type)
-            .write_sample(&Sample {
-                data: frame.freeze(),
-                duration: Duration::from_secs(1),
-                ..Sample::new(Instant::now())
-            })
+            .write_sample(
+                &Sample::new(Instant::now())
+                    .with_data(frame.freeze())
+                    .with_duration(Duration::from_secs(1)),
+            )
             .await?;
 
         let _ = ticker.tick().await;
@@ -169,11 +169,11 @@ async fn stream_audio(
 
         audio_track
             .sample_writer(ssrc, payload_type)
-            .write_sample(&Sample {
-                data: page_data.freeze(),
-                duration: sample_duration,
-                ..Sample::new(Instant::now())
-            })
+            .write_sample(
+                &Sample::new(Instant::now())
+                    .with_data(page_data.freeze())
+                    .with_duration(sample_duration),
+            )
             .await?;
 
         let _ = ticker.tick().await;
@@ -208,20 +208,18 @@ fn test_play_from_disk_streaming() {
                     "video-track".to_owned(),
                     "video-label".to_owned(),
                     RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(video_ssrc),
-                            ..Default::default()
-                        },
-                        codec: RTCRtpCodec {
-                            mime_type: MIME_TYPE_VP8.to_owned(),
-                            clock_rate: 90000,
-                            channels: 0,
-                            sdp_fmtp_line: String::new(),
-                            rtcp_feedback: vec![],
-                        },
-                        ..Default::default()
-                    }],
+                    vec![
+                        RTCRtpEncodingParameters::default()
+                            .with_rtp_coding_parameters(
+                                RTCRtpCodingParameters::default().with_ssrc(video_ssrc),
+                            )
+                            .with_codec(
+                                RTCRtpCodec::default()
+                                    .with_mime_type(MIME_TYPE_VP8.to_owned())
+                                    .with_clock_rate(90000)
+                                    .with_channels(0),
+                            ),
+                    ],
                 ),
             )
             .unwrap(),
@@ -236,20 +234,18 @@ fn test_play_from_disk_streaming() {
                     "audio-track".to_owned(),
                     "audio-label".to_owned(),
                     RtpCodecKind::Audio,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(audio_ssrc),
-                            ..Default::default()
-                        },
-                        codec: RTCRtpCodec {
-                            mime_type: MIME_TYPE_OPUS.to_owned(),
-                            clock_rate: 48000,
-                            channels: 2,
-                            sdp_fmtp_line: String::new(),
-                            rtcp_feedback: vec![],
-                        },
-                        ..Default::default()
-                    }],
+                    vec![
+                        RTCRtpEncodingParameters::default()
+                            .with_rtp_coding_parameters(
+                                RTCRtpCodingParameters::default().with_ssrc(audio_ssrc),
+                            )
+                            .with_codec(
+                                RTCRtpCodec::default()
+                                    .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                                    .with_clock_rate(48000)
+                                    .with_channels(2),
+                            ),
+                    ],
                 ),
             )
             .unwrap(),

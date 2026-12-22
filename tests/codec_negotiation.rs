@@ -31,17 +31,14 @@ struct TestHandler;
 impl PeerConnectionEventHandler for TestHandler {}
 
 fn video_codec(mime_type: &str, payload_type: u8) -> RTCRtpCodecParameters {
-    RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: mime_type.to_owned(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: String::new(),
-            rtcp_feedback: vec![],
-        },
-        payload_type,
-        ..Default::default()
-    }
+    RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(mime_type.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0),
+        )
+        .with_payload_type(payload_type)
 }
 
 fn video_media_engine(codecs: &[RTCRtpCodecParameters]) -> MediaEngine {
@@ -59,15 +56,13 @@ fn encoding(
     ssrc: u32,
     rid: Option<&str>,
 ) -> RTCRtpEncodingParameters {
-    RTCRtpEncodingParameters {
-        rtp_coding_parameters: RTCRtpCodingParameters {
-            rid: rid.unwrap_or_default().to_string(),
-            ssrc: Some(ssrc),
-            ..Default::default()
-        },
-        codec: codec.rtp_codec.clone(),
-        ..Default::default()
-    }
+    RTCRtpEncodingParameters::default()
+        .with_rtp_coding_parameters(
+            RTCRtpCodingParameters::default()
+                .with_rid(rid.unwrap_or_default().to_string())
+                .with_ssrc(ssrc),
+        )
+        .with_codec(codec.rtp_codec.clone())
 }
 
 fn non_simulcast_encodings(
@@ -171,11 +166,11 @@ fn test_add_transceiver_from_kind_negotiates_non_first_codec() {
         let transceiver = offerer
             .add_transceiver_from_kind(
                 RtpCodecKind::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![],
-                    send_encodings: non_simulcast_encodings(&vp8, &h264),
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Sendonly)
+                        .with_send_encodings(non_simulcast_encodings(&vp8, &h264)),
+                ),
             )
             .await
             .unwrap();
@@ -242,11 +237,10 @@ fn test_add_transceiver_from_track_negotiates_non_first_codec() {
         let transceiver = offerer
             .add_transceiver_from_track(
                 track,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![],
-                    send_encodings: vec![],
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Sendonly),
+                ),
             )
             .await
             .unwrap();
@@ -367,11 +361,11 @@ fn test_add_transceiver_from_kind_preserves_simulcast() {
         let transceiver = offerer
             .add_transceiver_from_kind(
                 RtpCodecKind::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![],
-                    send_encodings: simulcast_encodings(&vp8),
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Sendonly)
+                        .with_send_encodings(simulcast_encodings(&vp8)),
+                ),
             )
             .await
             .unwrap();
@@ -421,11 +415,10 @@ fn test_add_transceiver_from_track_preserves_simulcast() {
         let transceiver = offerer
             .add_transceiver_from_track(
                 video_track(simulcast_encodings(&vp8)),
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![],
-                    send_encodings: vec![],
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Sendonly),
+                ),
             )
             .await
             .unwrap();
@@ -522,11 +515,11 @@ fn test_add_transceiver_from_kind_rejects_invalid_rid_mix() {
         let result = offerer
             .add_transceiver_from_kind(
                 RtpCodecKind::Video,
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![],
-                    send_encodings: invalid_mixed_encodings(&vp8, &h264),
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Sendonly)
+                        .with_send_encodings(invalid_mixed_encodings(&vp8, &h264)),
+                ),
             )
             .await;
 
@@ -548,11 +541,10 @@ fn test_add_transceiver_from_track_rejects_invalid_rid_mix() {
         let result = offerer
             .add_transceiver_from_track(
                 video_track(invalid_mixed_encodings(&vp8, &h264)),
-                Some(RTCRtpTransceiverInit {
-                    direction: RTCRtpTransceiverDirection::Sendonly,
-                    streams: vec![],
-                    send_encodings: vec![],
-                }),
+                Some(
+                    RTCRtpTransceiverInit::default()
+                        .with_direction(RTCRtpTransceiverDirection::Sendonly),
+                ),
             )
             .await;
 

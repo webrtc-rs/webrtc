@@ -198,11 +198,11 @@ async fn run_negotiated() -> Result<()> {
     let mut answerer = build_peer(runtime.clone()).await?;
 
     let negotiated = || {
-        Some(RTCDataChannelInit {
-            negotiated: Some(0),
-            ordered: true,
-            ..Default::default()
-        })
+        Some(
+            RTCDataChannelInit::default()
+                .with_negotiated(0)
+                .with_ordered(true),
+        )
     };
     let offerer_dc = offerer.pc.create_data_channel("", negotiated()).await?;
     let _answerer_dc = answerer.pc.create_data_channel("", negotiated()).await?;

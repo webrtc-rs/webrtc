@@ -204,16 +204,11 @@ async fn start_requester(
     // example and pion's). FLOW_ORDERED=1 switches to ordered + reliable (no
     // max_retransmits), matching the batch-drain issue-101 comment's harness.
     let dc_init = if bench.ordered {
-        RTCDataChannelInit {
-            ordered: true,
-            ..Default::default()
-        }
+        RTCDataChannelInit::default().with_ordered(true)
     } else {
-        RTCDataChannelInit {
-            ordered: false,
-            max_retransmits: Some(0),
-            ..Default::default()
-        }
+        RTCDataChannelInit::default()
+            .with_ordered(false)
+            .with_max_retransmits(0)
     };
     let dc = requester.create_data_channel("data", Some(dc_init)).await?;
     dc.set_buffered_amount_low_threshold(BUFFERED_LOW).await?;

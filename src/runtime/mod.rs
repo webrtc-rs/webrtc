@@ -237,6 +237,7 @@ pub trait AsyncInterval: Send + Sync {
 
 /// Returned by [`timeout`] when the deadline expires before the future completes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Elapsed;
 
 impl std::fmt::Display for Elapsed {

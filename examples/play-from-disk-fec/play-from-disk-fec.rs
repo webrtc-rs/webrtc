@@ -322,32 +322,29 @@ async fn async_main() -> Result<()> {
     // Create a MediaEngine object to configure the supported codec
     let mut media_engine = MediaEngine::default();
 
-    let video_codec = RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_VP8.to_owned(),
-            clock_rate: 90000,
-            channels: 0,
-            sdp_fmtp_line: "".to_owned(),
-            rtcp_feedback: vec![],
-        },
-        payload_type: 96,
-    };
+    let video_codec = RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_VP8.to_owned())
+                .with_clock_rate(90000)
+                .with_channels(0),
+        )
+        .with_payload_type(96);
     media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
 
     // The repair stream is a codec in its own right, and both halves of the association have to be
     // negotiated: a FEC SSRC with no payload type is not a usable repair flow, and the encoder
     // declines to bind without both.
     media_engine.register_codec(
-        RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_FLEX_FEC03.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "repair-window=10000000".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: FLEX_FEC_PAYLOAD_TYPE,
-        },
+        RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_FLEX_FEC03.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0)
+                    .with_sdp_fmtp_line("repair-window=10000000".to_owned()),
+            )
+            .with_payload_type(FLEX_FEC_PAYLOAD_TYPE),
         RtpCodecKind::Video,
     )?;
 
@@ -369,10 +366,9 @@ async fn async_main() -> Result<()> {
     let registry = register_default_interceptors(registry, &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let (done_tx, mut done_rx) = channel::<()>(1);
@@ -409,18 +405,18 @@ async fn async_main() -> Result<()> {
             "webrtc-rs-track-id-video".to_owned(),
             "webrtc-rs-track-label-video".to_owned(),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    // The other half of the repair association: the SSRC the encoder sends repair
-                    // packets on, and the one `DropFilter` exempts. Naming it here rather than
-                    // letting one be minted keeps every SSRC this example puts on the wire explicit.
-                    fec: Some(RTCRtpFecParameters { ssrc: fec_ssrc }),
-                    ..Default::default()
-                },
-                codec: video_codec.rtp_codec.clone(),
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(
+                        RTCRtpCodingParameters::default()
+                            .with_ssrc(ssrc)
+                            // The other half of the repair association: the SSRC the encoder sends repair
+                            // packets on, and the one `DropFilter` exempts. Naming it here rather than
+                            // letting one be minted keeps every SSRC this example puts on the wire explicit.
+                            .with_fec(RTCRtpFecParameters::default().with_ssrc(fec_ssrc)),
+                    )
+                    .with_codec(video_codec.rtp_codec.clone()),
+            ],
         ),
     )?);
     let sender = peer_connection
@@ -545,11 +541,11 @@ async fn stream_video(
 
         video_track
             .sample_writer(ssrc, payload_type)
-            .write_sample(&Sample {
-                data: frame.freeze(),
-                duration: Duration::from_secs(1),
-                ..Sample::new(Instant::now())
-            })
+            .write_sample(
+                &Sample::new(Instant::now())
+                    .with_data(frame.freeze())
+                    .with_duration(Duration::from_secs(1)),
+            )
             .await?;
 
         let _ = ticker.tick().await;

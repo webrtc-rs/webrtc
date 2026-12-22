@@ -136,15 +136,11 @@ async fn run() -> Result<()> {
 
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![
-            RTCIceServer {
-                urls: vec![format!("stun:{BLACKHOLE}:3478")],
-                ..Default::default()
-            },
-            RTCIceServer {
-                urls: vec![format!("turn:{BLACKHOLE}:3478?transport=udp")],
-                username: "user".to_owned(),
-                credential: "pass".to_owned(),
-            },
+            RTCIceServer::default().with_urls(vec![format!("stun:{BLACKHOLE}:3478")]),
+            RTCIceServer::default()
+                .with_urls(vec![format!("turn:{BLACKHOLE}:3478?transport=udp")])
+                .with_username("user".to_owned())
+                .with_credential("pass".to_owned()),
         ])
         .build();
 

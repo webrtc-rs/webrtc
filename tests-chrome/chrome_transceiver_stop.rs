@@ -52,25 +52,20 @@ fn make_track(video: bool, ssrc: u32) -> Arc<TrackLocalStaticRTP> {
     let (kind, codec, id) = if video {
         (
             RtpCodecKind::Video,
-            RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90_000,
-                channels: 0,
-                sdp_fmtp_line: String::new(),
-                rtcp_feedback: vec![],
-            },
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_VP8.to_owned())
+                .with_clock_rate(90_000)
+                .with_channels(0),
             format!("video-{ssrc}"),
         )
     } else {
         (
             RtpCodecKind::Audio,
-            RTCRtpCodec {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                clock_rate: 48_000,
-                channels: 2,
-                sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-                rtcp_feedback: vec![],
-            },
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                .with_clock_rate(48_000)
+                .with_channels(2)
+                .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned()),
             format!("audio-{ssrc}"),
         )
     };
@@ -79,14 +74,11 @@ fn make_track(video: bool, ssrc: u32) -> Arc<TrackLocalStaticRTP> {
         id.clone(),
         id,
         kind,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec,
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                .with_codec(codec),
+        ],
     );
     Arc::new(TrackLocalStaticRTP::new(track))
 }
@@ -101,10 +93,10 @@ async fn add_media(
         .pc
         .add_transceiver_from_track(
             track.clone(),
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Sendrecv,
-                ..Default::default()
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Sendrecv),
+            ),
         )
         .await?;
     Ok((tr, track))

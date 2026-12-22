@@ -67,23 +67,22 @@ async fn async_main() -> Result<()> {
 
     let mut ice_servers = vec![];
     if cli.enable_srflx {
-        ice_servers.push(RTCIceServer {
-            urls: vec![format!("stun:{}", cli.stun_server)],
-            ..Default::default()
-        });
+        ice_servers
+            .push(RTCIceServer::default().with_urls(vec![format!("stun:{}", cli.stun_server)]));
     }
     if cli.enable_relay {
         let (turn_username, turn_password) = cli.turn_user.split_once('=').ok_or_else(|| {
             anyhow::anyhow!("Invalid TURN credentials format. Use: username=password")
         })?;
-        ice_servers.push(RTCIceServer {
-            urls: vec![format!(
-                "turn:{}:{}?transport=udp",
-                cli.turn_host, cli.turn_port
-            )],
-            username: turn_username.to_owned(),
-            credential: turn_password.to_owned(),
-        });
+        ice_servers.push(
+            RTCIceServer::default()
+                .with_urls(vec![format!(
+                    "turn:{}:{}?transport=udp",
+                    cli.turn_host, cli.turn_port
+                )])
+                .with_username(turn_username.to_owned())
+                .with_credential(turn_password.to_owned()),
+        );
     }
 
     // Set policy: if we only enabled relay (and not host/srflx), set policy to Relay.

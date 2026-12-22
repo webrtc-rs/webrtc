@@ -164,10 +164,9 @@ impl PeerConnectionEventHandler for MyHandler {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Configure the peer connection
     let config = RTCConfigurationBuilder::default()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_owned()]),
+        ])
         .build();
 
     // 3. Choose the crypto provider (optional).
@@ -186,7 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
         .with_setting_engine(setting_engine)
-        .with_runtime(Arc::new(TokioRuntime))
+        .with_runtime(Arc::new(TokioRuntime::default()))
         .with_handler(Arc::new(MyHandler))
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .build()

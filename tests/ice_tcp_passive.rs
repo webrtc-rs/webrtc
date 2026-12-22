@@ -175,11 +175,11 @@ async fn pair(answerer: Transport) -> (Peer, Peer) {
 
 async fn trickle(peer: &Peer, addr: SocketAddr) {
     peer.pc
-        .add_ice_candidate(RTCIceCandidateInit {
-            candidate: passive_candidate(addr),
-            sdp_mid: Some("0".to_owned()),
-            ..Default::default()
-        })
+        .add_ice_candidate(
+            RTCIceCandidateInit::default()
+                .with_candidate(passive_candidate(addr))
+                .with_sdp_mid("0".to_owned()),
+        )
         .await
         .unwrap();
     sleep(SETTLE).await;

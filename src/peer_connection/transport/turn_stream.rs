@@ -372,6 +372,11 @@ async fn run_handshake(
                     .map_err(TurnTlsHandshakeError::Stream)?;
                 return Ok(secured);
             }
+            _ => {
+                return Err(TurnTlsHandshakeError::Stream(io::Error::other(
+                    "the TLS handshake reached a state this version does not know",
+                )));
+            }
         }
     }
 }
@@ -542,6 +547,7 @@ pub(crate) mod test_support {
                     server.receive(&stream.take_outgoing());
                     return (stream, server);
                 }
+                other => panic!("unexpected handshake state {other:?}"),
             }
         }
     }

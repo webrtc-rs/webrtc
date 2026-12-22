@@ -177,20 +177,18 @@ async fn add_video(r: Request<Body>, state: Arc<AppState>) -> Result<Response<Bo
                 format!("webrtc-rs-track-id-{}", rand::random::<u32>()),
                 format!("webrtc-rs-track-label-{}", rand::random::<u32>()),
                 RtpCodecKind::Video,
-                vec![RTCRtpEncodingParameters {
-                    rtp_coding_parameters: RTCRtpCodingParameters {
-                        ssrc: Some(rand::random::<u32>()),
-                        ..Default::default()
-                    },
-                    codec: RTCRtpCodec {
-                        mime_type: MIME_TYPE_VP8.to_owned(),
-                        clock_rate: 90000,
-                        channels: 0,
-                        sdp_fmtp_line: "".to_owned(),
-                        rtcp_feedback: vec![],
-                    },
-                    ..Default::default()
-                }],
+                vec![
+                    RTCRtpEncodingParameters::default()
+                        .with_rtp_coding_parameters(
+                            RTCRtpCodingParameters::default().with_ssrc(rand::random::<u32>()),
+                        )
+                        .with_codec(
+                            RTCRtpCodec::default()
+                                .with_mime_type(MIME_TYPE_VP8.to_owned())
+                                .with_clock_rate(90000)
+                                .with_channels(0),
+                        ),
+                ],
             ),
         )
         .unwrap(),
@@ -538,11 +536,11 @@ async fn write_video_to_track(
 
         video_track
             .sample_writer(ssrc, payload_type)
-            .write_sample(&Sample {
-                data: frame.freeze(),
-                duration: Duration::from_secs(1),
-                ..Sample::new(Instant::now())
-            })
+            .write_sample(
+                &Sample::new(Instant::now())
+                    .with_data(frame.freeze())
+                    .with_duration(Duration::from_secs(1)),
+            )
             .await?;
 
         let _ = ticker.tick().await;

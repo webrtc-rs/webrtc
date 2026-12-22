@@ -75,17 +75,14 @@ fn test_media_rejection_audio_rejected_video_connected() {
 
         // Answerer MediaEngine: Video ONLY
         let mut answerer_media = MediaEngine::default();
-        let video_codec = RTCRtpCodecParameters {
-            rtp_codec: RTCRtpCodec {
-                mime_type: MIME_TYPE_VP8.to_owned(),
-                clock_rate: 90000,
-                channels: 0,
-                sdp_fmtp_line: "".to_owned(),
-                rtcp_feedback: vec![],
-            },
-            payload_type: 96,
-            ..Default::default()
-        };
+        let video_codec = RTCRtpCodecParameters::default()
+            .with_rtp_codec(
+                RTCRtpCodec::default()
+                    .with_mime_type(MIME_TYPE_VP8.to_owned())
+                    .with_clock_rate(90000)
+                    .with_channels(0),
+            )
+            .with_payload_type(96);
         answerer_media
             .register_codec(video_codec, RtpCodecKind::Video)
             .unwrap();

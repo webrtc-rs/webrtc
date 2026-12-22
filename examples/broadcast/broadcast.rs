@@ -79,10 +79,9 @@ impl PeerConnectionEventHandler for BroadcastHandler {
                 futures::pin_mut!(timeout);
                 futures::select! {
                     _ = timeout.fuse() => {
-                        result = pli_track.write_rtcp(vec![Box::new(PictureLossIndication {
-                            sender_ssrc: 0,
-                            media_ssrc,
-                        })]).await;
+                        result = pli_track.write_rtcp(vec![Box::new(PictureLossIndication::default()
+.with_sender_ssrc(0)
+.with_media_ssrc(media_ssrc))]).await;
                     }
                 };
             }
@@ -215,10 +214,9 @@ async fn async_main() -> Result<()> {
     let broadcaster_registry =
         register_default_interceptors(Registry::new(), &mut broadcaster_media_engine)?;
     let broadcaster_config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let broadcaster_pc: Arc<dyn PeerConnection> = Arc::new(
@@ -236,10 +234,10 @@ async fn async_main() -> Result<()> {
     broadcaster_pc
         .add_transceiver_from_kind(
             RtpCodecKind::Video,
-            Some(RTCRtpTransceiverInit {
-                direction: RTCRtpTransceiverDirection::Recvonly,
-                ..Default::default()
-            }),
+            Some(
+                RTCRtpTransceiverInit::default()
+                    .with_direction(RTCRtpTransceiverDirection::Recvonly),
+            ),
         )
         .await?;
 
@@ -275,109 +273,103 @@ async fn async_main() -> Result<()> {
         println!("\nCurl a base64 SDP to start a viewer peer connection");
 
         futures::select! {
-            line_opt = sdp_chan_rx.recv().fuse() => {
-                let line = match line_opt {
-                    Some(l) => l,
-                    None => { println!("SDP channel closed"); break; }
-                };
+                    line_opt = sdp_chan_rx.recv().fuse() => {
+                        let line = match line_opt {
+                            Some(l) => l,
+                            None => { println!("SDP channel closed"); break; }
+                        };
 
-                let desc_data = signal::decode(line.as_str())?;
-                let viewer_offer = serde_json::from_str::<RTCSessionDescription>(&desc_data)?;
+                        let desc_data = signal::decode(line.as_str())?;
+                        let viewer_offer = serde_json::from_str::<RTCSessionDescription>(&desc_data)?;
 
-                let (viewer_gather_tx, mut viewer_gather_rx) = channel::<()>(1);
-                let viewer_handler = Arc::new(ViewerHandler {
-                    gather_complete_tx: viewer_gather_tx,
-                });
+                        let (viewer_gather_tx, mut viewer_gather_rx) = channel::<()>(1);
+                        let viewer_handler = Arc::new(ViewerHandler {
+                            gather_complete_tx: viewer_gather_tx,
+                        });
 
-                let mut viewer_media_engine = MediaEngine::default();
-                viewer_media_engine.register_default_codecs()?;
-                let viewer_registry =
-                    register_default_interceptors(Registry::new(), &mut viewer_media_engine)?;
-                let viewer_config = RTCConfigurationBuilder::new()
-                    .with_ice_servers(vec![RTCIceServer {
-                        urls: vec!["stun:stun.l.google.com:19302".to_string()],
-                        ..Default::default()
-                    }])
-                    .build();
+                        let mut viewer_media_engine = MediaEngine::default();
+                        viewer_media_engine.register_default_codecs()?;
+                        let viewer_registry =
+                            register_default_interceptors(Registry::new(), &mut viewer_media_engine)?;
+                        let viewer_config = RTCConfigurationBuilder::new()
+                            .with_ice_servers(vec![RTCIceServer::default()
+        .with_urls(vec!["stun:stun.l.google.com:19302".to_string()])])
+                            .build();
 
-                let viewer_pc: Arc<dyn PeerConnection> = Arc::new(
-                    PeerConnectionBuilder::new()
-                        .with_configuration(viewer_config)
-                        .with_media_engine(viewer_media_engine)
-                        .with_interceptor_registry(viewer_registry)
-                        .with_handler(viewer_handler as Arc<dyn PeerConnectionEventHandler>)
-                        .with_runtime(runtime.clone())
-                        .with_udp_addrs(vec![format!("{}:0", signal::get_local_ip())])
-                        .build()
-                        .await?,
-                );
+                        let viewer_pc: Arc<dyn PeerConnection> = Arc::new(
+                            PeerConnectionBuilder::new()
+                                .with_configuration(viewer_config)
+                                .with_media_engine(viewer_media_engine)
+                                .with_interceptor_registry(viewer_registry)
+                                .with_handler(viewer_handler as Arc<dyn PeerConnectionEventHandler>)
+                                .with_runtime(runtime.clone())
+                                .with_udp_addrs(vec![format!("{}:0", signal::get_local_ip())])
+                                .build()
+                                .await?,
+                        );
 
-                // Each viewer gets its own track with a unique SSRC
-                let viewer_ssrc = rand::random::<u32>();
-                let viewer_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-                    format!("webrtc-rs-broadcast-{}", viewer_ssrc),
-                    format!("webrtc-rs-broadcast-track-{}", viewer_ssrc),
-                    format!("webrtc-rs-broadcast-{}", viewer_ssrc),
-                    RtpCodecKind::Video,
-                    vec![RTCRtpEncodingParameters {
-                        rtp_coding_parameters: RTCRtpCodingParameters {
-                            ssrc: Some(viewer_ssrc),
-                            ..Default::default()
-                        },
-                        codec: broadcaster_codec.clone(),
-                        ..Default::default()
-                    }],
-                )));
+                        // Each viewer gets its own track with a unique SSRC
+                        let viewer_ssrc = rand::random::<u32>();
+                        let viewer_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+                            format!("webrtc-rs-broadcast-{}", viewer_ssrc),
+                            format!("webrtc-rs-broadcast-track-{}", viewer_ssrc),
+                            format!("webrtc-rs-broadcast-{}", viewer_ssrc),
+                            RtpCodecKind::Video,
+                            vec![RTCRtpEncodingParameters::default()
+        .with_rtp_coding_parameters(RTCRtpCodingParameters::default()
+        .with_ssrc(viewer_ssrc))
+        .with_codec(broadcaster_codec.clone())],
+                        )));
 
-                viewer_pc
-                    .add_track(Arc::clone(&viewer_track) as Arc<dyn TrackLocal>)
-                    .await?;
+                        viewer_pc
+                            .add_track(Arc::clone(&viewer_track) as Arc<dyn TrackLocal>)
+                            .await?;
 
-                viewer_pc.set_remote_description(viewer_offer).await?;
-                let viewer_answer = viewer_pc.create_answer(None).await?;
-                viewer_pc.set_local_description(viewer_answer).await?;
+                        viewer_pc.set_remote_description(viewer_offer).await?;
+                        let viewer_answer = viewer_pc.create_answer(None).await?;
+                        viewer_pc.set_local_description(viewer_answer).await?;
 
-                let _ = viewer_gather_rx.recv().await;
+                        let _ = viewer_gather_rx.recv().await;
 
-                if let Some(local_desc) = viewer_pc.local_description().await {
-                    let json_str = serde_json::to_string(&local_desc)?;
-                    let b64 = signal::encode(&json_str);
-                    println!("Viewer answer:\n{b64}");
-                } else {
-                    println!("generate viewer local_description failed!");
-                }
+                        if let Some(local_desc) = viewer_pc.local_description().await {
+                            let json_str = serde_json::to_string(&local_desc)?;
+                            let b64 = signal::encode(&json_str);
+                            println!("Viewer answer:\n{b64}");
+                        } else {
+                            println!("generate viewer local_description failed!");
+                        }
 
-                // Each viewer subscribes to the broadcast channel and gets its own receiver
-                let mut viewer_rx = broadcast_tx.subscribe();
+                        // Each viewer subscribes to the broadcast channel and gets its own receiver
+                        let mut viewer_rx = broadcast_tx.subscribe();
 
-                // Spawn a per-viewer task: reads packets and writes to this viewer's track
-                runtime.spawn(Box::pin(async move {
-                    loop {
-                        match viewer_rx.recv().await {
-                            Ok(mut packet) => {
-                                packet.header.ssrc = viewer_ssrc;
-                                if let Err(err) = viewer_track.write_rtp(packet).await {
-                                    println!("viewer write_rtp error: {err}");
-                                    break;
+                        // Spawn a per-viewer task: reads packets and writes to this viewer's track
+                        runtime.spawn(Box::pin(async move {
+                            loop {
+                                match viewer_rx.recv().await {
+                                    Ok(mut packet) => {
+                                        packet.header.ssrc = viewer_ssrc;
+                                        if let Err(err) = viewer_track.write_rtp(packet).await {
+                                            println!("viewer write_rtp error: {err}");
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break, // closed or lagged
                                 }
                             }
-                            Err(_) => break, // closed or lagged
-                        }
-                    }
-                }));
+                        }));
 
-                viewer_pcs.push(viewer_pc);
-                println!("Total active viewer connections: {}", viewer_pcs.len());
-            }
-            _ = done_rx.recv().fuse() => {
-                println!("Broadcaster disconnected, shutting down.");
-                break;
-            }
-            _ = ctrlc_rx.recv().fuse() => {
-                println!("Received ctrl-c, shutting down.");
-                break;
-            }
-        }
+                        viewer_pcs.push(viewer_pc);
+                        println!("Total active viewer connections: {}", viewer_pcs.len());
+                    }
+                    _ = done_rx.recv().fuse() => {
+                        println!("Broadcaster disconnected, shutting down.");
+                        break;
+                    }
+                    _ = ctrlc_rx.recv().fuse() => {
+                        println!("Received ctrl-c, shutting down.");
+                        break;
+                    }
+                }
     }
 
     for pc in &viewer_pcs {

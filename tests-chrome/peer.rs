@@ -134,7 +134,9 @@ impl Peer {
     pub async fn offer(&mut self, ice_restart: bool) -> Result<String> {
         let offer = self
             .pc
-            .create_offer(Some(RTCOfferOptions { ice_restart }))
+            .create_offer(Some(
+                RTCOfferOptions::default().with_ice_restart(ice_restart),
+            ))
             .await?;
         self.apply_local(offer).await
     }

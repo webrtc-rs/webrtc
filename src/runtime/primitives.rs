@@ -188,15 +188,14 @@ impl Notify {
 
 /// Error returned when a send fails because the channel is closed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SendError<T>(pub T);
 
 /// Error returned by [`Sender::try_send`].
 ///
-/// Deliberately left exhaustive (see `docs/semver.md`): "at capacity" and "closed" are the
-/// complete set of reasons a non-blocking send can fail, and callers routinely branch on
-/// them — retry on [`Full`](Self::Full), give up on [`Disconnected`](Self::Disconnected).
-/// `std`, `tokio`, and `async-channel` all leave their equivalents exhaustive.
+/// Callers branch on it: retry on [`Full`](Self::Full), give up on anything else.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TrySendError<T> {
     /// The channel is at capacity.
     Full(T),
@@ -205,9 +204,8 @@ pub enum TrySendError<T> {
 }
 
 /// Error returned by [`Receiver::try_recv`].
-///
-/// Deliberately left exhaustive — see [`TrySendError`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TryRecvError {
     /// No message is currently available.
     Empty,
@@ -300,12 +298,12 @@ pub fn channel<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
 
 /// Error returned when a broadcast send fails because there are no receivers.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct BroadcastSendError<T>(pub T);
 
 /// Error returned when a broadcast receive fails.
-///
-/// Deliberately left exhaustive — see [`TrySendError`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum BroadcastRecvError {
     /// The channel is closed and no senders remain.
     Closed,

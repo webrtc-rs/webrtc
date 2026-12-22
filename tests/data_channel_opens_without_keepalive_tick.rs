@@ -103,7 +103,8 @@ async fn spawn_mock_turn_relay(runtime: &Arc<dyn Runtime>) -> Result<(SocketAddr
                     let pkt = &client_buf[..n];
 
                     if ChannelData::is_channel_data(pkt) {
-                        let mut cd = ChannelData { raw: pkt.to_vec(), ..Default::default() };
+                        let mut cd = ChannelData::default()
+.with_raw(pkt.to_vec());
                         if cd.decode().is_ok() && let Some(&peer) = chan_to_peer.get(&cd.number) {
                             let _ = relay_sock.send_to(&cd.data, peer).await;
                         }
@@ -140,8 +141,10 @@ async fn spawn_mock_turn_relay(runtime: &Arc<dyn Runtime>) -> Result<(SocketAddr
                         METHOD_ALLOCATE => response.build(&[
                             Box::new(msg.transaction_id),
                             Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
-                            Box::new(RelayedAddress { ip: relay_addr.ip(), port: relay_addr.port() }),
-                            Box::new(Lifetime(Duration::from_secs(600))),
+                            Box::new(RelayedAddress::default()
+.with_ip(relay_addr.ip())
+.with_port(relay_addr.port())),
+                            Box::new(Lifetime::new(Duration::from_secs(600))),
                         ]).is_ok(),
                         METHOD_CREATE_PERMISSION => response.build(&[
                             Box::new(msg.transaction_id),
@@ -163,7 +166,7 @@ async fn spawn_mock_turn_relay(runtime: &Arc<dyn Runtime>) -> Result<(SocketAddr
                         METHOD_REFRESH => response.build(&[
                             Box::new(msg.transaction_id),
                             Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
-                            Box::new(Lifetime(Duration::from_secs(600))),
+                            Box::new(Lifetime::new(Duration::from_secs(600))),
                         ]).is_ok(),
                         _ => false,
                     };
@@ -179,11 +182,9 @@ async fn spawn_mock_turn_relay(runtime: &Arc<dyn Runtime>) -> Result<(SocketAddr
                     let Ok((n, peer)) = res else { break; };
                     let Some(c_addr) = client_addr else { continue; };
                     if let Some(&num) = peer_to_chan.get(&peer) {
-                        let mut cd = ChannelData {
-                            number: num,
-                            data: relay_buf[..n].to_vec(),
-                            ..Default::default()
-                        };
+                        let mut cd = ChannelData::default()
+.with_number(num)
+.with_data(relay_buf[..n].to_vec());
                         cd.encode();
                         let _ = client_sock.send_to(&cd.raw, c_addr).await;
                     } else {
@@ -191,8 +192,10 @@ async fn spawn_mock_turn_relay(runtime: &Arc<dyn Runtime>) -> Result<(SocketAddr
                         if ind.build(&[
                             Box::new(TransactionId::new()),
                             Box::new(MessageType::new(METHOD_DATA, CLASS_INDICATION)),
-                            Box::new(PeerAddress { ip: peer.ip(), port: peer.port() }),
-                            Box::new(Data(relay_buf[..n].to_vec())),
+                            Box::new(PeerAddress::default()
+.with_ip(peer.ip())
+.with_port(peer.port())),
+                            Box::new(Data::new(relay_buf[..n].to_vec())),
                         ]).is_ok() {
                             let _ = client_sock.send_to(&ind.raw, c_addr).await;
                         }
@@ -264,11 +267,12 @@ async fn build_peer(
     let mut cfg_builder = RTCConfigurationBuilder::new();
     if let Some(addr) = turn_addr {
         cfg_builder = cfg_builder
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec![format!("turn:{addr}?transport=udp")],
-                username: TURN_USER.to_owned(),
-                credential: TURN_PASS.to_owned(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec![format!("turn:{addr}?transport=udp")])
+                    .with_username(TURN_USER.to_owned())
+                    .with_credential(TURN_PASS.to_owned()),
+            ])
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay);
     }
 

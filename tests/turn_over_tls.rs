@@ -118,11 +118,12 @@ impl PeerConnectionEventHandler for Handler {
 
 fn relay_only(url: String, username: &str, credential: &str) -> RTCConfigurationBuilder {
     RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec![url],
-            username: username.to_owned(),
-            credential: credential.to_owned(),
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default()
+                .with_urls(vec![url])
+                .with_username(username.to_owned())
+                .with_credential(credential.to_owned()),
+        ])
         .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
 }
 
@@ -333,9 +334,9 @@ fn test_a_wrong_password_is_rejected_inside_the_tls_session() {
     let error = the_one_error(gathered, &url);
     assert_eq!(
         error.cause(),
-        Some(RTCIceCandidateErrorCause::AllocationRejected(ErrorCode(
-            401
-        )))
+        Some(RTCIceCandidateErrorCause::AllocationRejected(
+            ErrorCode::new(401)
+        ))
     );
     assert_eq!(error.error_code, 401);
 }

@@ -101,13 +101,11 @@ async fn soon<T>(rx: &mut Receiver<T>) -> T {
 }
 
 fn opus_track() -> Arc<TrackLocalStaticSample> {
-    let codec = RTCRtpCodec {
-        mime_type: MIME_TYPE_OPUS.to_owned(),
-        clock_rate: RATE,
-        channels: 2,
-        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-        rtcp_feedback: vec![],
-    };
+    let codec = RTCRtpCodec::default()
+        .with_mime_type(MIME_TYPE_OPUS.to_owned())
+        .with_clock_rate(RATE)
+        .with_channels(2)
+        .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned());
     track_of(RtpCodecKind::Audio, codec)
 }
 
@@ -117,14 +115,11 @@ fn track_of(kind: RtpCodecKind, codec: RTCRtpCodec) -> Arc<TrackLocalStaticSampl
         "track".to_owned(),
         "track".to_owned(),
         kind,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(SSRC),
-                ..Default::default()
-            },
-            codec,
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(SSRC))
+                .with_codec(codec),
+        ],
     );
     Arc::new(TrackLocalStaticSample::new(Instant::now(), track).unwrap())
 }
@@ -159,11 +154,9 @@ async fn connect() -> (Peer, Peer, Arc<TrackLocalStaticSample>, PayloadType) {
 
 /// A sample of `units` of the RTP clock.
 fn sample(byte: u8, units: u32) -> Sample {
-    Sample {
-        data: vec![byte; 20].into(),
-        duration: Duration::from_secs_f64(f64::from(units) / f64::from(RATE)),
-        ..Sample::new(Instant::now())
-    }
+    Sample::new(Instant::now())
+        .with_data(vec![byte; 20].into())
+        .with_duration(Duration::from_secs_f64(f64::from(units) / f64::from(RATE)))
 }
 
 /// The first payload byte of each packet, and the steps of sequence number and timestamp to it.
@@ -257,19 +250,16 @@ fn many_dropped_packets_wrap_the_timestamp() {
 #[test]
 fn all_errors_are_reported() {
     block_on(async {
-        let codec = RTCRtpCodec {
-            mime_type: MIME_TYPE_AV1.to_owned(),
-            clock_rate: 90_000,
-            channels: 0,
-            sdp_fmtp_line: String::new(),
-            rtcp_feedback: vec![],
-        };
+        let codec = RTCRtpCodec::default()
+            .with_mime_type(MIME_TYPE_AV1.to_owned())
+            .with_clock_rate(90_000)
+            .with_channels(0);
         let track = track_of(RtpCodecKind::Video, codec);
         let writer = || track.sample_writer(SSRC, 45);
-        let av1 = |data: &'static [u8], dropped| Sample {
-            data: data.into(),
-            prev_dropped_packets: dropped,
-            ..Sample::new(Instant::now())
+        let av1 = |data: &'static [u8], dropped| {
+            Sample::new(Instant::now())
+                .with_data(data.into())
+                .with_prev_dropped_packets(dropped)
         };
         // A frame OBU, then one without the size that its header announces.
         let (good, bad) = (av1(&[0x32, 0x01, 0xAA], 0), av1(&[0x32], 1));

@@ -313,16 +313,11 @@ fn test_ice_servers_configuration() {
     block_on(async {
         // Test configuring ICE servers (STUN/TURN)
         let ice_servers = vec![
-            RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_string()],
-                username: "".to_string(),
-                credential: "".to_string(),
-            },
-            RTCIceServer {
-                urls: vec!["turn:turn.example.com:3478".to_string()],
-                username: "user".to_string(),
-                credential: "pass".to_string(),
-            },
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+            RTCIceServer::default()
+                .with_urls(vec!["turn:turn.example.com:3478".to_string()])
+                .with_username("user".to_string())
+                .with_credential("pass".to_string()),
         ];
 
         let config = RTCConfigurationBuilder::new()
@@ -354,11 +349,12 @@ fn test_ice_transport_policy() {
 
         let config_relay = RTCConfigurationBuilder::new()
             .with_ice_transport_policy(RTCIceTransportPolicy::Relay)
-            .with_ice_servers(vec![RTCIceServer {
-                urls: vec!["turn:turn.example.com:3478".to_string()],
-                username: "user".to_string(),
-                credential: "pass".to_string(),
-            }])
+            .with_ice_servers(vec![
+                RTCIceServer::default()
+                    .with_urls(vec!["turn:turn.example.com:3478".to_string()])
+                    .with_username("user".to_string())
+                    .with_credential("pass".to_string()),
+            ])
             .build();
 
         let handler_all = Arc::new(ConfigTestHandler);
@@ -536,11 +532,9 @@ fn test_all_configuration_options_combined() {
             )
             .build();
 
-        let ice_servers = vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            username: "".to_string(),
-            credential: "".to_string(),
-        }];
+        let ice_servers = vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ];
 
         let config = RTCConfigurationBuilder::new()
             .with_ice_servers(ice_servers)

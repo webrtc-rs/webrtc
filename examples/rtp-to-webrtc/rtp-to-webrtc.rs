@@ -123,30 +123,24 @@ async fn async_main() -> Result<()> {
 
     let mut media_engine = MediaEngine::default();
 
-    let video_codec = RTCRtpCodec {
-        mime_type: MIME_TYPE_VP8.to_owned(),
-        clock_rate: 90000,
-        channels: 0,
-        sdp_fmtp_line: "".to_owned(),
-        rtcp_feedback: vec![],
-    };
+    let video_codec = RTCRtpCodec::default()
+        .with_mime_type(MIME_TYPE_VP8.to_owned())
+        .with_clock_rate(90000)
+        .with_channels(0);
 
     media_engine.register_codec(
-        rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters {
-            rtp_codec: video_codec.clone(),
-            payload_type: 96,
-            ..Default::default()
-        },
+        rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default()
+            .with_rtp_codec(video_codec.clone())
+            .with_payload_type(96),
         RtpCodecKind::Video,
     )?;
 
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_string()],
-            ..Default::default()
-        }])
+        .with_ice_servers(vec![
+            RTCIceServer::default().with_urls(vec!["stun:stun.l.google.com:19302".to_string()]),
+        ])
         .build();
 
     let (done_tx, mut done_rx) = channel::<()>(1);
@@ -173,14 +167,11 @@ async fn async_main() -> Result<()> {
             format!("webrtc-rs-track-id-{}", RtpCodecKind::Video),
             format!("webrtc-rs-track-label-{}", RtpCodecKind::Video),
             RtpCodecKind::Video,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
-                },
-                codec: video_codec,
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                    .with_codec(video_codec),
+            ],
         )));
     let peer_connection = PeerConnectionBuilder::new()
         .with_configuration(config)

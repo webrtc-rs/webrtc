@@ -134,10 +134,9 @@ impl PeerConnectionEventHandler for Handler {
             let mut ticker = interval(Duration::from_millis(200));
             loop {
                 let _ = ticker.tick().await;
-                let pli = PictureLossIndication {
-                    sender_ssrc: 0,
-                    media_ssrc: VIDEO_SSRC,
-                };
+                let pli = PictureLossIndication::default()
+                    .with_sender_ssrc(0)
+                    .with_media_ssrc(VIDEO_SSRC);
                 if track.write_rtcp(vec![Box::new(pli)]).await.is_err() {
                     break;
                 }
@@ -147,13 +146,10 @@ impl PeerConnectionEventHandler for Handler {
 }
 
 fn vp8() -> RTCRtpCodec {
-    RTCRtpCodec {
-        mime_type: MIME_TYPE_VP8.to_owned(),
-        clock_rate: 90000,
-        channels: 0,
-        sdp_fmtp_line: "".to_owned(),
-        rtcp_feedback: vec![],
-    }
+    RTCRtpCodec::default()
+        .with_mime_type(MIME_TYPE_VP8.to_owned())
+        .with_clock_rate(90000)
+        .with_channels(0)
 }
 
 fn video_track(id: &str, ssrc: u32) -> Arc<TrackLocalStaticRTP> {
@@ -162,29 +158,24 @@ fn video_track(id: &str, ssrc: u32) -> Arc<TrackLocalStaticRTP> {
         id.to_owned(),
         id.to_owned(),
         RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec: vp8(),
-            ..Default::default()
-        }],
+        vec![
+            RTCRtpEncodingParameters::default()
+                .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                .with_codec(vp8()),
+        ],
     )))
 }
 
 fn packet(sequence_number: u16, payload: u8) -> rtc::rtp::packet::Packet {
-    rtc::rtp::packet::Packet {
-        header: rtc::rtp::header::Header {
-            version: 2,
-            payload_type: 96,
-            sequence_number,
-            timestamp: (sequence_number as u32).wrapping_mul(3000),
-            ssrc: VIDEO_SSRC,
-            ..Default::default()
-        },
-        payload: bytes::Bytes::from(vec![payload; 100]),
-    }
+    rtc::rtp::packet::Packet::new(
+        rtc::rtp::header::Header::default()
+            .with_version(2)
+            .with_payload_type(96)
+            .with_sequence_number(sequence_number)
+            .with_timestamp((sequence_number as u32).wrapping_mul(3000))
+            .with_ssrc(VIDEO_SSRC),
+        bytes::Bytes::from(vec![payload; 100]),
+    )
 }
 
 async fn build_peer(
@@ -194,26 +185,24 @@ async fn build_peer(
     let mut media_engine = MediaEngine::default();
     media_engine
         .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: vp8(),
-                payload_type: 96,
-            },
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(vp8())
+                .with_payload_type(96),
             RtpCodecKind::Video,
         )
         .expect("register VP8");
     // With RTX the sender mints an RTX SSRC the tracks do not name, as with the default codecs.
     media_engine
         .register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: RTCRtpCodec {
-                    mime_type: MIME_TYPE_RTX.to_owned(),
-                    clock_rate: 90000,
-                    channels: 0,
-                    sdp_fmtp_line: "apt=96".to_owned(),
-                    rtcp_feedback: vec![],
-                },
-                payload_type: 97,
-            },
+            RTCRtpCodecParameters::default()
+                .with_rtp_codec(
+                    RTCRtpCodec::default()
+                        .with_mime_type(MIME_TYPE_RTX.to_owned())
+                        .with_clock_rate(90000)
+                        .with_channels(0)
+                        .with_sdp_fmtp_line("apt=96".to_owned()),
+                )
+                .with_payload_type(97),
             RtpCodecKind::Video,
         )
         .expect("register RTX");

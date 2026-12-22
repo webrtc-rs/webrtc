@@ -30,11 +30,9 @@
 //! let local_track = Arc::new(TrackLocalStaticSample::new(Instant::now(), track)?); // Exemption: usage in #doctest code
 //!
 //! // Write a raw VP8/H.264 frame as a sample
-//! let sample = Sample {
-//!     data: bytes::Bytes::from(vec![0x00, 0x01, 0x02]),
-//!     duration: Duration::from_millis(33), // ~30 fps
-//!     ..Sample::new(Instant::now())
-//! };
+//! let sample = Sample::new(Instant::now())
+//!     .with_data(bytes::Bytes::from(vec![0x00, 0x01, 0x02]))
+//!     .with_duration(Duration::from_millis(33)); // ~30 fps
 //!
 //! // Write the sample to SSRC 1234 and PT 96
 //! local_track.write_sample(1234, 96, &sample, &[]).await?;

@@ -244,10 +244,10 @@ async fn async_main(_cli: Cli) -> Result<()> {
         PeerConnectionBuilder::new()
             .with_configuration(
                 RTCConfigurationBuilder::new()
-                    .with_ice_servers(vec![RTCIceServer {
-                        urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-                        ..Default::default()
-                    }])
+                    .with_ice_servers(vec![
+                        RTCIceServer::default()
+                            .with_urls(vec!["stun:stun.l.google.com:19302".to_owned()]),
+                    ])
                     .build(),
             )
             .with_media_engine(media)

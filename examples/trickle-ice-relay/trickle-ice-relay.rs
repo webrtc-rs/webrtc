@@ -51,14 +51,15 @@ async fn async_main() -> Result<()> {
         shared,
         TrickleExampleConfig {
             name: "trickle-ice-relay",
-            ice_servers: vec![RTCIceServer {
-                urls: vec![format!(
-                    "turn:{}:{}?transport=udp",
-                    cli.turn_host, cli.turn_port
-                )],
-                username: turn_username.to_owned(),
-                credential: turn_password.to_owned(),
-            }],
+            ice_servers: vec![
+                RTCIceServer::default()
+                    .with_urls(vec![format!(
+                        "turn:{}:{}?transport=udp",
+                        cli.turn_host, cli.turn_port
+                    )])
+                    .with_username(turn_username.to_owned())
+                    .with_credential(turn_password.to_owned()),
+            ],
             ice_transport_policy: RTCIceTransportPolicy::Relay,
         },
     )

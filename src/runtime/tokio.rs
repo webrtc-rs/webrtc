@@ -6,7 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 /// A WebRTC runtime for Tokio
-#[derive(Debug)]
+#[derive(Debug, Default)]
+#[non_exhaustive]
 pub struct TokioRuntime;
 
 /// Shared, bounded pool of single-threaded reactor runtimes, replacing the old

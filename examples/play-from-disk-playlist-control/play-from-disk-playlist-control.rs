@@ -468,17 +468,15 @@ async fn handle_whep_connection(
         .build();
 
     let mut media_engine = MediaEngine::default();
-    let opus_codec = RTCRtpCodecParameters {
-        rtp_codec: RTCRtpCodec {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48_000,
-            channels: 2,
-            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-            rtcp_feedback: vec![],
-        },
-        payload_type: 111,
-        ..Default::default()
-    };
+    let opus_codec = RTCRtpCodecParameters::default()
+        .with_rtp_codec(
+            RTCRtpCodec::default()
+                .with_mime_type(MIME_TYPE_OPUS.to_owned())
+                .with_clock_rate(48_000)
+                .with_channels(2)
+                .with_sdp_fmtp_line("minptime=10;useinbandfec=1".to_owned()),
+        )
+        .with_payload_type(111);
     media_engine.register_codec(opus_codec.clone(), RtpCodecKind::Audio)?;
     let registry =
         register_default_interceptors(rtc::interceptor::Registry::new(), &mut media_engine)?;
@@ -519,14 +517,11 @@ async fn handle_whep_connection(
             LABEL_AUDIO.to_string(),
             LABEL_TRACK.to_string(),
             RtpCodecKind::Audio,
-            vec![RTCRtpEncodingParameters {
-                rtp_coding_parameters: RTCRtpCodingParameters {
-                    ssrc: Some(ssrc),
-                    ..Default::default()
-                },
-                codec: opus_codec.rtp_codec.clone(),
-                ..Default::default()
-            }],
+            vec![
+                RTCRtpEncodingParameters::default()
+                    .with_rtp_coding_parameters(RTCRtpCodingParameters::default().with_ssrc(ssrc))
+                    .with_codec(opus_codec.rtp_codec.clone()),
+            ],
         ),
     )?);
     let audio_sender = peer_connection
@@ -681,11 +676,11 @@ async fn stream_playlist_audio(
         let page = &track.pages[page_idx];
         audio_track
             .sample_writer(ssrc, payload_type)
-            .write_sample(&Sample {
-                data: page.payload.clone().into(),
-                duration: page.duration,
-                ..Sample::new(Instant::now())
-            })
+            .write_sample(
+                &Sample::new(Instant::now())
+                    .with_data(page.payload.clone().into())
+                    .with_duration(page.duration),
+            )
             .await?;
 
         let switch = switch_track.swap(-1, Ordering::SeqCst);
