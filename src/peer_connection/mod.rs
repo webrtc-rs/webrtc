@@ -72,7 +72,7 @@ use log::{error, warn};
 use std::collections::{HashMap, HashSet};
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::data_channel::{DataChannel, DataChannelEvent, DataChannelImpl};
 use crate::media_stream::{track_local::TrackLocal, track_remote::TrackRemote};
@@ -830,14 +830,13 @@ pub trait PeerConnection: crate::sealed::Sealed + Send + Sync + 'static {
 
     /// Returns a snapshot of accumulated statistics.
     ///
-    /// `now` is supplied by the caller rather than read from the clock, so that a stats
-    /// snapshot is as reproducible as the rest of the session. `selector` narrows the report to
-    /// a single sender or receiver and everything it references.
+    /// The time of the snapshot is that of the runtime's clock, [`Runtime::now`]. `selector`
+    /// narrows the report to a single sender or receiver and everything it references.
     ///
     /// # Specification
     ///
     /// See [getStats](https://www.w3.org/TR/webrtc/#widl-RTCPeerConnection-getStats-Promise-RTCStatsReport--MediaStreamTrack-selector)
-    async fn get_stats(&self, now: Instant, selector: StatsSelector) -> RTCStatsReport;
+    async fn get_stats(&self, selector: StatsSelector) -> Result<RTCStatsReport>;
     /// The SCTP transport carrying this connection's data channels.
     ///
     /// `None` until SCTP has been negotiated; a connection carrying only media never has one.
@@ -1782,9 +1781,9 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     /// Get a snapshot of accumulated statistics.
-    async fn get_stats(&self, now: Instant, selector: StatsSelector) -> RTCStatsReport {
+    async fn get_stats(&self, selector: StatsSelector) -> Result<RTCStatsReport> {
         let mut core = self.inner.core.lock().await;
-        core.get_stats(now, selector)
+        Ok(core.get_stats(self.inner.runtime.now(), selector))
     }
 
     async fn sctp(&self) -> Option<Arc<dyn SctpTransport>> {
@@ -1822,7 +1821,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[derive(Clone)]
     struct DummyHandler;
@@ -1992,7 +1991,12 @@ mod tests {
             drop(registration);
 
             assert!(
-                inner.core.lock().await.data_channel(0).is_none(),
+                inner
+                    .core
+                    .lock()
+                    .await
+                    .data_channel(RTCDataChannelId::default())
+                    .is_none(),
                 "a cancelled caller must not leave a channel the driver can announce as incoming"
             );
         }));
@@ -2432,6 +2436,22 @@ mod virtual_clock_tests {
             "advancing one clock must not move another"
         );
         assert!(a.now() > b.now());
+    }
+
+    #[test]
+    fn statistics_have_the_time_of_the_runtime() {
+        let network = Arc::new(MockUDPNetwork::new());
+        let driver = MockRuntime::new();
+        driver.block_on(Box::pin(async {
+            let peer = build_peer(&network).await;
+            for _ in 0..2 {
+                let report = peer.pc.get_stats(StatsSelector::None).await.unwrap();
+                let stats = &report.peer_connection().expect("its statistics").stats;
+                let unix = stats.timestamp.duration_since_unix_epoch();
+                assert_eq!(stats.timestamp.instant(unix), peer.rt.now());
+                peer.rt.clock().advance(Duration::from_secs(30));
+            }
+        }));
     }
 
     #[test]

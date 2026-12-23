@@ -7,7 +7,7 @@ use rtc::statistics::stats::RTCStatsType;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{fs, io::Write, str::FromStr};
 use webrtc::error::Result;
 use webrtc::media_stream::track_remote::TrackRemote;
@@ -201,9 +201,9 @@ async fn async_main() -> Result<()> {
         loop {
             let _ = stats_ticker.tick().await;
 
-            let report = pc_stats
-                .get_stats(Instant::now(), StatsSelector::None)
-                .await;
+            let Ok(report) = pc_stats.get_stats(StatsSelector::None).await else {
+                break;
+            };
             if report.is_empty() {
                 continue;
             }

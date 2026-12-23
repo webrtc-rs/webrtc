@@ -15,7 +15,7 @@
 //! against itself and happily accept every peer.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
 use webrtc::peer_connection::{
@@ -39,12 +39,8 @@ enum Side {
 /// as an SDP `a=fingerprint:` value ([RFC 4572 §5]). `None` before the handshake has completed.
 ///
 /// [RFC 4572 §5]: https://www.rfc-editor.org/rfc/rfc4572#section-5
-async fn certificate_fingerprint(
-    pc: &dyn PeerConnection,
-    now: Instant,
-    side: Side,
-) -> Option<String> {
-    let report = pc.get_stats(now, StatsSelector::None).await;
+async fn certificate_fingerprint(pc: &dyn PeerConnection, side: Side) -> Option<String> {
+    let report = pc.get_stats(StatsSelector::None).await.ok()?;
 
     let id = report.iter().find_map(|entry| match entry {
         RTCStatsReportEntry::Transport(transport) => match side {
@@ -89,8 +85,8 @@ struct Peer {
 }
 
 impl Peer {
-    async fn fingerprint(&self, now: Instant, side: Side) -> Option<String> {
-        certificate_fingerprint(&*self.pc, now, side).await
+    async fn fingerprint(&self, side: Side) -> Option<String> {
+        certificate_fingerprint(&*self.pc, side).await
     }
 }
 
@@ -128,7 +124,7 @@ async fn run() -> Result<()> {
 
     // Nothing has been presented yet.
     assert_eq!(
-        offerer.fingerprint(Instant::now(), Side::Remote).await,
+        offerer.fingerprint(Side::Remote).await,
         None,
         "there is no remote certificate before the handshake"
     );
@@ -163,22 +159,21 @@ async fn run() -> Result<()> {
         .await
         .map_err(|_| anyhow::anyhow!("timeout: answerer connect"))?;
 
-    let now = Instant::now();
     let offerer_sees = offerer
-        .fingerprint(now, Side::Remote)
+        .fingerprint(Side::Remote)
         .await
         .expect("offerer should see the answerer's certificate");
     let answerer_sees = answerer
-        .fingerprint(now, Side::Remote)
+        .fingerprint(Side::Remote)
         .await
         .expect("answerer should see the offerer's certificate");
 
     let offerer_own = offerer
-        .fingerprint(now, Side::Local)
+        .fingerprint(Side::Local)
         .await
         .expect("offerer local certificate");
     let answerer_own = answerer
-        .fingerprint(now, Side::Local)
+        .fingerprint(Side::Local)
         .await
         .expect("answerer local certificate");
 

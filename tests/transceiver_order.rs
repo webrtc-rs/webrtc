@@ -163,7 +163,12 @@ fn receivers_are_listed_in_the_order_they_were_added() {
         let transceivers = answerer.get_transceivers().await;
         let expected: Vec<_> = transceivers.iter().map(|t| t.id().into()).collect();
         assert_eq!(listed, expected);
-        assert!(listed.is_sorted_by_key(|id| RTCRtpTransceiverId::from(*id)));
+        let mut mids = vec![];
+        for transceiver in &transceivers {
+            mids.push(transceiver.mid().await.unwrap().unwrap());
+        }
+        let in_offer: Vec<_> = (0..TRACKS).map(|mid| mid.to_string()).collect();
+        assert_eq!(mids, in_offer);
 
         offerer.close().await.unwrap();
         answerer.close().await.unwrap();

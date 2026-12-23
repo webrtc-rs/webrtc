@@ -10,6 +10,7 @@ use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_VP8, MediaEngi
 use rtc::peer_connection::sdp::RTCSessionDescription;
 use rtc::peer_connection::transport::RTCIceServer;
 use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp_transceiver::RTCRtpReceiverId;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
@@ -47,6 +48,8 @@ struct OutputState {
 struct Shared {
     curr_track_idx: AtomicUsize,
     track_count: AtomicUsize,
+    /// The receivers in the order of the offer's media sections.
+    receiver_ids: Mutex<Vec<RTCRtpReceiverId>>,
     output_ssrc: u32,
     output_track: Arc<TrackLocalStaticRTP>,
     /// Serializes writes to output_track so timestamp/sequence stay monotonic.
@@ -91,7 +94,7 @@ impl PeerConnectionEventHandler for SwapTracksHandler {
         let runtime = self.runtime.clone();
 
         self.runtime.spawn(Box::pin(async move {
-            // track_num is assigned from receiver_id (= transceiver/m-line index)
+            // track_num is the place of the receiver among the transceivers (= m-line index)
             // so it matches the browser's stream order regardless of RTP arrival order.
             let mut track_num: usize = 0;
             // Per-track timestamp delta tracking — mirrors sansio's
@@ -105,7 +108,15 @@ impl PeerConnectionEventHandler for SwapTracksHandler {
                     TrackRemoteEvent::OnOpen(init) => {
                         // Use the transceiver index (= SDP m-line order) as
                         // track_num so browser and server agree on numbering.
-                        track_num = usize::from(init.receiver_id);
+                        let place = {
+                            let ids = shared.receiver_ids.lock().unwrap();
+                            ids.iter().position(|id| *id == init.receiver_id)
+                        };
+                        let Some(place) = place else {
+                            eprintln!("Track of an unknown receiver {:?}", init.receiver_id);
+                            return;
+                        };
+                        track_num = place;
                         shared
                             .track_count
                             .fetch_max(track_num + 1, Ordering::SeqCst);
@@ -306,6 +317,7 @@ async fn async_main() -> Result<()> {
     let shared = Arc::new(Shared {
         curr_track_idx: AtomicUsize::new(0),
         track_count: AtomicUsize::new(0),
+        receiver_ids: Mutex::new(vec![]),
         output_ssrc,
         output_track: output_track.clone(),
         output_state: Mutex::new(OutputState {
@@ -362,6 +374,11 @@ async fn async_main() -> Result<()> {
     println!("Offer received");
 
     pc.set_remote_description(offer).await?;
+    {
+        let transceivers = pc.get_transceivers().await;
+        let mut receiver_ids = shared.receiver_ids.lock().unwrap();
+        receiver_ids.extend(transceivers.iter().map(|t| RTCRtpReceiverId::from(t.id())));
+    }
     let answer = pc.create_answer(None).await?;
     pc.set_local_description(answer).await?;
 

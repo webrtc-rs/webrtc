@@ -62,7 +62,6 @@ pub use rtc::rtp_transceiver::{
 use rtc::shared::error::Result;
 use rtc::statistics::report::RTCStatsReport;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 /// An RTP Receiver that receives media from a remote peer.
 ///
@@ -85,8 +84,8 @@ pub trait RtpReceiver: crate::sealed::Sealed + Send + Sync + 'static {
     async fn get_contributing_sources(&self) -> Result<Vec<RTCRtpContributingSource>>;
     /// Returns the synchronization sources (SSRC) for this receiver.
     async fn get_synchronization_sources(&self) -> Result<Vec<RTCRtpSynchronizationSource>>;
-    /// Returns a statistics report for this receiver.
-    async fn get_stats(&self, now: Instant) -> Result<RTCStatsReport>;
+    /// Returns a statistics report for this receiver, taken at the runtime's current time.
+    async fn get_stats(&self) -> Result<RTCStatsReport>;
     /// The DTLS transport over which this receiver's RTP packets are received.
     ///
     /// `Ok(None)` until this receiver's transceiver has been associated by negotiation — the spec
@@ -192,8 +191,8 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()>;
     /// Sets the media streams associated with this sender's track.
     async fn set_streams(&self, streams: Vec<MediaStreamId>) -> Result<()>;
-    /// Returns a statistics report for this sender.
-    async fn get_stats(&self, now: Instant) -> Result<RTCStatsReport>;
+    /// Returns a statistics report for this sender, taken at the runtime's current time.
+    async fn get_stats(&self) -> Result<RTCStatsReport>;
     /// The DTLS transport over which this sender's RTP packets are sent.
     ///
     /// `Ok(None)` until this sender's transceiver has been associated by negotiation — the spec
@@ -510,6 +509,7 @@ mod tests {
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     };
+    use std::time::Instant;
 
     /// A transceiver with a sender the core knows. The test core has no codecs, so it is rebuilt
     /// with the defaults and given a VP8 track, as `PeerConnectionImpl::add_track` would.
@@ -570,8 +570,15 @@ mod tests {
                 .expect("attach a sender the core knows");
             let current_track_id = current.track().await.track_id().await;
 
-            // The core knows no sender with this id, so its parameters cannot be read.
-            let unknown: RTCRtpTransceiverId = id + 1;
+            // The core knows no sender with this id, so its parameters cannot be read. It is the
+            // second one of another connection.
+            let unknown = {
+                let (other, _driver_event_rx) = new_test_peer_connection().await;
+                core_transceiver(&other).await;
+                let mut core = other.core.lock().await;
+                core.add_transceiver_from_kind(RtpCodecKind::Video, None)
+                    .expect("add a second transceiver")
+            };
             let failing = Arc::new(RtpSenderImpl::new(
                 unknown.into(),
                 Arc::clone(&inner),

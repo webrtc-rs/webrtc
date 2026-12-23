@@ -454,7 +454,7 @@ fn test_peer_identity() {
     block_on(async {
         // Test peer identity configuration
         let config = RTCConfigurationBuilder::new()
-            .with_peer_identitys("test-peer-identity".to_string())
+            .with_peer_identity("test-peer-identity".to_string())
             .build();
 
         let handler = Arc::new(ConfigTestHandler);
@@ -541,7 +541,7 @@ fn test_all_configuration_options_combined() {
             .with_ice_transport_policy(RTCIceTransportPolicy::All)
             .with_bundle_policy(RTCBundlePolicy::MaxBundle)
             .with_rtcp_mux_policy(RTCRtcpMuxPolicy::Require)
-            .with_peer_identitys("full-config-peer".to_string())
+            .with_peer_identity("full-config-peer".to_string())
             .with_ice_candidate_pool_size(3)
             .build();
 

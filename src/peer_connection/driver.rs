@@ -311,7 +311,7 @@ fn flush_staged_data_channel_events(
                 let dropped = queued.len() - MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS;
                 queued.truncate(MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS);
                 warn!(
-                    "data channel {}: dropped {} event(s) with no registered receiver",
+                    "data channel {:?}: dropped {} event(s) with no registered receiver",
                     channel_id, dropped
                 );
             }
@@ -2688,7 +2688,7 @@ where
             }
             StageOutcome::NoLiveReceiver => {
                 // The application dropped its `DataChannel`; there is nobody to deliver to.
-                debug!("data channel {} has no live receiver", channel_id);
+                debug!("data channel {:?} has no live receiver", channel_id);
             }
         }
     }
@@ -3831,7 +3831,12 @@ mod tests {
 
             let mut opening = Box::pin(async {
                 loop {
-                    let exists = inner.core.lock().await.data_channel(0).is_some();
+                    let exists = inner
+                        .core
+                        .lock()
+                        .await
+                        .data_channel(RTCDataChannelId::default())
+                        .is_some();
                     if exists {
                         break;
                     }
@@ -3839,7 +3844,7 @@ mod tests {
                 }
                 driver
                     .handle_rtc_event(RTCPeerConnectionEvent::OnDataChannel(
-                        RTCDataChannelEvent::OnOpen(0),
+                        RTCDataChannelEvent::OnOpen(RTCDataChannelId::default()),
                     ))
                     .await;
             });
@@ -3866,7 +3871,7 @@ mod tests {
     #[test]
     fn insert_data_channel_event_sender_replaces_closed_sender() {
         let mut map: HashMap<RTCDataChannelId, Sender<DataChannelEvent>> = HashMap::new();
-        let channel_id = 0;
+        let channel_id = RTCDataChannelId::default();
 
         let (old_tx, old_rx) = channel::<DataChannelEvent>(1);
         drop(old_rx);
@@ -3885,7 +3890,7 @@ mod tests {
     #[test]
     fn insert_data_channel_event_sender_skips_live_sender() {
         let mut map: HashMap<RTCDataChannelId, Sender<DataChannelEvent>> = HashMap::new();
-        let channel_id = 0;
+        let channel_id = RTCDataChannelId::default();
 
         let (live_tx, _live_rx) = channel::<DataChannelEvent>(1);
         map.insert(channel_id, live_tx);
@@ -4074,6 +4079,11 @@ mod tests {
         assert!(!is_link_local(&"2001:db8::1".parse::<IpAddr>().unwrap()));
     }
 
+    /// The id of the first channel of a connection.
+    fn a_channel() -> RTCDataChannelId {
+        RTCDataChannelId::default()
+    }
+
     fn test_message(byte: u8) -> DataChannelEvent {
         DataChannelEvent::OnMessage(
             RTCDataChannelMessage::default()
@@ -4087,26 +4097,31 @@ mod tests {
         let senders = HashMap::new();
         let mut pending = HashMap::new();
 
-        let outcome = stage_data_channel_event(&senders, &mut pending, 0, test_message(1));
+        let outcome =
+            stage_data_channel_event(&senders, &mut pending, a_channel(), test_message(1));
 
         assert_eq!(outcome, StageOutcome::Retained);
-        assert_eq!(pending.get(&0).map(VecDeque::len), Some(1));
+        assert_eq!(pending.get(&a_channel()).map(VecDeque::len), Some(1));
     }
 
     #[test]
     fn stage_appends_behind_already_retained_events() {
         let (tx, _rx) = channel::<DataChannelEvent>(4);
         let mut senders = HashMap::new();
-        senders.insert(0, tx);
+        senders.insert(a_channel(), tx);
         let mut pending = HashMap::new();
-        pending.insert(0, VecDeque::from([test_message(1)]));
+        pending.insert(a_channel(), VecDeque::from([test_message(1)]));
 
         // A live sender does not matter: retained events must stay ahead.
-        let outcome =
-            stage_data_channel_event(&senders, &mut pending, 0, DataChannelEvent::OnClose);
+        let outcome = stage_data_channel_event(
+            &senders,
+            &mut pending,
+            a_channel(),
+            DataChannelEvent::OnClose,
+        );
 
         assert_eq!(outcome, StageOutcome::Retained);
-        let queued = pending.get(&0).unwrap();
+        let queued = pending.get(&a_channel()).unwrap();
         assert_eq!(queued.len(), 2);
         assert!(matches!(queued[0], DataChannelEvent::OnMessage(_)));
         assert!(matches!(queued[1], DataChannelEvent::OnClose));
@@ -4116,18 +4131,18 @@ mod tests {
     fn stage_retains_on_full_queue() {
         let (tx, _rx) = channel::<DataChannelEvent>(1);
         let mut senders = HashMap::new();
-        senders.insert(0, tx);
+        senders.insert(a_channel(), tx);
         let mut pending = HashMap::new();
 
         assert_eq!(
-            stage_data_channel_event(&senders, &mut pending, 0, test_message(1)),
+            stage_data_channel_event(&senders, &mut pending, a_channel(), test_message(1)),
             StageOutcome::Delivered
         );
         assert_eq!(
-            stage_data_channel_event(&senders, &mut pending, 0, test_message(2)),
+            stage_data_channel_event(&senders, &mut pending, a_channel(), test_message(2)),
             StageOutcome::Retained
         );
-        assert_eq!(pending.get(&0).map(VecDeque::len), Some(1));
+        assert_eq!(pending.get(&a_channel()).map(VecDeque::len), Some(1));
     }
 
     #[test]
@@ -4135,10 +4150,11 @@ mod tests {
         let (tx, rx) = channel::<DataChannelEvent>(1);
         drop(rx);
         let mut senders = HashMap::new();
-        senders.insert(0, tx);
+        senders.insert(a_channel(), tx);
         let mut pending = HashMap::new();
 
-        let outcome = stage_data_channel_event(&senders, &mut pending, 0, test_message(1));
+        let outcome =
+            stage_data_channel_event(&senders, &mut pending, a_channel(), test_message(1));
 
         assert_eq!(outcome, StageOutcome::NoLiveReceiver);
         assert!(pending.is_empty());
@@ -4149,7 +4165,7 @@ mod tests {
     /// must still deliver open-then-message, in that order.
     #[test]
     fn preregistration_message_is_delivered_after_on_open() {
-        let channel_id = 0;
+        let channel_id = RTCDataChannelId::default();
         let mut senders = HashMap::new();
         let mut pending = HashMap::new();
 
@@ -4196,7 +4212,7 @@ mod tests {
     fn unregistered_channel_never_reports_back_pressure() {
         let mut pending = HashMap::new();
         pending.insert(
-            0,
+            a_channel(),
             VecDeque::from(vec![test_message(1), DataChannelEvent::OnClose]),
         );
 
@@ -4204,7 +4220,7 @@ mod tests {
         assert!(!flush_staged_data_channel_events(&senders, &mut pending));
 
         // Retained for a registration that may still be in flight ...
-        assert_eq!(2, pending.get(&0).map(|q| q.len()).unwrap_or(0));
+        assert_eq!(2, pending.get(&a_channel()).map(|q| q.len()).unwrap_or(0));
         // ... but repeated flushes keep reporting "not blocked", so the drain runs on.
         assert!(!flush_staged_data_channel_events(&senders, &mut pending));
     }
@@ -4213,7 +4229,7 @@ mod tests {
     /// back-pressure behavior webrtc#858 added must survive this fix.
     #[test]
     fn registered_full_consumer_still_reports_back_pressure() {
-        let channel_id = 0;
+        let channel_id = RTCDataChannelId::default();
         let (tx, _rx) = channel::<DataChannelEvent>(1);
         tx.try_send(test_message(1)).unwrap();
 
@@ -4231,7 +4247,7 @@ mod tests {
     /// the flush then reports unblocked.
     #[test]
     fn retained_events_are_delivered_once_the_channel_registers() {
-        let channel_id = 0;
+        let channel_id = RTCDataChannelId::default();
         let mut pending = HashMap::new();
         pending.insert(
             channel_id,
@@ -4264,7 +4280,7 @@ mod tests {
         let over = MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS + 10;
         let mut pending = HashMap::new();
         pending.insert(
-            0,
+            a_channel(),
             (0..over)
                 .map(|i| test_message(i as u8))
                 .collect::<VecDeque<_>>(),
@@ -4274,7 +4290,7 @@ mod tests {
         assert!(!flush_staged_data_channel_events(&senders, &mut pending));
         assert_eq!(
             MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS,
-            pending.get(&0).map(|q| q.len()).unwrap_or(0)
+            pending.get(&a_channel()).map(|q| q.len()).unwrap_or(0)
         );
     }
 
