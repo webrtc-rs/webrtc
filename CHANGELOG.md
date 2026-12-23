@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** `webrtc::error::Error` has 286 variants less. Nothing in rtc or this crate used them; the
+  changelog of rtc has examples.
 - **BREAKING:** `PeerConnectionBuilder` has no type parameter any more, so write
   `PeerConnectionBuilder::new()` instead of `PeerConnectionBuilder::<String>::new()`. `with_udp_addrs` and
   `with_tcp_addrs` each take any type that implements `ToSocketAddrs`. The addresses are still looked up
