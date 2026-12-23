@@ -96,6 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** `DataChannelEvent::OnError` has an `RTCError`, which says what went wrong, as in W3C
+  webrtc-pc §11. `OnClose` always follows it.
 - **BREAKING:** the optional members of the statistics are `Option`s, as in W3C webrtc-stats. A value
   that is not known is `None`, and is missing in the JSON. It was 0 or an empty string.
   `RTCMediaSourceStats::track_id` is now called `track_identifier`, and the statistics of a remote
@@ -208,6 +210,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **BREAKING:** `TrackRemoteEvent::OnError` and `OnEnding`, which were never raised.
 - **BREAKING:** `RTCOutboundRtpStreamStats::total_encoded_bytes_target`, which was always 0.
 
 ### Fixed
