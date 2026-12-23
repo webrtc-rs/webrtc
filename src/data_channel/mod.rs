@@ -47,6 +47,7 @@ use crate::peer_connection::PeerConnectionRef;
 use crate::runtime::{Mutex, Receiver};
 use bytes::BytesMut;
 use futures::FutureExt;
+use rtc::peer_connection::event::RTCError;
 use rtc::shared::error::{Error, Result};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -238,11 +239,15 @@ pub enum DataChannelEvent {
     /// Data can now be sent through the channel.
     OnOpen,
 
-    /// An error occurred on the data channel.
+    /// The data channel has failed.
     ///
-    /// This event is fired when an error is encountered. The channel may still
-    /// be usable depending on the error type.
-    OnError,
+    /// The channel is not usable any more, and `OnClose` follows. The error has one of these details:
+    ///
+    /// - [`SctpFailure`](crate::peer_connection::RTCErrorDetailType::SctpFailure): the transport of
+    ///   the channel was closed with an error, as when the DTLS handshake fails.
+    /// - [`DataChannelFailure`](crate::peer_connection::RTCErrorDetailType::DataChannelFailure):
+    ///   there is no SCTP stream for the channel.
+    OnError(RTCError),
 
     /// Data channel is closing.
     ///

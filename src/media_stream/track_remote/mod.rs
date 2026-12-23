@@ -47,12 +47,8 @@ use rtc::{rtcp, rtp};
 pub enum TrackRemoteEvent {
     /// Fired when the track is opened and ready to receive packets.
     OnOpen(RTCTrackEventInit),
-    /// Fired when a track error occurs.
-    OnError,
-    /// Fired when the track is ending (closing).
-    OnEnding, // RTCTrackEvent::OnClosing
     /// Fired when the track has ended.
-    OnEnded, // RTCTrackEvent::OnClose
+    OnEnded,
 
     /// Fired when the track is muted.
     OnMute,

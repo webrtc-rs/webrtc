@@ -163,7 +163,7 @@ impl PeerConnectionEventHandler for SlowReceiverHandler {
                     DataChannelEvent::OnMessage(msg) => {
                         received.record(index_of(&msg.data), MESSAGE_COUNT);
                     }
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError(_) => break,
                     _ => {}
                 }
             }

@@ -112,7 +112,7 @@ const MAX_UNREGISTERED_PENDING_DATA_CHANNEL_EVENTS: usize =
     DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY;
 
 /// Capacity of each **driver → track-remote** event channel
-/// (OnOpen, OnEnding, OnEnded, OnError, OnRtpPacket, OnRtcpPacket).
+/// (OnOpen, OnMute, OnUnmute, OnEnded, OnRtpPacket, OnRtcpPacket).
 ///
 /// Mixed contracts: media may be dropped (there is no flow control upstream of RTP to push
 /// back to), lifecycle may not. Splitting the queue was considered and rejected; the residual
@@ -1945,13 +1945,13 @@ where
                 self.inner.handler.on_connection_state_change(state).await;
             }
             RTCPeerConnectionEvent::OnDataChannel(evt) => {
-                let channel_id = match evt {
-                    RTCDataChannelEvent::OnOpen(id) => id,
-                    RTCDataChannelEvent::OnError(id) => id,
-                    RTCDataChannelEvent::OnClosing(id) => id,
-                    RTCDataChannelEvent::OnClose(id) => id,
-                    RTCDataChannelEvent::OnBufferedAmountLow(id) => id,
-                    RTCDataChannelEvent::OnBufferedAmountHigh(id) => id,
+                let channel_id = match &evt {
+                    RTCDataChannelEvent::OnOpen(id) => *id,
+                    RTCDataChannelEvent::OnError(event) => event.channel_id,
+                    RTCDataChannelEvent::OnClosing(id) => *id,
+                    RTCDataChannelEvent::OnClose(id) => *id,
+                    RTCDataChannelEvent::OnBufferedAmountLow(id) => *id,
+                    RTCDataChannelEvent::OnBufferedAmountHigh(id) => *id,
                     _ => {
                         warn!("Ignoring unknown RTCDataChannelEvent variant");
                         return;
@@ -2007,7 +2007,7 @@ where
                 // requires.
                 let event = match evt {
                     RTCDataChannelEvent::OnOpen(_) => DataChannelEvent::OnOpen,
-                    RTCDataChannelEvent::OnError(_) => DataChannelEvent::OnError,
+                    RTCDataChannelEvent::OnError(event) => DataChannelEvent::OnError(event.error),
                     RTCDataChannelEvent::OnClosing(_) => DataChannelEvent::OnClosing,
                     RTCDataChannelEvent::OnClose(_) => DataChannelEvent::OnClose,
                     RTCDataChannelEvent::OnBufferedAmountLow(_) => {
@@ -2036,9 +2036,7 @@ where
             RTCPeerConnectionEvent::OnTrack(evt) => {
                 let track_id = match &evt {
                     RTCTrackEvent::OnOpen(init) => &init.track_id,
-                    RTCTrackEvent::OnError(id) => id,
-                    RTCTrackEvent::OnClosing(id) => id,
-                    RTCTrackEvent::OnClose(id) => id,
+                    RTCTrackEvent::OnEnded(id) => id,
                     RTCTrackEvent::OnMute(id) => id,
                     RTCTrackEvent::OnUnmute(id) => id,
                     _ => {
@@ -2154,18 +2152,7 @@ where
                                 evt_tx.try_send(TrackRemoteEvent::OnOpen(init)),
                             )
                         }
-                        // overflow: DROPS — accepted residual, as above.
-                        RTCTrackEvent::OnError(track_id) => (
-                            track_id,
-                            "OnError",
-                            evt_tx.try_send(TrackRemoteEvent::OnError),
-                        ),
-                        RTCTrackEvent::OnClosing(track_id) => (
-                            track_id,
-                            "OnEnding",
-                            evt_tx.try_send(TrackRemoteEvent::OnEnding),
-                        ),
-                        RTCTrackEvent::OnClose(track_id) => {
+                        RTCTrackEvent::OnEnded(track_id) => {
                             // An ended track never resumes: drop the connection's sender too, so
                             // `TrackRemote::poll` returns `None` once `OnEnded` is read.
                             self.inner
