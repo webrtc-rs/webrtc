@@ -115,7 +115,7 @@ impl PeerConnectionEventHandler for ResponderHandler {
                             break;
                         }
                     }
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError(_) => break,
                     _ => {}
                 }
             }

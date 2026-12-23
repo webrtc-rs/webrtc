@@ -246,10 +246,6 @@ impl PeerConnectionEventHandler for Handler {
                         println!("Track closed: {}", track_id);
                         break;
                     }
-                    TrackRemoteEvent::OnError => {
-                        eprintln!("Track error: {}", track_id);
-                        break;
-                    }
                     _ => {}
                 }
             }

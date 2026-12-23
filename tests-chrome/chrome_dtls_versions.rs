@@ -6,7 +6,8 @@ use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 use webrtc::data_channel::DataChannelEvent;
 use webrtc::peer_connection::{
-    DtlsVersion, NamedCurve, PeerConnectionBuilder, RTCPeerConnectionState, SettingEngineBuilder,
+    DtlsVersion, NamedCurve, PeerConnectionBuilder, RTCErrorDetailType, RTCPeerConnectionState,
+    SettingEngineBuilder,
 };
 
 /// A peer with the default settings, except for these groups if there are any.
@@ -130,11 +131,11 @@ async fn refused(case: &str, by_chrome: bool) -> Result<()> {
     let events = events.await.context("no events of the data channel")?;
     ensure!(
         matches!(
-            events,
+            &events,
             [
-                Some(DataChannelEvent::OnError),
+                Some(DataChannelEvent::OnError(error)),
                 Some(DataChannelEvent::OnClose)
-            ]
+            ] if error.error_detail == RTCErrorDetailType::SctpFailure
         ),
         "the data channel had {events:?}"
     );

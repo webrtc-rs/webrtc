@@ -14,9 +14,9 @@ use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::DtlsVersion::{self, V1_2, V1_3};
 use webrtc::peer_connection::NamedCurve::{self, P256, X25519, X25519MlKem768};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, RTCSessionDescription, RTCStatsReportEntry, SettingEngineBuilder,
-    StatsSelector,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCErrorDetailType,
+    RTCIceGatheringState, RTCPeerConnectionState, RTCSessionDescription, RTCStatsReportEntry,
+    SettingEngineBuilder, StatsSelector,
 };
 use webrtc::runtime::{Receiver, Sender, channel};
 
@@ -135,7 +135,14 @@ impl Peer {
         let state = sctp.transport().state().await?;
         ensure!(state.to_string() == "failed", "the transport is {state}");
         let event = self.event().await?;
-        ensure!(matches!(event, DataChannelEvent::OnError), "got {event:?}");
+        let DataChannelEvent::OnError(error) = event else {
+            anyhow::bail!("got {event:?}");
+        };
+        // The transport of the channel was closed with an error.
+        ensure!(
+            error.error_detail == RTCErrorDetailType::SctpFailure,
+            "{error}"
+        );
         let event = self.event().await?;
         ensure!(matches!(event, DataChannelEvent::OnClose), "got {event:?}");
         Ok(())

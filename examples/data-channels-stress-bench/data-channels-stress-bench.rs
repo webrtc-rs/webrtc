@@ -154,7 +154,7 @@ impl PeerConnectionEventHandler for ResponderHandler {
                             break;
                         }
                     }
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => {
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError(_) => {
                         let _ = done_tx.try_send(());
                         break;
                     }

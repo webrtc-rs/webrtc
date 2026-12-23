@@ -69,7 +69,7 @@ impl PeerConnectionEventHandler for Handler {
                         let text = String::from_utf8_lossy(&msg.data).into_owned();
                         let _ = message_tx.try_send(text);
                     }
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError(_) => break,
                     _ => {}
                 }
             }

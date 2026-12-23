@@ -85,7 +85,7 @@ impl PeerConnectionEventHandler for ReceiverHandler {
                     DataChannelEvent::OnMessage(msg) => {
                         received.fetch_add(msg.data.len(), Ordering::Relaxed);
                     }
-                    DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+                    DataChannelEvent::OnClose | DataChannelEvent::OnError(_) => break,
                     _ => {}
                 }
             }

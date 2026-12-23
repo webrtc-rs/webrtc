@@ -632,7 +632,7 @@ async fn run_playlist_data_channel(
                 )
                 .await;
             }
-            DataChannelEvent::OnClose | DataChannelEvent::OnError => break,
+            DataChannelEvent::OnClose | DataChannelEvent::OnError(_) => break,
             _ => {}
         }
     }
