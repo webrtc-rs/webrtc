@@ -30,6 +30,7 @@ use rtc::turn::proto::chandata::ChannelData;
 #[cfg(feature = "turn-tls")]
 use rtc::turn::tls::{TurnTlsConfig, TurnTlsServerName};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -100,12 +101,34 @@ impl RelayRanks {
 }
 
 /// A TCP connection the host has been asked to open, and what to do once it is.
-#[derive(Debug)]
 struct PendingTcpConnect {
     url: String,
     username: String,
     password: String,
     link: ServerLink,
+}
+
+/// Prints `[REDACTED]` for the password, so that it does not end up in a log.
+impl fmt::Debug for PendingTcpConnect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            url,
+            username,
+            password,
+            link,
+        } = self;
+        let password = if password.is_empty() {
+            ""
+        } else {
+            "[REDACTED]"
+        };
+        f.debug_struct("PendingTcpConnect")
+            .field("url", url)
+            .field("username", username)
+            .field("password", &password)
+            .field("link", link)
+            .finish()
+    }
 }
 
 #[derive(Debug)]
@@ -1570,6 +1593,19 @@ pub(crate) mod tests {
     use rtc::stun::textattrs::{Nonce, Realm};
     use rtc::stun::xoraddr::XorMappedAddress;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn debug_of_a_pending_connection_does_not_print_the_password() {
+        let pending = PendingTcpConnect {
+            url: "turn:example.org:3478?transport=tcp".to_owned(),
+            username: "alice".to_owned(),
+            password: "wonderland".to_owned(),
+            link: ServerLink::of(&TurnStreamProtection::Plain),
+        };
+        let text = format!("{pending:?}");
+        assert!(!text.contains("wonderland"), "{text}");
+        assert!(text.contains("alice") && text.contains("[REDACTED]"));
+    }
 
     fn build_binding_success(transaction_id: TransactionId) -> StunMessage {
         let mut msg = StunMessage::new();
