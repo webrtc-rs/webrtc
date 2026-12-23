@@ -22,7 +22,7 @@
 
 use rtc::interceptor::{
     Attribute, FlexFec03ReceiveBuilder, FlexFec03SendBuilder, Interceptor, Packet, Place, Registry,
-    Slot, StreamInfo, TaggedPacket,
+    Slot, StreamInfo, TaggedInterceptorEvent, TaggedPacket,
 };
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::media_engine::{
@@ -110,10 +110,10 @@ impl DropFilter {
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for DropFilter {
+impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for DropFilter {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = RtcError;
     type Time = Instant;
 
@@ -195,10 +195,10 @@ impl RecoveryRecorder {
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for RecoveryRecorder {
+impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for RecoveryRecorder {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = RtcError;
     type Time = Instant;
 

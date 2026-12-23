@@ -29,7 +29,7 @@ use env_logger::Target;
 use futures::FutureExt;
 use rtc::interceptor::{
     Attribute, FlexFec03ReceiveBuilder, Interceptor, Packet, Place, Registry, Slot, StreamInfo,
-    TaggedPacket,
+    TaggedInterceptorEvent, TaggedPacket,
 };
 use rtc::media::io::Writer;
 use rtc::media::io::ivf_reader::IVFFileHeader;
@@ -148,10 +148,10 @@ impl RecoveryCounter {
     }
 }
 
-impl Protocol<TaggedPacket, TaggedPacket, ()> for RecoveryCounter {
+impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for RecoveryCounter {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = RtcError;
     type Time = Instant;
 

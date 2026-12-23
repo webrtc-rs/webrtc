@@ -28,7 +28,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use rtc::interceptor::{Attribute, Interceptor, Packet, Slot, StreamInfo, TaggedPacket};
+use rtc::interceptor::{
+    Attribute, Interceptor, Packet, Slot, StreamInfo, TaggedInterceptorEvent, TaggedPacket,
+};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::{
     Registry, register_default_interceptors,
@@ -104,10 +106,10 @@ struct DeliverAllRtcp {
     write_queue: VecDeque<TaggedPacket>,
 }
 
-impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for DeliverAllRtcp {
+impl sansio::Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for DeliverAllRtcp {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = Error;
     type Time = std::time::Instant;
 
@@ -154,10 +156,12 @@ fn is_keyframe_request(packet: &Box<dyn rtc::rtcp::Packet>) -> bool {
     payload.is::<PictureLossIndication>() || payload.is::<FullIntraRequest>()
 }
 
-impl sansio::Protocol<TaggedPacket, TaggedPacket, ()> for RtcpForwarderInterceptor {
+impl sansio::Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent>
+    for RtcpForwarderInterceptor
+{
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = Error;
     type Time = std::time::Instant;
 

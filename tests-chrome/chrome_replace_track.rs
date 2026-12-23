@@ -10,7 +10,10 @@
 use crate::peer::{Peer, browser, js, sdp};
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use rtc::interceptor::{Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedPacket};
+use rtc::interceptor::{
+    Attribute, Interceptor, Packet, Registry, Slot, StreamInfo, TaggedInterceptorEvent,
+    TaggedPacket,
+};
 use rtc::media_stream::MediaStreamTrack;
 use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use rtc::peer_connection::configuration::media_engine::{
@@ -57,10 +60,10 @@ struct DeliverAllRtcp {
     write_queue: VecDeque<TaggedPacket>,
 }
 
-impl rtc::sansio::Protocol<TaggedPacket, TaggedPacket, ()> for DeliverAllRtcp {
+impl rtc::sansio::Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for DeliverAllRtcp {
     type Rout = TaggedPacket;
     type Wout = TaggedPacket;
-    type Eout = ();
+    type Eout = TaggedInterceptorEvent;
     type Error = Error;
     type Time = std::time::Instant;
 
