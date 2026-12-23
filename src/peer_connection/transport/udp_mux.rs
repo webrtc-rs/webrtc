@@ -32,7 +32,7 @@
 //! let socket = std::net::UdpSocket::bind("0.0.0.0:8189")?;
 //! let mux = UdpMuxDefault::new(runtime.clone(), socket, crypto_provider.clone())?;
 //!
-//! let pc = PeerConnectionBuilder::<&'static str>::new()
+//! let pc = PeerConnectionBuilder::new()
 //!     .with_handler(Arc::new(MyHandler))
 //!     .with_runtime(runtime)
 //!     .with_setting_engine(

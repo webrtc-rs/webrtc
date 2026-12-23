@@ -114,7 +114,7 @@ async fn build_peer_with_rebind(
     let (msg_tx, msg_rx) = channel::<String>(8);
     let (dc_open_tx, dc_open_rx) = channel::<()>(1);
 
-    let builder = PeerConnectionBuilder::<String>::new()
+    let builder = PeerConnectionBuilder::new()
         .with_handler(Arc::new(PeerHandler {
             gather_complete_tx,
             connected_tx,
@@ -342,7 +342,7 @@ fn test_tcp_mux_pinned_credentials_are_unique_and_freed_on_close() {
         let build = |mux: Arc<TcpMuxDefault>| {
             let engine = pinned_engine();
             async move {
-                PeerConnectionBuilder::<String>::new()
+                PeerConnectionBuilder::new()
                     .with_handler(Arc::new(NoopHandler))
                     .with_runtime(runtime())
                     .with_setting_engine(engine)
@@ -506,7 +506,7 @@ fn closing_tcp_mux_before_gathering_keeps_only_udp_candidates() {
                     "pinned-password-32bytes-padded".to_owned(),
                 );
             }
-            let pc = PeerConnectionBuilder::<String>::new()
+            let pc = PeerConnectionBuilder::new()
                 .with_runtime(runtime())
                 .with_handler(Arc::new(PeerHandler {
                     gather_complete_tx,
@@ -547,7 +547,7 @@ fn closing_the_only_tcp_mux_stops_the_driver() {
         #[async_trait::async_trait]
         impl PeerConnectionEventHandler for Handler {}
         let mux = TcpMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
-        let pc = PeerConnectionBuilder::<String>::new()
+        let pc = PeerConnectionBuilder::new()
             .with_runtime(runtime())
             .with_handler(Arc::new(Handler))
             .with_tcp_mux(mux.clone())
@@ -653,7 +653,7 @@ fn test_tcp_mux_honors_interface_filter() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         let mux = TcpMuxDefault::new(runtime(), listener)?;
 
-        let result = PeerConnectionBuilder::<String>::new()
+        let result = PeerConnectionBuilder::new()
             .with_handler(Arc::new(NoopHandler))
             .with_runtime(runtime())
             .with_setting_engine(

@@ -56,7 +56,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::IoSliceMut;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -380,6 +380,38 @@ async fn send_datagrams(
         .map_err(Error::from)
 }
 
+/// The local addresses to bind, as the application configured them.
+///
+/// They are held unresolved, whatever type they have, and looked up on each bind.
+#[derive(Default)]
+pub(crate) struct ConfiguredAddrs(Option<LookUp>);
+
+type LookUp = Box<dyn Fn() -> io::Result<Vec<SocketAddr>> + Send>;
+
+impl ConfiguredAddrs {
+    /// Keeps the addresses, without looking them up.
+    pub(crate) fn new<A: ToSocketAddrs + Send + 'static>(addrs: Vec<A>) -> Self {
+        if addrs.is_empty() {
+            return Self::default();
+        }
+        Self(Some(Box::new(move || {
+            let mut addresses = Vec::new();
+            for addr in &addrs {
+                addresses.extend(addr.to_socket_addrs()?);
+            }
+            Ok(addresses)
+        })))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn look_up(&self) -> io::Result<Vec<SocketAddr>> {
+        self.0.as_ref().map_or(Ok(Vec::new()), |look_up| look_up())
+    }
+}
+
 /// One address to bind, as produced by [`resolve_bind_addrs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BindAddr {
@@ -403,14 +435,16 @@ struct BindAddr {
 /// changed network (webrtc#874): a host name can point somewhere new, and — the case that matters
 /// on mobile — the set of local interfaces is different. Resolving late is what lets the rebind
 /// follow the handover instead of asking for an address that no longer exists.
-fn resolve_bind_addrs<A: ToSocketAddrs>(
-    addrs: &[A],
+fn resolve_bind_addrs(
+    addrs: &ConfiguredAddrs,
     filters: &IceCandidateFilters,
 ) -> Result<Vec<BindAddr>> {
-    let mut addresses = Vec::new();
-    for addr in addrs {
-        addresses.extend(addr.to_socket_addrs()?);
-    }
+    Ok(expand_bind_addrs(&addrs.look_up()?, filters))
+}
+
+/// Replaces each wildcard of `addresses` by the addresses of the local interfaces, and applies the
+/// filters.
+fn expand_bind_addrs(addresses: &[SocketAddr], filters: &IceCandidateFilters) -> Vec<BindAddr> {
     let need_names = filters.has_interface_filter() && !addresses.is_empty();
     let interfaces = if need_names || addresses.iter().any(|a| a.ip().is_unspecified()) {
         ifaces().unwrap_or_else(|err| {
@@ -420,7 +454,7 @@ fn resolve_bind_addrs<A: ToSocketAddrs>(
     } else {
         Vec::new()
     };
-    Ok(select_bind_addrs(&addresses, &interfaces, filters))
+    select_bind_addrs(addresses, &interfaces, filters)
 }
 
 /// Evaluate policy on the actual address before deduplication or binding.
@@ -549,7 +583,7 @@ pub(crate) enum IceServerGatherer {
 /// The driver for a peer connection
 ///
 /// Runs the event loop following rtc's EventLoop pattern with select!
-pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
+pub(crate) struct PeerConnectionDriver {
     inner: Arc<PeerConnectionRef>,
     stun_gatherer: RTCStunGatherer,
     turn_relayer: RTCTurnRelayer,
@@ -589,8 +623,8 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// *unresolved* is what lets the rebind follow a network change (webrtc#874): a host name
     /// re-resolves, and a wildcard re-enumerates the interfaces that exist at that moment rather
     /// than the ones that existed when the connection was built.
-    udp_addrs: Vec<A>,
-    tcp_addrs: Vec<A>,
+    udp_addrs: ConfiguredAddrs,
+    tcp_addrs: ConfiguredAddrs,
     /// The shared socket this connection rides on, when it is muxed. Mutually exclusive with
     /// binding `udp_addrs` per connection; see
     /// [`udp_mux`](crate::peer_connection::transport::udp_mux).
@@ -633,10 +667,7 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     turn_tls: TurnTlsSetting,
 }
 
-impl<A> PeerConnectionDriver<A>
-where
-    A: ToSocketAddrs,
-{
+impl PeerConnectionDriver {
     /// Create a new driver for the given peer connection.
     ///
     /// Records configuration only; every transport is built by
@@ -646,8 +677,8 @@ where
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         inner: Arc<PeerConnectionRef>,
-        udp_addrs: Vec<A>,
-        tcp_addrs: Vec<A>,
+        udp_addrs: ConfiguredAddrs,
+        tcp_addrs: ConfiguredAddrs,
         udp_mux: Option<Arc<dyn UdpMux>>,
         tcp_mux: Option<Arc<dyn TcpMux>>,
         mux_pinned_credentials: Option<(String, String)>,
@@ -828,7 +859,7 @@ where
     /// rebind rotates its ufrag through [`sync_mux_credentials`](Self::sync_mux_credentials).
     /// No listener exists per connection: the mux owns it.
     fn bind_muxed_tcp(&mut self, mux: &Arc<dyn TcpMux>) -> Result<()> {
-        self.tcp_mux_addrs = resolve_bind_addrs(&[mux.local_addr()?], &self.filters)?;
+        self.tcp_mux_addrs = expand_bind_addrs(&[mux.local_addr()?], &self.filters);
         if self.tcp_mux_addrs.is_empty() {
             if let Some((handle, _)) = self.tcp_mux_conn.take() {
                 mux.remove_conn(handle);
@@ -913,7 +944,7 @@ where
         // candidate address per usable interface, exactly as a per-connection wildcard bind
         // would be — except that the single socket stays single, and the expansion only names
         // the addresses its datagrams can arrive on.
-        let binds = resolve_bind_addrs(&[mux_addr], &self.filters)?;
+        let binds = expand_bind_addrs(&[mux_addr], &self.filters);
         if binds.is_empty() {
             self.udp_sockets.clear();
             if let Some((handle, _)) = self.mux_conn.take() {
@@ -3150,7 +3181,7 @@ where
     }
 }
 
-impl<A> Drop for PeerConnectionDriver<A> {
+impl Drop for PeerConnectionDriver {
     fn drop(&mut self) {
         // Deregister from the mux, whatever exit the driver took — a clean close, an error,
         // or an init failure after registration. Without it the mux would keep routing the
@@ -3302,17 +3333,17 @@ mod tests {
     use crate::runtime::channel;
 
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
-    async fn filtered_tcp_driver() -> PeerConnectionDriver<SocketAddr> {
+    async fn filtered_tcp_driver() -> PeerConnectionDriver {
         use crate::peer_connection::new_test_peer_connection;
         use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
         let (inner, _events) = new_test_peer_connection().await;
         let settings = SettingEngineBuilder::new()
             .with_ip_filter(|ip| ip.is_loopback())
             .build();
-        PeerConnectionDriver::<SocketAddr>::new(
+        PeerConnectionDriver::new(
             inner,
-            vec![],
-            vec!["127.0.0.1:0".parse().unwrap()],
+            ConfiguredAddrs::default(),
+            ConfiguredAddrs::new(vec!["127.0.0.1:0"]),
             None,
             None,
             None,
@@ -3391,10 +3422,10 @@ mod tests {
                 provider.clone(),
             )
             .unwrap();
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+            let mut driver = PeerConnectionDriver::new(
                 inner,
-                vec![],
-                vec![],
+                ConfiguredAddrs::default(),
+                ConfiguredAddrs::default(),
                 Some(mux.clone()),
                 None,
                 None,
@@ -3460,10 +3491,10 @@ mod tests {
         let runtime = crate::runtime::default_runtime().unwrap();
         runtime.block_on(Box::pin(async {
             let (inner, _events) = new_test_peer_connection().await;
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+            let mut driver = PeerConnectionDriver::new(
                 inner,
-                vec![],
-                vec![],
+                ConfiguredAddrs::default(),
+                ConfiguredAddrs::default(),
                 None,
                 None,
                 None,
@@ -3525,10 +3556,10 @@ mod tests {
         runtime.block_on(Box::pin(async move {
             let handler = Arc::new(CountingHandler::default());
             let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+            let mut driver = PeerConnectionDriver::new(
                 inner.clone(),
-                vec![],
-                vec![],
+                ConfiguredAddrs::default(),
+                ConfiguredAddrs::default(),
                 None,
                 None,
                 None,
@@ -3656,10 +3687,10 @@ mod tests {
         runtime.block_on(Box::pin(async move {
             let handler = Arc::new(RecordingHandler::default());
             let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+            let mut driver = PeerConnectionDriver::new(
                 inner,
-                vec![],
-                vec![],
+                ConfiguredAddrs::default(),
+                ConfiguredAddrs::default(),
                 None,
                 None,
                 None,
@@ -3744,10 +3775,10 @@ mod tests {
         runtime.block_on(Box::pin(async move {
             let handler = Arc::new(RecordingHandler::default());
             let (inner, _events) = new_test_peer_connection_with_handler(handler.clone()).await;
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+            let mut driver = PeerConnectionDriver::new(
                 inner,
-                vec![],
-                vec![],
+                ConfiguredAddrs::default(),
+                ConfiguredAddrs::default(),
                 None,
                 None,
                 None,
@@ -3804,10 +3835,10 @@ mod tests {
                 dedicated_reactor: false,
                 is_muxed: false,
             };
-            let mut driver = PeerConnectionDriver::<SocketAddr>::new(
+            let mut driver = PeerConnectionDriver::new(
                 inner.clone(),
-                vec![],
-                vec![],
+                ConfiguredAddrs::default(),
+                ConfiguredAddrs::default(),
                 None,
                 None,
                 None,
@@ -3960,7 +3991,7 @@ mod tests {
     #[test]
     fn resolve_bind_addrs_keeps_concrete_addresses_and_deduplicates() {
         let resolved = resolve_bind_addrs(
-            &["127.0.0.1:4444", "127.0.0.1:4444", "[::1]:0"],
+            &ConfiguredAddrs::new(vec!["127.0.0.1:4444", "127.0.0.1:4444", "[::1]:0"]),
             &IceCandidateFilters::default(),
         )
         .unwrap();
@@ -3984,7 +4015,11 @@ mod tests {
     #[test]
     fn resolve_bind_addrs_reports_an_unresolvable_address() {
         assert!(
-            resolve_bind_addrs(&["not a socket address"], &IceCandidateFilters::default()).is_err()
+            resolve_bind_addrs(
+                &ConfiguredAddrs::new(vec!["not a socket address"]),
+                &IceCandidateFilters::default()
+            )
+            .is_err()
         );
     }
 
@@ -3993,8 +4028,11 @@ mod tests {
     /// the machine, so this asserts the properties that must hold on any of them.
     #[test]
     fn resolve_bind_addrs_expands_a_wildcard_into_interface_addresses() {
-        let resolved =
-            resolve_bind_addrs(&["0.0.0.0:5555"], &IceCandidateFilters::default()).unwrap();
+        let resolved = resolve_bind_addrs(
+            &ConfiguredAddrs::new(vec!["0.0.0.0:5555"]),
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
         assert!(!resolved.is_empty(), "always at least the wildcard itself");
 
         if resolved.len() == 1 && resolved[0].addr.ip().is_unspecified() {
@@ -4022,9 +4060,11 @@ mod tests {
     fn expand_wildcard_deduplicates_against_configured_addresses() {
         // Whatever the first entry expands to, the second must not add it again: two sockets on
         // one interface is twice the candidates and twice the STUN traffic for one path.
-        let resolved =
-            resolve_bind_addrs(&["0.0.0.0:0", "0.0.0.0:0"], &IceCandidateFilters::default())
-                .unwrap();
+        let resolved = resolve_bind_addrs(
+            &ConfiguredAddrs::new(vec!["0.0.0.0:0", "0.0.0.0:0"]),
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
         let mut unique: Vec<SocketAddr> = resolved.iter().map(|bind| bind.addr).collect();
         let total = unique.len();
         unique.sort();
@@ -4044,15 +4084,18 @@ mod tests {
     /// `0.0.0.0` host candidate right next to the real ones.
     #[test]
     fn expand_wildcard_does_not_fall_back_when_deduplicated_away() {
-        let expanded =
-            resolve_bind_addrs(&["0.0.0.0:6666"], &IceCandidateFilters::default()).unwrap();
+        let expanded = resolve_bind_addrs(
+            &ConfiguredAddrs::new(vec!["0.0.0.0:6666"]),
+            &IceCandidateFilters::default(),
+        )
+        .unwrap();
         if expanded.iter().any(|bind| bind.addr.ip().is_unspecified()) {
             return; // No usable IPv4 interface on this host; nothing to deduplicate against.
         }
 
         let configured = expanded[0].addr.to_string();
         let resolved = resolve_bind_addrs(
-            &[configured.as_str(), "0.0.0.0:6666"],
+            &ConfiguredAddrs::new(vec![configured, "0.0.0.0:6666".to_owned()]),
             &IceCandidateFilters::default(),
         )
         .unwrap();

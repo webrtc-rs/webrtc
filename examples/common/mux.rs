@@ -154,7 +154,7 @@ impl PeerConnectionEventHandler for Handler {
 
 pub async fn serve(
     endpoint: String,
-    configure: impl Fn(PeerConnectionBuilder<String>) -> PeerConnectionBuilder<String>,
+    configure: impl Fn(PeerConnectionBuilder) -> PeerConnectionBuilder,
 ) -> Result<()> {
     let (ctrlc_tx, mut ctrlc_rx) = channel::<()>(1);
     ctrlc::set_handler(move || {
@@ -223,7 +223,7 @@ pub async fn serve(
                 });
 
                 let result = async {
-                    let builder = PeerConnectionBuilder::<String>::new()
+                    let builder = PeerConnectionBuilder::new()
                         .with_handler(handler)
                         .with_runtime(runtime.clone());
                     let pc = configure(builder).build().await?;

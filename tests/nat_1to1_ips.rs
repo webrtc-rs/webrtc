@@ -43,9 +43,7 @@ struct Gatherer<P> {
     complete_rx: Receiver<()>,
 }
 
-async fn build_peer(
-    builder: PeerConnectionBuilder<String>,
-) -> Result<Gatherer<impl PeerConnection>> {
+async fn build_peer(builder: PeerConnectionBuilder) -> Result<Gatherer<impl PeerConnection>> {
     let candidates = Arc::new(Mutex::new(vec![]));
     let (complete_tx, complete_rx) = channel(1);
     let pc = builder
@@ -263,7 +261,7 @@ fn shared_udp_mux_keeps_mappings_per_connection() -> Result<()> {
         let port = socket.local_addr()?.port();
         let mux = UdpMuxDefault::new(runtime(), socket, rtc::crypto::default_provider()?)?;
         let builder = |ip| {
-            PeerConnectionBuilder::<String>::new()
+            PeerConnectionBuilder::new()
                 .with_udp_mux(mux.clone())
                 .with_setting_engine(mapping(ip, RTCIceCandidateType::Host).build())
         };

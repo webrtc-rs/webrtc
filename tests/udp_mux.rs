@@ -103,7 +103,7 @@ async fn build_peer(
     let (msg_tx, msg_rx) = channel::<String>(8);
     let (dc_open_tx, dc_open_rx) = channel::<()>(1);
 
-    let builder = PeerConnectionBuilder::<String>::new()
+    let builder = PeerConnectionBuilder::new()
         .with_handler(Arc::new(PeerHandler {
             gather_complete_tx,
             connected_tx,
@@ -338,7 +338,7 @@ fn test_udp_mux_pinned_credentials_are_unique_and_freed_on_close() {
         let build = |mux: Arc<UdpMuxDefault>| {
             let engine = pinned_engine();
             async move {
-                PeerConnectionBuilder::<String>::new()
+                PeerConnectionBuilder::new()
                     .with_handler(Arc::new(NoopHandler))
                     .with_runtime(runtime())
                     .with_setting_engine(engine)
@@ -409,7 +409,7 @@ fn run_mux_ice_restart(discard_local_candidates: bool) {
         let (gather_complete_tx, mut gather_rx) = channel::<()>(1);
         let (connected_tx, mut connected_rx) = channel::<()>(2);
         let (msg_tx, _msg_rx) = channel::<String>(8);
-        let offerer = PeerConnectionBuilder::<String>::new()
+        let offerer = PeerConnectionBuilder::new()
             .with_handler(Arc::new(PeerHandler {
                 gather_complete_tx,
                 connected_tx,
@@ -591,7 +591,7 @@ fn test_udp_mux_failed_duplicate_build_keeps_the_live_connection() {
         exercise_pair(&mut server, &mut client, mux_port).await?;
 
         // A duplicate build under the live connection's ufrag fails...
-        let dup = PeerConnectionBuilder::<String>::new()
+        let dup = PeerConnectionBuilder::new()
             .with_handler(Arc::new(PeerHandler {
                 gather_complete_tx: channel::<()>(1).0,
                 connected_tx: channel::<()>(1).0,
@@ -744,7 +744,7 @@ async fn build_peer_wildcard() -> Result<TestPeer> {
     let (msg_tx, msg_rx) = channel::<String>(8);
     let (dc_open_tx, dc_open_rx) = channel::<()>(1);
 
-    let pc = PeerConnectionBuilder::<String>::new()
+    let pc = PeerConnectionBuilder::new()
         .with_handler(Arc::new(PeerHandler {
             gather_complete_tx,
             connected_tx,
@@ -1035,7 +1035,7 @@ fn test_udp_mux_honors_interface_filter() {
         #[async_trait::async_trait]
         impl PeerConnectionEventHandler for NoopHandler {}
 
-        let result = PeerConnectionBuilder::<String>::new()
+        let result = PeerConnectionBuilder::new()
             .with_handler(Arc::new(NoopHandler))
             .with_runtime(runtime())
             .with_setting_engine(

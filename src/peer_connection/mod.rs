@@ -82,8 +82,9 @@ use crate::runtime::{Mutex, Sender, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use driver::{
-    APPLICATION_TO_DRIVER_EVENT_CHANNEL_CAPACITY, DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY,
-    DriverTask, PeerConnectionDriver, is_polling_driver,
+    APPLICATION_TO_DRIVER_EVENT_CHANNEL_CAPACITY, ConfiguredAddrs,
+    DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY, DriverTask, PeerConnectionDriver,
+    is_polling_driver,
 };
 
 use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
@@ -216,12 +217,12 @@ pub trait PeerConnectionEventHandler: Send + Sync + 'static {
 ///
 /// Configures the configuration, media engine, setting engine, interceptor registry,
 /// event handler, async runtime, and local socket addresses.
-pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
+pub struct PeerConnectionBuilder {
     builder: RTCPeerConnectionBuilder,
     runtime: Option<Arc<dyn Runtime>>,
     handler: Option<Arc<dyn PeerConnectionEventHandler>>,
-    udp_addrs: Vec<A>,
-    tcp_addrs: Vec<A>,
+    udp_addrs: ConfiguredAddrs,
+    tcp_addrs: ConfiguredAddrs,
     udp_mux: Option<Arc<dyn udp_mux::UdpMux>>,
     tcp_mux: Option<Arc<dyn tcp_mux::TcpMux>>,
     dedicated_reactor_pool_size: usize,
@@ -231,14 +232,14 @@ pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
     setting_engine: SettingEngine,
 }
 
-impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
+impl Default for PeerConnectionBuilder {
     fn default() -> Self {
         Self {
             builder: RTCPeerConnectionBuilder::new(),
             runtime: None,
             handler: None,
-            udp_addrs: vec![],
-            tcp_addrs: vec![],
+            udp_addrs: ConfiguredAddrs::default(),
+            tcp_addrs: ConfiguredAddrs::default(),
             udp_mux: None,
             tcp_mux: None,
             dedicated_reactor_pool_size: 0,
@@ -251,14 +252,12 @@ impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
     }
 }
 
-impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
+impl PeerConnectionBuilder {
     /// Creates a new `PeerConnectionBuilder`.
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Configures the builder with the specified WebRTC [`RTCConfiguration`].
     pub fn with_configuration(mut self, configuration: RTCConfiguration) -> Self {
         self.builder = self.builder.with_configuration(configuration);
@@ -279,8 +278,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
 
     /// Configures the builder with the specified interceptor [`Registry`].
     ///
-    /// A registry is a list rather than a nest of types, so it carries no type parameter and
-    /// neither does this builder. The chain is assembled by [`Self::build`].
+    /// The chain is assembled by [`Self::build`].
     pub fn with_interceptor_registry(mut self, interceptor_registry: Registry) -> Self {
         self.builder = self.builder.with_interceptor_registry(interceptor_registry);
         self
@@ -302,7 +300,12 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     ///
     /// The addresses are kept as given and resolved each time the sockets are bound — at startup
     /// and again on every ICE-restart rebind — so a host name follows its DNS record and a
-    /// wildcard follows the machine's interfaces.
+    /// wildcard follows the machine's interfaces. [`build`](Self::build) returns the error of a
+    /// failed first lookup.
+    ///
+    /// Any type that implements [`ToSocketAddrs`] will do, such as `String`, `SocketAddr` or
+    /// `(String, u16)`. The addresses live as long as the connection, so a `&str` borrowed from a
+    /// local has to be passed owned.
     ///
     /// A wildcard address (`0.0.0.0:port`, `[::]:port`) is not bound verbatim: it means *every
     /// local interface of that family*, and one socket is bound per interface address that
@@ -321,16 +324,17 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// They cannot change an existing listener or the OS routing table.
     ///
     /// Port `0` picks an ephemeral port per socket, freshly on every rebind.
-    pub fn with_udp_addrs(mut self, udp_addrs: Vec<A>) -> Self {
-        self.udp_addrs = udp_addrs;
+    pub fn with_udp_addrs<A: ToSocketAddrs + Send + 'static>(mut self, udp_addrs: Vec<A>) -> Self {
+        self.udp_addrs = ConfiguredAddrs::new(udp_addrs);
         self
     }
 
     /// Configures the builder with the local TCP socket addresses to bind.
     ///
-    /// Resolved and expanded exactly like [`with_udp_addrs`](Self::with_udp_addrs).
-    pub fn with_tcp_addrs(mut self, tcp_addrs: Vec<A>) -> Self {
-        self.tcp_addrs = tcp_addrs;
+    /// Resolved and expanded exactly like [`with_udp_addrs`](Self::with_udp_addrs). Their type may
+    /// be another one.
+    pub fn with_tcp_addrs<A: ToSocketAddrs + Send + 'static>(mut self, tcp_addrs: Vec<A>) -> Self {
+        self.tcp_addrs = ConfiguredAddrs::new(tcp_addrs);
         self
     }
 
@@ -418,15 +422,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     }
 
     /// Builds the [`PeerConnection`] and starts the background event loop driver.
-    ///
-    /// `A: Send + 'static` because the configured addresses are handed to the driver unresolved
-    /// and re-resolved on every bind (see [`with_udp_addrs`](Self::with_udp_addrs)), so they live
-    /// as long as the connection. Owned addresses — `String`, `SocketAddr`, `(String, u16)`,
-    /// `&'static str` — all qualify; a `&str` borrowed from a local does not, so pass it owned.
-    pub async fn build(mut self) -> Result<impl PeerConnection>
-    where
-        A: Send + 'static,
-    {
+    pub async fn build(mut self) -> Result<impl PeerConnection> {
         let runtime = if let Some(runtime) = self.runtime {
             runtime
         } else {
@@ -1160,15 +1156,15 @@ impl PeerConnectionRef {
 impl PeerConnectionImpl {
     /// Create a new peer connection with a custom runtime
     #[allow(clippy::too_many_arguments)] // private constructor fanned out from the builder
-    async fn new<A: ToSocketAddrs + Send + 'static>(
+    async fn new(
         core: RTCPeerConnection,
         runtime: Arc<dyn Runtime>,
         handler: Arc<dyn PeerConnectionEventHandler>,
         mdns: MulticastDNS,
         filters: IceCandidateFilters,
         discard_local_candidates_during_ice_restart: bool,
-        udp_addrs: Vec<A>,
-        tcp_addrs: Vec<A>,
+        udp_addrs: ConfiguredAddrs,
+        tcp_addrs: ConfiguredAddrs,
         udp_mux: Option<Arc<dyn udp_mux::UdpMux>>,
         tcp_mux: Option<Arc<dyn tcp_mux::TcpMux>>,
         mux_pinned_credentials: Option<(String, String)>,

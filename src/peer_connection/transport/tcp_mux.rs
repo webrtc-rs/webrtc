@@ -34,7 +34,7 @@
 //! let listener = std::net::TcpListener::bind("0.0.0.0:8443")?;
 //! let mux = TcpMuxDefault::new(runtime.clone(), listener)?;
 //!
-//! let pc = PeerConnectionBuilder::<&'static str>::new()
+//! let pc = PeerConnectionBuilder::new()
 //!     .with_handler(Arc::new(MyHandler))
 //!     .with_runtime(runtime)
 //!     .with_tcp_mux(mux.clone())
