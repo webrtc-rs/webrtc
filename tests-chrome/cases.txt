@@ -2,6 +2,8 @@ chrome_data_channels::chrome_closes_channel
 chrome_data_channels::chrome_creates_channel
 chrome_data_channels::webrtc_closes_channel
 chrome_data_channels::webrtc_creates_channel
+chrome_dtls_versions::dtls12_chrome_offers
+chrome_dtls_versions::dtls12_webrtc_offers
 chrome_dtls_versions::dtls13_chrome_offers
 chrome_dtls_versions::dtls13_hybrid_chrome_offers
 chrome_dtls_versions::dtls13_hybrid_webrtc_offers

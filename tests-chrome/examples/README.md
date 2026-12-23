@@ -33,7 +33,7 @@ python3 tests-chrome/examples/inventory.py --run A B C D E F
 python3 tests-chrome/examples/inventory.py --run A B C D E F --dtls planned
 ```
 
-`--dtls` takes `dtls12`, `dtls13` and `both`. It runs every selected case once per value, and gives that value to the `--dtls` argument of the examples. `planned` is what CI uses: every case with `dtls12`, and the few that are marked `all_dtls = true` in [coverage.toml](../coverage.toml) with all three values. Without `--dtls`, the cases run with `dtls12`. Chrome supports both versions, so `both` has to give DTLS 1.3. Whenever a peer connection of a page is connected, the suite reads `tlsVersion` from its statistics. A case fails if that is another version, or if a browser case shows none.
+`--dtls` takes `dtls12`, `dtls13` and `both`. It runs every selected case once per value, and gives that value to the `--dtls` argument of the examples. `planned` is what CI uses: every case with `both`, and the few that are marked `all_dtls = true` in [coverage.toml](../coverage.toml) with all three values. Without `--dtls`, the cases run with `both`. Chrome supports both versions, so `both` has to give DTLS 1.3. Whenever a peer connection of a page is connected, the suite reads `tlsVersion` from its statistics. A case fails if that is another version, or if a browser case shows none.
 
 Cargo can also run the suite directly. Prebuild on a cold checkout to avoid spending a case's deadline on compilation.
 
