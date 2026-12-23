@@ -299,7 +299,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
--
+- `Debug` of `RTCConfiguration` and `RTCIceServer` no longer prints the TURN credential. Logs of an
+  application that printed one of them with an earlier version contain it.
 
 ## [0.20.0] - 2026-07-31
 
