@@ -18,7 +18,7 @@
 //! requester prints an offer and reads an answer, the responder reads an offer and prints an
 //! answer. A requester runs until the remote peer closes every channel.
 //!
-//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, DTLS 1.2 by default.
+//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, both by default.
 
 use bytes::BytesMut;
 use clap::Parser;

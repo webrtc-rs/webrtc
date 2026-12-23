@@ -23,7 +23,7 @@
 //! connection on the custom runtime, prints its base64 answer, and echoes every data channel
 //! message back until the remote peer closes the connection. The connection needs a crypto
 //! provider, so this mode needs one of the `crypto-*` features (the default build has one).
-//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, DTLS 1.2 by default.
+//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, both by default.
 
 mod my_runtime;
 
