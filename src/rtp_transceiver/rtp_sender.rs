@@ -12,7 +12,6 @@ use rtc::rtp_transceiver::rtp_sender::{
 use rtc::statistics::StatsSelector;
 use rtc::statistics::report::RTCStatsReport;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 /// Concrete async rtp sender implementation (generic over interceptor type).
 ///
@@ -126,13 +125,13 @@ impl RtpSender for RtpSenderImpl {
         Ok(())
     }
 
-    async fn get_stats(&self, now: Instant) -> Result<RTCStatsReport> {
+    async fn get_stats(&self) -> Result<RTCStatsReport> {
         let pc = self.peer_connection()?;
         let mut peer_connection = pc.core.lock().await;
         peer_connection
             .rtp_sender(self.id)
             .ok_or(Error::ErrRTPSenderNotExisted)?;
-        Ok(peer_connection.get_stats(now, StatsSelector::Sender(self.id)))
+        Ok(peer_connection.get_stats(pc.runtime.now(), StatsSelector::Sender(self.id)))
     }
     async fn transport(&self) -> Result<Option<Arc<dyn DtlsTransport>>> {
         let pc = self.peer_connection()?;

@@ -45,7 +45,7 @@ use anyhow::{Context, Result};
 use rtc::statistics::stats::ice_candidate_pair::RTCStatsIceCandidatePairState;
 use rtc::stun::error_code::ErrorCode;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::turn_tls::{CertificateDer, PemObject, TurnTlsConfig, TurnTlsTrust};
@@ -341,7 +341,7 @@ fn test_a_wrong_password_is_rejected_inside_the_tls_session() {
 /// Asserts the offerer has a selected (nominated, succeeded) candidate pair and that every
 /// local candidate in its report, of which there is at least one, is a relay reached over TLS.
 async fn assert_selected_local_relay_is_tls(offerer: &impl PeerConnection) {
-    let report = offerer.get_stats(Instant::now(), StatsSelector::None).await;
+    let report = offerer.get_stats(StatsSelector::None).await.unwrap();
     let pair_id = report
         .transport()
         .expect("transport stats")

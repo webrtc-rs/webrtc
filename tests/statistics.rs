@@ -7,7 +7,7 @@
 
 use rtc::statistics::StatsSelector;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
@@ -173,7 +173,7 @@ fn test_peer_connection_statistics() {
         sleep(Duration::from_millis(100)).await;
 
         // Query stats from offerer
-        let offerer_stats = offerer.get_stats(Instant::now(), StatsSelector::None).await;
+        let offerer_stats = offerer.get_stats(StatsSelector::None).await.unwrap();
         assert!(
             !offerer_stats.is_empty(),
             "Offerer stats report should not be empty"
@@ -211,9 +211,7 @@ fn test_peer_connection_statistics() {
         assert!(!pair_stats_list.is_empty(), "Candidate pair stats missing");
 
         // Query stats from answerer
-        let answerer_stats = answerer
-            .get_stats(Instant::now(), StatsSelector::None)
-            .await;
+        let answerer_stats = answerer.get_stats(StatsSelector::None).await.unwrap();
         assert!(
             !answerer_stats.is_empty(),
             "Answerer stats report should not be empty"

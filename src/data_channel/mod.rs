@@ -778,7 +778,7 @@ mod tests {
         rt.block_on(Box::pin(async {
             let (inner, _driver_event_rx) = new_test_peer_connection().await;
 
-            let channel_id = 0;
+            let channel_id = RTCDataChannelId::default();
             let (evt_tx, evt_rx) = channel::<DataChannelEvent>(1);
             inner
                 .data_channel_events_tx

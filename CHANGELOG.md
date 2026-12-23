@@ -96,6 +96,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** `get_stats` of `PeerConnection`, `RtpSender` and `RtpReceiver` has no `now` any more and
+  uses the clock of the runtime. That of `PeerConnection` returns a `Result`, as the other two do.
+- **BREAKING:** `RTCDataChannelId` and `RTCRtpTransceiverId` are types of their own instead of `usize`. The
+  number in them is private. Print an id with `{:?}`, and use the position in `get_transceivers` where
+  the number of a transceiver was used.
+- **BREAKING:** `RTCConfigurationBuilder::with_peer_identitys` is now called `with_peer_identity`. rtc has
+  removed types that nothing used, such as `RTCSdpSemantics`; its changelog lists them.
 - **BREAKING:** `TurnTlsTrust::Roots` takes certificates in DER, a `Vec<CertificateDer>`, instead of a
   `RootCertStore` of rustls. `webrtc::peer_connection::turn_tls` has `CertificateDer`, and `PemObject` to
   read it from PEM. The types of rustls in that module are not covered by semver, see `docs/semver.md`.

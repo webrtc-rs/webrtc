@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, ensure};
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelInit};
 use webrtc::peer_connection::DtlsVersion::{self, V1_2, V1_3};
 use webrtc::peer_connection::NamedCurve::{self, P256, X25519, X25519MlKem768};
@@ -114,7 +114,7 @@ impl Peer {
     }
 
     async fn tls_version(&self) -> Option<String> {
-        let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
+        let report = self.pc.get_stats(StatsSelector::None).await.ok()?;
         report.iter().find_map(|entry| match entry {
             RTCStatsReportEntry::Transport(transport) => transport.tls_version.clone(),
             _ => None,
