@@ -135,6 +135,8 @@ impl TrackLocalStaticRTP {
     }
 }
 
+impl crate::sealed::Sealed for TrackLocalStaticRTP {}
+
 #[async_trait::async_trait]
 impl Track for TrackLocalStaticRTP {
     async fn stream_id(&self) -> MediaStreamId {

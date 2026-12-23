@@ -100,6 +100,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#1039](https://github.com/webrtc-rs/webrtc/issues/1039)), so that the sender's can change with
   `replace_track`. Write `sender.track().await` instead of `sender.track()`, and
   `let track = sender.track().await;` instead of `Arc::clone(sender.track())`.
+- **`Track`, `TrackLocal` and `TrackRemote` are sealed**, so that methods can be added without a
+  breaking release. An own implementation could only wrap one of the library's tracks, because
+  `bind` gives it nothing to send with. Keep the track in your type instead, and give the track to
+  `add_track`:
+
+  ```rust
+  struct Camera {
+      track: Arc<TrackLocalStaticRTP>,
+      // ...
+  }
+
+  let sender = peer_connection.add_track(camera.track.clone()).await?;
+  camera.track.write_rtp(packet).await?;
+  ```
+
+  There is no replacement for being told about `bind` and `unbind`.
 - **Every public struct and enum is `#[non_exhaustive]`**, here and in `rtc`
   ([#1028](https://github.com/webrtc-rs/webrtc/issues/1028),
   [rtc#448](https://github.com/webrtc-rs/rtc/issues/448)), so that a field or variant can be added

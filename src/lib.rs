@@ -303,14 +303,18 @@ pub mod runtime;
 ///
 /// [`PeerConnection`](peer_connection::PeerConnection),
 /// [`DataChannel`](data_channel::DataChannel), [`RtpSender`](rtp_transceiver::RtpSender),
-/// [`RtpReceiver`](rtp_transceiver::RtpReceiver) and
-/// [`RtpTransceiver`](rtp_transceiver::RtpTransceiver) describe objects that only `webrtc`
-/// can construct, so downstream implementations would be meaningless. Sealing them lets us
-/// add methods in a minor release instead of a major one — see `docs/semver.md`.
+/// [`RtpReceiver`](rtp_transceiver::RtpReceiver),
+/// [`RtpTransceiver`](rtp_transceiver::RtpTransceiver) and the transports describe objects that
+/// only `webrtc` can construct, so downstream implementations would be meaningless. The track
+/// traits ([`Track`](media_stream::Track) and, through it, `TrackLocal` and `TrackRemote`) are
+/// sealed because a track has to be bound to the connection to send or receive, which only this
+/// crate's tracks can do. Sealing them lets us add methods in a minor release instead of a major
+/// one — see `docs/semver.md`.
 ///
 /// Extension points deliberately left open — [`Runtime`](runtime::Runtime), the socket and
-/// timer traits, [`PeerConnectionEventHandler`](peer_connection::PeerConnectionEventHandler)
-/// and the application-provided track traits — do not have this supertrait.
+/// timer traits, the UDP and TCP mux traits, and
+/// [`PeerConnectionEventHandler`](peer_connection::PeerConnectionEventHandler) — do not have
+/// this supertrait.
 pub(crate) mod sealed {
     /// Implemented only by this crate's concrete types.
     pub trait Sealed {}
