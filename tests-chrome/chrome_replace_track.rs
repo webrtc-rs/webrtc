@@ -324,6 +324,11 @@ async fn run(case: &str, mode: Mode) -> Result<()> {
             matches!(result, Err(Error::ErrRTPSenderNewTrackHasIncorrectKind)),
             "an audio track: {result:?}"
         );
+        let kept = camera.clone() as Arc<dyn TrackLocal>;
+        ensure!(
+            Arc::ptr_eq(&sender.track().await, &kept),
+            "a refused track changed track()"
+        );
         // The current track is still bound and Chrome still decodes it.
         decoding(&page, "a refused replacement stopped the video").await?;
         unchanged(&page, "a refused replacement changed Chrome's track").await?;
@@ -341,10 +346,10 @@ async fn run(case: &str, mode: Mode) -> Result<()> {
             camera.write_rtp(packet(0)).await.is_err(),
             "the replaced track still writes"
         );
-        let created_with = camera.clone() as Arc<dyn TrackLocal>;
+        let replacement = screen.clone() as Arc<dyn TrackLocal>;
         ensure!(
-            Arc::ptr_eq(&sender.track().await, &created_with),
-            "track() no longer returns the track the sender was created with"
+            Arc::ptr_eq(&sender.track().await, &replacement),
+            "track() does not return the replacement"
         );
 
         decoding(&page, "no video after the replacement").await?;

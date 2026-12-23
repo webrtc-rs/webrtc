@@ -3,6 +3,7 @@ use crate::media_stream::track_local::TrackLocal;
 use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::transport::{DtlsRoute, DtlsTransport, DtlsTransportImpl};
 use crate::rtp_transceiver::RtpSender;
+use crate::runtime::Mutex;
 use rtc::media_stream::MediaStreamId;
 use rtc::rtp_transceiver::RTCRtpSenderId;
 use rtc::rtp_transceiver::rtp_sender::{
@@ -23,7 +24,8 @@ pub(crate) struct RtpSenderImpl {
     /// Inner PeerConnection Reference
     inner: Weak<PeerConnectionRef>,
 
-    track: Arc<dyn TrackLocal>,
+    /// The track sent now. Only the transceiver that binds it to the driver changes it.
+    track: Mutex<Arc<dyn TrackLocal>>,
 }
 
 impl RtpSenderImpl {
@@ -43,8 +45,13 @@ impl RtpSenderImpl {
         Self {
             id,
             inner: Arc::downgrade(&inner),
-            track,
+            track: Mutex::new(track),
         }
+    }
+
+    /// Records the track that the transceiver has bound in place of the current one.
+    pub(crate) async fn set_track(&self, track: Arc<dyn TrackLocal>) {
+        *self.track.lock().await = track;
     }
 }
 
@@ -57,7 +64,7 @@ impl RtpSender for RtpSenderImpl {
     }
 
     async fn track(&self) -> Arc<dyn TrackLocal> {
-        Arc::clone(&self.track)
+        Arc::clone(&*self.track.lock().await)
     }
 
     async fn get_capabilities(&self, kind: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>> {

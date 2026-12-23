@@ -1680,7 +1680,7 @@ impl PeerConnection for PeerConnectionImpl {
             .get(&id)
             .ok_or(Error::ErrRTPTransceiverNotExisted)?;
 
-        let sender: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+        let sender = Arc::new(RtpSenderImpl::new(
             id.into(),
             Arc::clone(&self.inner),
             track,
@@ -1689,7 +1689,7 @@ impl PeerConnection for PeerConnectionImpl {
             .set_sender(Some(Arc::clone(&sender)))
             .await?;
 
-        Ok(sender)
+        Ok(sender as Arc<dyn RtpSender>)
     }
 
     /// Remove a Track from the PeerConnection
@@ -1728,7 +1728,7 @@ impl PeerConnection for PeerConnectionImpl {
             .get(&id)
             .ok_or(Error::ErrRTPTransceiverNotExisted)?;
 
-        let sender: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+        let sender = Arc::new(RtpSenderImpl::new(
             id.into(),
             Arc::clone(&self.inner),
             track,
@@ -1764,7 +1764,7 @@ impl PeerConnection for PeerConnectionImpl {
             .ok_or(Error::ErrRTPTransceiverNotExisted)?;
 
         if let Some(track) = track {
-            let sender: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+            let sender = Arc::new(RtpSenderImpl::new(
                 id.into(),
                 Arc::clone(&self.inner),
                 Arc::new(TrackLocalStaticRTP::new(track)),
