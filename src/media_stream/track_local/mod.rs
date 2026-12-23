@@ -12,9 +12,8 @@
 //! ```no_run
 //! use webrtc::media_stream::track_local::TrackLocal;
 //! use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
-//! use rtc::media_stream::{MediaStreamTrack, MediaStreamTrackId, MediaStreamId};
-//! use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
-//! use rtc::media::Sample;
+//! use webrtc::media_stream::{MediaStreamId, MediaStreamTrack, MediaStreamTrackId, Sample};
+//! use webrtc::rtp_transceiver::RtpCodecKind;
 //! use std::time::{Duration, Instant};
 //! use std::sync::Arc;
 //!

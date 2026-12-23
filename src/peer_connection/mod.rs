@@ -92,7 +92,6 @@ use rtc::ice::candidate::Candidate;
 use rtc::ice::tcp_type::TcpType;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
 use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
-use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
@@ -108,46 +107,52 @@ use crate::media_stream::track_remote::TrackRemoteEvent;
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::peer_connection::transport::{tcp_mux, udp_mux};
 use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
-pub use rtc::interceptor::Registry;
-
-// Argument types for `SettingEngine`'s DTLS/SRTP setters. Re-exported because `rtc` is a
-// private dependency of this crate: without these, calling `set_dtls_cipher_suites` or
-// `set_srtp_protection_profiles` would force an application to add a second, version-locked
-// dependency just to name the enum it passes in.
-//
-// `SettingEngineBuilder::with_dtls_version_range` takes a `DtlsVersion`, and
-// `with_dtls_named_curves` takes a `NamedCurve`.
-/// The crypto provider API, re-exported for the same reason: `SettingEngine::set_crypto_provider`
-/// takes an `Arc<dyn RTCCryptoProvider>`, and an application implementing its own provider needs
-/// the traits too.
+// The types that this module's API and the setters of its builders take or return. The rest of the
+// core is in `webrtc::rtc`.
 pub use rtc::crypto;
 pub use rtc::dtls::cipher_suite::CipherSuiteId;
-pub use rtc::dtls::config::DtlsVersion;
+pub use rtc::dtls::config::{DtlsVersion, SrtpProfileSelection};
 pub use rtc::dtls::curve::named_curve::NamedCurve;
 pub use rtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+pub use rtc::ice::mdns::MulticastDnsMode;
+pub use rtc::ice::network_type::NetworkType;
+pub use rtc::interceptor::{Place, Registry, Slot};
 use rtc::media_stream::MediaStreamTrackId;
+use rtc::peer_connection::RTCPeerConnection;
 pub use rtc::peer_connection::{
-    RTCPeerConnection,
-    certificate::RTCCertificate,
+    certificate::{CertificateDer, CertificateParams, RTCCertificate},
     configuration::{
-        RTCBundlePolicy, RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
-        RTCIceTransportPolicy, RTCRtcpMuxPolicy,
-        interceptor_registry::*,
-        media_engine::MediaEngine,
-        setting_engine::{SettingEngine, SettingEngineBuilder},
+        RTCAnswerOptions, RTCBundlePolicy, RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
+        RTCIceTransportPolicy, RTCOfferOptions, RTCRtcpMuxPolicy,
+        interceptor_registry::{
+            CongestionFeedback, configure_congestion_control, configure_nack,
+            configure_rtcp_reports, configure_simulcast_extension_headers, configure_twcc,
+            configure_twcc_receiver_only, configure_twcc_sender_only,
+            register_default_interceptors,
+        },
+        media_engine::{
+            MIME_TYPE_AV1, MIME_TYPE_FLEX_FEC, MIME_TYPE_FLEX_FEC03, MIME_TYPE_G722,
+            MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MIME_TYPE_PCMA, MIME_TYPE_PCMU,
+            MIME_TYPE_RTX, MIME_TYPE_SMPTE336M, MIME_TYPE_TELEPHONE_EVENT, MIME_TYPE_ULP_FEC,
+            MIME_TYPE_VP8, MIME_TYPE_VP9, MediaEngine, NegotiatedHeaderExtension,
+        },
+        setting_engine::{
+            IceSpedMode, SctpMaxMessageSize, SctpSnapMode, SettingEngine, SettingEngineBuilder,
+        },
     },
     event::{
-        RTCDataChannelErrorEvent, RTCDataChannelEvent, RTCError, RTCErrorDetailType,
-        RTCIceCandidateErrorCause, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent,
-        RTCPeerConnectionIceEvent, RTCTrackEvent,
+        RTCDataChannelErrorEvent, RTCError, RTCErrorDetailType, RTCIceCandidateErrorCause,
+        RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent, RTCTrackEventInit,
     },
     sdp::{RTCSdpType, RTCSessionDescription},
     state::{
         RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState,
     },
     transport::{
-        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters,
-        RTCIceProtocol, RTCIceServerTransportProtocol,
+        RTCDtlsRole, RTCDtlsTransportState, RTCIceCandidate, RTCIceCandidateInit,
+        RTCIceCandidatePair, RTCIceCandidateType, RTCIceComponent, RTCIceParameters,
+        RTCIceProtocol, RTCIceRole, RTCIceServerTransportProtocol, RTCIceTcpCandidateType,
+        RTCIceTransportState, RTCSctpTransportState,
     },
 };
 /// The TURN over TLS configuration types `SettingEngineBuilder::with_turn_tls` takes, the certificates

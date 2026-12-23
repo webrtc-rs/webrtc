@@ -99,6 +99,10 @@ default body, or accept the major bump.
 Items defined in `rtc` and re-exported here carry the decision recorded in
 `rtc/docs/semver.md`; re-exporting one ties this crate's semver to it.
 
+The whole core is `webrtc::rtc`, so a major release of `rtc` is one of this crate too. The modules
+also name each type that their API takes or returns. List such names one by one: with a glob, a
+new item of `rtc` would become part of this API unseen.
+
 | Item | Path in `webrtc` | Decision |
 |---|---|---|
 | `RTCIceCandidateErrorCause` | `peer_connection` | `#[non_exhaustive]`: an error taxonomy that grows as transports and server types are added. |

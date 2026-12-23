@@ -23,9 +23,10 @@ pub mod track_local;
 /// Remote media track implementations and traits.
 pub mod track_remote;
 
-pub use rtc::media_stream::{MediaStreamId, MediaStreamTrack, MediaStreamTrackId};
-use rtc::media_stream::{
-    MediaStreamTrackState, MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
+pub use rtc::media::Sample;
+pub use rtc::media_stream::{
+    MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
+    MediaTrackCapabilities, MediaTrackConstraintSet, MediaTrackConstraints, MediaTrackSettings,
 };
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
 use rtc::rtp_transceiver::{RtpStreamId, SSRC};
