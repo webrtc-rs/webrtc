@@ -56,5 +56,5 @@ http://127.0.0.1:8080
 -l, --log-level <LOG_LEVEL>      Log level [default: INFO]
 -o, --output-log-file <FILE>     Output log to file
 -p, --playlist-file <FILE>       Playlist OGG file [default: playlist.ogg]
-    --dtls <VERSIONS>            DTLS versions to allow: dtls12, dtls13 or both [default: dtls12]
+    --dtls <VERSIONS>            DTLS versions to allow: dtls12, dtls13 or both [default: both]
 ```

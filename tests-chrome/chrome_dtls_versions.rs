@@ -1,7 +1,7 @@
-//! DTLS 1.3, its post-quantum key exchange, and certificates that a side refuses.
+//! DTLS 1.2 and 1.3, the post-quantum key exchange, and certificates that a side refuses.
 use crate::chrome_data_channels::{LABEL, chrome_channel_to};
 use crate::peer::{Channel, Peer, browser, js, observe, sdp};
-use crate::process::expect_dtls13;
+use crate::process::{expect_dtls12, expected_tls_version};
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
 use webrtc::data_channel::DataChannelEvent;
@@ -9,32 +9,41 @@ use webrtc::peer_connection::{
     DtlsVersion, NamedCurve, PeerConnectionBuilder, RTCPeerConnectionState, SettingEngineBuilder,
 };
 
-/// A peer that allows DTLS 1.2 and 1.3, with these groups or, if there are none, the default ones.
+/// A peer with the default settings, except for these groups if there are any.
 async fn dtls13_peer(groups: Vec<NamedCurve>) -> Result<Peer> {
-    expect_dtls13();
-    let settings = SettingEngineBuilder::new()
-        .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_3)
-        .with_dtls_named_curves(groups);
+    peer(SettingEngineBuilder::new().with_dtls_named_curves(groups)).await
+}
+
+/// A peer that allows DTLS 1.2 only.
+async fn dtls12_peer() -> Result<Peer> {
+    expect_dtls12();
+    let settings = SettingEngineBuilder::new();
+    peer(settings.with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_2)).await
+}
+
+async fn peer(settings: SettingEngineBuilder) -> Result<Peer> {
     let builder = PeerConnectionBuilder::new()
         .with_setting_engine(settings.build())
         .with_udp_addrs(vec!["127.0.0.1:0"]);
     Peer::build(builder).await
 }
 
-/// Waits until Chrome reports DTLS 1.3. Its statistics can lag behind the handshake.
-async fn uses_dtls13(page: &crate::cdp::Page) -> Result<()> {
-    let version = "pc.getStats().then(r => \
-        [...r.values()].some(s => s.type === 'transport' && s.tlsVersion === 'FEFC'))";
-    page.wait(version, "DTLS 1.3 in Chrome's statistics", 15)
+/// Waits until Chrome reports the version. Its statistics can lag behind the handshake.
+async fn uses_expected_version(page: &crate::cdp::Page) -> Result<()> {
+    let version = format!(
+        "pc.getStats().then(r => \
+         [...r.values()].some(s => s.type === 'transport' && s.tlsVersion === '{}'))",
+        expected_tls_version()
+    );
+    page.wait(&version, "the version in Chrome's statistics", 15)
         .await
 }
 
 /// webrtc offers, so Chrome is the DTLS client.
-async fn webrtc_offers(case: &str, groups: Vec<NamedCurve>) -> Result<()> {
+async fn webrtc_offers(case: &str, mut peer: Peer) -> Result<()> {
     let (_chrome, page) = browser(case).await?;
     page.eval("pc.ondatachannel = e => watch(e.channel, true)")
         .await?;
-    let mut peer = dtls13_peer(groups).await?;
     let dc = peer.pc.create_data_channel(LABEL, None).await?;
     let mut events = observe(dc.clone());
     let offer = peer.offer(false).await?;
@@ -46,40 +55,47 @@ async fn webrtc_offers(case: &str, groups: Vec<NamedCurve>) -> Result<()> {
     events
         .expect(Channel::Message("echo: Hello from webrtc".into()))
         .await?;
-    uses_dtls13(&page).await?;
+    uses_expected_version(&page).await?;
     peer.pc.close().await?;
     page.check_clean(&[])
 }
 
 /// Chrome offers, so webrtc is the DTLS client.
-async fn chrome_offers(case: &str, groups: Vec<NamedCurve>) -> Result<()> {
-    let peer = dtls13_peer(groups).await?;
+async fn chrome_offers(case: &str, peer: Peer) -> Result<()> {
     let (_chrome, page, peer, dc) = chrome_channel_to(case, peer).await?;
     dc.send_text("Hello from webrtc").await?;
     page.wait("msgs.length === 1", "the message", 15).await?;
     ensure!(page.eval("msgs").await? == serde_json::json!(["Hello from webrtc"]));
-    uses_dtls13(&page).await?;
+    uses_expected_version(&page).await?;
     peer.pc.close().await?;
     page.check_clean(&[])
 }
 
 chrome_test!(dtls13_webrtc_offers, 60, async {
-    webrtc_offers("dtls13_webrtc_offers", vec![]).await
+    webrtc_offers("dtls13_webrtc_offers", dtls13_peer(vec![]).await?).await
 });
 
 chrome_test!(dtls13_chrome_offers, 60, async {
-    chrome_offers("dtls13_chrome_offers", vec![]).await
+    chrome_offers("dtls13_chrome_offers", dtls13_peer(vec![]).await?).await
+});
+
+chrome_test!(dtls12_webrtc_offers, 60, async {
+    webrtc_offers("dtls12_webrtc_offers", dtls12_peer().await?).await
+});
+
+chrome_test!(dtls12_chrome_offers, 60, async {
+    chrome_offers("dtls12_chrome_offers", dtls12_peer().await?).await
 });
 
 // webrtc allows no other key exchange, so a connection proves that Chrome uses it too.
 chrome_test!(dtls13_hybrid_webrtc_offers, 60, async {
     let groups = vec![NamedCurve::X25519MlKem768];
-    webrtc_offers("dtls13_hybrid_webrtc_offers", groups).await
+    webrtc_offers("dtls13_hybrid_webrtc_offers", dtls13_peer(groups).await?).await
 });
 
 chrome_test!(dtls13_hybrid_chrome_offers, 60, async {
     let groups = vec![NamedCurve::X25519MlKem768];
-    chrome_offers("dtls13_hybrid_chrome_offers", groups).await
+    chrome_offers("dtls13_hybrid_chrome_offers", dtls13_peer(groups).await?).await
 });
 
 /// The description with a fingerprint that does not match the certificate.

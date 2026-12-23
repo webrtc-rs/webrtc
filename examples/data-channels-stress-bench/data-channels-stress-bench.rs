@@ -26,7 +26,7 @@
 //!   the responder reads an offer and prints an answer. A requester runs until the
 //!   remote peer closes every channel.
 //!
-//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, DTLS 1.2 by default.
+//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, both by default.
 //!
 //! ## A/B'ing the send-buffer limit
 //! `STRESS_SEND_BUFFER_LIMIT` sets the per-channel send-buffer limit in bytes (`0` or

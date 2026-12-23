@@ -26,8 +26,8 @@ pub fn dtls_mode() -> Option<String> {
 /// allows both versions gets that one. The Chrome driver of rtc calls this.
 pub fn expected_tls_version() -> &'static str {
     match dtls_mode().as_deref() {
-        None | Some("dtls12") => "FEFD",
-        Some(_) => "FEFC",
+        Some("dtls12") => "FEFD",
+        _ => "FEFC",
     }
 }
 

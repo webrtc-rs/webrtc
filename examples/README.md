@@ -11,12 +11,12 @@ Every example takes `--dtls` with the versions of DTLS to allow:
 
 | Value | Allows |
 |---|---|
-| `dtls12` | DTLS 1.2, the default |
+| `dtls12` | DTLS 1.2 |
 | `dtls13` | DTLS 1.3 |
-| `both` | Both. A connection uses DTLS 1.3 if the other side has it, as current versions of Chrome do |
+| `both` | Both, the default. A connection uses DTLS 1.3 if the other side has it, as current versions of Chrome do |
 
 ```bash
-cargo run --example data-channels -- --dtls both
+cargo run --example data-channels -- --dtls dtls12
 ```
 
 If two examples connect to each other, their values need a version in common.
