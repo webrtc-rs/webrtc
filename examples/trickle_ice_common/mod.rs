@@ -148,6 +148,8 @@ pub struct TrickleCli {
     pub debug: bool,
     pub log_level: String,
     pub output_log_file: String,
+    /// The versions of DTLS to allow.
+    pub dtls: signal::DtlsVersions,
 }
 
 pub struct TrickleExampleConfig {
@@ -258,7 +260,7 @@ impl PeerConnectionEventHandler for TrickleHandler {
     }
 }
 
-pub async fn run_example(_cli: TrickleCli, config: TrickleExampleConfig) -> Result<()> {
+pub async fn run_example(cli: TrickleCli, config: TrickleExampleConfig) -> Result<()> {
     let runtime = runtime();
     let (done_tx, mut done_rx) = channel::<()>(1);
     let (ctrlc_tx, mut ctrlc_rx) = channel::<()>(1);
@@ -338,6 +340,7 @@ pub async fn run_example(_cli: TrickleCli, config: TrickleExampleConfig) -> Resu
                         media.register_default_codecs()?;
                         let registry = register_default_interceptors(Registry::new(), &mut media)?;
                         let setting_engine = SettingEngineBuilder::new()
+                            .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
                             .with_answering_dtls_role(RTCDtlsRole::Server)
                             .with_multicast_dns_mode(MulticastDnsMode::QueryOnly)
                             .with_multicast_dns_timeout(Some(Duration::from_secs(10)))

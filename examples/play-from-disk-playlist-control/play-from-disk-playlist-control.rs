@@ -69,12 +69,16 @@ struct Cli {
     output_log_file: String,
     #[arg(short, long, default_value_t = format!("playlist.ogg"))]
     playlist_file: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 #[derive(Clone)]
 struct AppState {
     runtime: Arc<dyn Runtime>,
     tracks: Arc<Vec<OggTrack>>,
+    dtls: signal::DtlsVersions,
 }
 
 #[derive(Clone)]
@@ -225,6 +229,7 @@ async fn async_main() -> Result<()> {
     let state = Arc::new(AppState {
         runtime: runtime.clone(),
         tracks,
+        dtls: cli.dtls,
     });
 
     let (ctrlc_tx, mut ctrlc_rx) = channel::<()>(1);
@@ -404,6 +409,7 @@ async fn create_session(
         offer_sdp,
         Arc::clone(&state.tracks),
         Arc::clone(&state.runtime),
+        state.dtls,
     )
     .await
     {
@@ -462,8 +468,10 @@ async fn handle_whep_connection(
     offer_sdp: String,
     tracks: Arc<Vec<OggTrack>>,
     runtime: Arc<dyn Runtime>,
+    dtls: signal::DtlsVersions,
 ) -> Result<String> {
     let setting_engine = SettingEngineBuilder::new()
+        .with_dtls_version_range(dtls.min_version(), dtls.max_version())
         .with_answering_dtls_role(RTCDtlsRole::Server)
         .build();
 

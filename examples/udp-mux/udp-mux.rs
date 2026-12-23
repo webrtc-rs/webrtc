@@ -11,7 +11,9 @@
 //! every session's media arrives on UDP port 9002.
 
 use anyhow::Result;
+use clap::Parser;
 use std::net::SocketAddr;
+use webrtc::peer_connection::SettingEngineBuilder;
 use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
 
 #[path = "../common/mod.rs"]
@@ -23,7 +25,17 @@ const DEMO_HTML: &str = include_str!("demo.html");
 const GREETING: &str = "Hello from the shared UDP port!";
 const MUX_UDP_PORT: u16 = 9002;
 
+#[derive(Parser)]
+#[command(name = "udp-mux")]
+#[command(about = "Many data channel sessions over one UDP port")]
+struct Cli {
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
+}
+
 fn main() -> Result<()> {
+    let cli = Cli::parse();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     common::block_on(async {
         let runtime = common::runtime();
@@ -36,7 +48,13 @@ fn main() -> Result<()> {
         log::info!("UDP mux: all sessions share {}", mux.local_addr()?);
 
         let result = signaling::serve(format!("UDP/{MUX_UDP_PORT}"), |builder| {
-            builder.with_udp_mux(mux.clone())
+            builder
+                .with_setting_engine(
+                    SettingEngineBuilder::new()
+                        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                        .build(),
+                )
+                .with_udp_mux(mux.clone())
         })
         .await;
         mux.close();

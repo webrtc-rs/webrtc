@@ -27,7 +27,7 @@ use std::time::Instant;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    RTCPeerConnectionState, SettingEngineBuilder,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -159,6 +159,9 @@ struct Cli {
     input_sdp_file: String,
     #[arg(short, long, default_value_t = format!(""))]
     output_log_file: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 #[derive(Clone)]
@@ -293,12 +296,12 @@ async fn async_main() -> anyhow::Result<()> {
     }
 
     // Run the peer connection with event loop
-    run(input_sdp_file).await?;
+    run(input_sdp_file, cli.dtls).await?;
 
     Ok(())
 }
 
-async fn run(input_sdp_file: String) -> anyhow::Result<()> {
+async fn run(input_sdp_file: String, dtls: signal::DtlsVersions) -> anyhow::Result<()> {
     let mut media_engine = MediaEngine::default();
 
     // Register VP8 codec for video
@@ -359,6 +362,11 @@ async fn run(input_sdp_file: String) -> anyhow::Result<()> {
     });
 
     let peer_connection = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(dtls.min_version(), dtls.max_version())
+                .build(),
+        )
         .with_configuration(config)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)

@@ -25,7 +25,7 @@ use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    RTCPeerConnectionState, SettingEngineBuilder,
 };
 use webrtc::runtime::{Mutex, Runtime, Sender, channel};
 
@@ -139,6 +139,9 @@ struct Cli {
     audio: bool,
     #[arg(short, long)]
     video: bool,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 fn main() -> anyhow::Result<()> {
     block_on(async_main())
@@ -241,6 +244,11 @@ async fn async_main() -> anyhow::Result<()> {
     });
 
     let peer_connection = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                .build(),
+        )
         .with_configuration(config)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)

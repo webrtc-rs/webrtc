@@ -17,8 +17,11 @@
 //! peer such as a browser takes the other. Each pair's SDP is exchanged as one base64 line: the
 //! requester prints an offer and reads an answer, the responder reads an offer and prints an
 //! answer. A requester runs until the remote peer closes every channel.
+//!
+//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, DTLS 1.2 by default.
 
 use bytes::BytesMut;
+use clap::Parser;
 use futures::FutureExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +33,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCSessionDescription,
+    SettingEngineBuilder,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -153,6 +157,7 @@ fn read_description() -> anyhow::Result<RTCSessionDescription> {
 struct Bench {
     runtime: Arc<dyn Runtime>,
     dedicated: bool,
+    dtls: signal::DtlsVersions,
     /// Loopback for in-process pairs; every interface when the other side is remote.
     udp_addr: &'static str,
     warmup_bytes: usize,
@@ -174,6 +179,11 @@ async fn build_pc(
     let dedicated_reactor_pool_size = if bench.dedicated { 1 } else { 0 };
 
     let pc = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(bench.dtls.min_version(), bench.dtls.max_version())
+                .build(),
+        )
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(media)
         .with_interceptor_registry(registry)
@@ -319,11 +329,22 @@ async fn run_pair(bench: &Bench, role: Role) -> anyhow::Result<Vec<Arc<dyn PeerC
     })
 }
 
-fn main() -> anyhow::Result<()> {
-    block_on(async_main())
+#[derive(Parser)]
+#[command(name = "data-channels-flow-control-multi")]
+#[command(
+    about = "A multi-pair data channel flow control bench, configured by FLOW_* environment variables"
+)]
+struct Cli {
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
-async fn async_main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    block_on(async_main(Cli::parse()))
+}
+
+async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let pairs = env_usize("FLOW_PAIRS", 10);
     let warmup_bytes = env_usize("FLOW_WARMUP_MB", 64) * 1024 * 1024;
     let stop_bytes = env_usize("FLOW_STOP_MB", 128) * 1024 * 1024;
@@ -347,6 +368,7 @@ async fn async_main() -> anyhow::Result<()> {
     let bench = Bench {
         runtime: runtime(),
         dedicated,
+        dtls: cli.dtls,
         udp_addr: if role == Role::Both {
             "127.0.0.1:0"
         } else {

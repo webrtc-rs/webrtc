@@ -21,7 +21,9 @@ use webrtc::peer_connection::{
     MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
     RTCPeerConnectionState, Registry, register_default_interceptors,
 };
-use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, SettingEngineBuilder,
+};
 use webrtc::runtime::{Runtime, Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -37,6 +39,9 @@ struct Cli {
     offer_address: String,
     #[arg(short, long)]
     debug: bool,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 #[derive(Clone)]
@@ -154,6 +159,11 @@ async fn async_main(cli: Cli) -> Result<()> {
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
     let pc = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                .build(),
+        )
         .with_configuration(
             RTCConfigurationBuilder::new()
                 .with_ice_servers(vec![

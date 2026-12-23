@@ -7,6 +7,7 @@
 //! - Real-time messaging between browser and Rust server
 
 use anyhow::Result;
+use clap::Parser;
 use futures::FutureExt;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
@@ -15,7 +16,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, SettingEngineBuilder,
+};
 use webrtc::peer_connection::{
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
     RTCPeerConnectionState, RTCSessionDescription,
@@ -88,11 +91,20 @@ impl PeerConnectionEventHandler for Handler {
 
 // ── Entry point ────────────────────────────────────────────────────────────────
 
-fn main() -> Result<()> {
-    block_on(async_main())
+#[derive(Parser)]
+#[command(name = "data-channels-simple")]
+#[command(about = "A data channel example with an HTTP server for the signaling")]
+struct Cli {
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
-async fn async_main() -> Result<()> {
+fn main() -> Result<()> {
+    block_on(async_main(Cli::parse()))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let runtime = runtime();
@@ -147,6 +159,11 @@ async fn async_main() -> Result<()> {
                             .build();
 
                         match PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                .build(),
+        )
                             .with_configuration(config)
                             .with_handler(handler)
                             .with_runtime(runtime.clone())

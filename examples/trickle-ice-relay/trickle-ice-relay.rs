@@ -29,6 +29,9 @@ struct Cli {
     turn_port: u16,
     #[arg(long, default_value_t = format!("user=pass"))]
     turn_user: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 fn main() -> Result<()> {
@@ -44,6 +47,7 @@ async fn async_main() -> Result<()> {
         debug: cli.debug,
         log_level: cli.log_level,
         output_log_file: cli.output_log_file,
+        dtls: cli.dtls,
     };
     init_logging(&shared)?;
 

@@ -45,6 +45,9 @@ struct Cli {
     http_address: String,
     #[arg(long, default_value = "localhost:50000")]
     offer_address: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 struct AnswerHandler {
@@ -258,6 +261,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
     let setting_engine = SettingEngineBuilder::new()
+        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
         .with_answering_dtls_role(RTCDtlsRole::Client)
         .with_network_types(vec![
             rtc::ice::network_type::NetworkType::Tcp4,

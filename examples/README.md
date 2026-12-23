@@ -5,6 +5,22 @@
 All examples are ported from [Pion](https://github.com/pion/webrtc/tree/master/examples#readme). Please
 check [Pion Examples](https://github.com/pion/webrtc/tree/master/examples#readme) for more details:
 
+## DTLS versions
+
+Every example takes `--dtls` with the versions of DTLS to allow:
+
+| Value | Allows |
+|---|---|
+| `dtls12` | DTLS 1.2, the default |
+| `dtls13` | DTLS 1.3 |
+| `both` | Both. A connection uses DTLS 1.3 if the other side has it, as current versions of Chrome do |
+
+```bash
+cargo run --example data-channels -- --dtls both
+```
+
+If two examples connect to each other, their values need a version in common.
+
 ### Data Channel API
 
 - ✅ [Data Channels](data-channels): The data-channels example shows how you can send/recv DataChannel messages from a

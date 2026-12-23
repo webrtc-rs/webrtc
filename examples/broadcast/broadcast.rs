@@ -23,7 +23,7 @@ use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    RTCPeerConnectionState, SettingEngineBuilder,
 };
 use webrtc::runtime::{BroadcastSender, Runtime, Sender, broadcast_channel, channel};
 
@@ -135,6 +135,9 @@ struct Cli {
     output_log_file: String,
     #[arg(long, default_value_t = 8080)]
     port: u16,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -221,6 +224,11 @@ async fn async_main() -> Result<()> {
 
     let broadcaster_pc: Arc<dyn PeerConnection> = Arc::new(
         PeerConnectionBuilder::new()
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                    .build(),
+            )
             .with_configuration(broadcaster_config)
             .with_media_engine(broadcaster_media_engine)
             .with_interceptor_registry(broadcaster_registry)
@@ -298,6 +306,11 @@ async fn async_main() -> Result<()> {
 
                         let viewer_pc: Arc<dyn PeerConnection> = Arc::new(
                             PeerConnectionBuilder::new()
+                                .with_setting_engine(
+                                    SettingEngineBuilder::new()
+                                        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                                        .build(),
+                                )
                                 .with_configuration(viewer_config)
                                 .with_media_engine(viewer_media_engine)
                                 .with_interceptor_registry(viewer_registry)
