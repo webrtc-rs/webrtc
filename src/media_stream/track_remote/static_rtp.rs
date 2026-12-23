@@ -36,6 +36,8 @@ impl TrackRemoteStaticRTP {
     }
 }
 
+impl crate::sealed::Sealed for TrackRemoteStaticRTP {}
+
 #[async_trait::async_trait]
 impl Track for TrackRemoteStaticRTP {
     async fn stream_id(&self) -> MediaStreamId {

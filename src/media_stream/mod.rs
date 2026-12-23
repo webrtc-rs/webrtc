@@ -34,8 +34,16 @@ use rtc::rtp_transceiver::{RtpStreamId, SSRC};
 ///
 /// This trait provides an async-friendly abstraction for querying and configuring
 /// WebRTC media tracks, including their streams, codecs, and parameters.
+///
+/// Only this library implements it, and so [`TrackLocal`](track_local::TrackLocal) and
+/// [`TrackRemote`](track_remote::TrackRemote). An application with its own media source keeps a
+/// [`TrackLocalStaticRTP`](track_local::static_rtp::TrackLocalStaticRTP) or
+/// [`TrackLocalStaticSample`](track_local::static_sample::TrackLocalStaticSample) in its own type,
+/// gives that track to
+/// [`PeerConnection::add_track`](crate::peer_connection::PeerConnection::add_track), and writes to
+/// it.
 #[async_trait::async_trait]
-pub trait Track: Send + Sync + 'static {
+pub trait Track: crate::sealed::Sealed + Send + Sync + 'static {
     /// Returns the ID of the media stream this track belongs to.
     async fn stream_id(&self) -> MediaStreamId;
     /// Returns the ID of the media track.

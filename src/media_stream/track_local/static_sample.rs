@@ -234,6 +234,8 @@ impl TrackLocalStaticSample {
     }
 }
 
+impl crate::sealed::Sealed for TrackLocalStaticSample {}
+
 #[async_trait::async_trait]
 impl Track for TrackLocalStaticSample {
     async fn stream_id(&self) -> MediaStreamId {

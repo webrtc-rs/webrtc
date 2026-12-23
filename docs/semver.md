@@ -59,17 +59,28 @@ The rule we apply:
 
 ## Decisions — traits
 
-`webrtc` declares 15 public traits.
+`webrtc` declares 20 public traits: 11 sealed and 9 open.
 
 **Sealed** (library-implemented; sealing enables compatible method additions):
 
-| Trait | Sole implementor |
+| Trait | Implemented by |
 |---|---|
-| `PeerConnection` | `PeerConnectionImpl<I>` |
-| `DataChannel` | `DataChannelImpl<I>` |
-| `RtpSender` | `RtpSenderImpl<I>` |
-| `RtpReceiver` | `RtpReceiverImpl<I>` |
-| `RtpTransceiver` | `RtpTransceiverImpl<I>` |
+| `PeerConnection` | `PeerConnectionImpl` |
+| `DataChannel` | `DataChannelImpl` |
+| `RtpSender` | `RtpSenderImpl` |
+| `RtpReceiver` | `RtpReceiverImpl` |
+| `RtpTransceiver` | `RtpTransceiverImpl` |
+| `SctpTransport` | `SctpTransportImpl` |
+| `DtlsTransport` | `DtlsTransportImpl` |
+| `IceTransport` | `IceTransportImpl` |
+| `Track` | the three track types below |
+| `TrackLocal` | `TrackLocalStaticRTP`, `TrackLocalStaticSample` |
+| `TrackRemote` | `TrackRemoteStaticRTP` |
+
+The track traits are sealed since 0.22. An implementation outside this crate could not send
+anything by itself: `TrackLocalContext`, which `bind` receives, has no public fields or methods. An
+application with its own media source keeps a `TrackLocalStaticRTP` or `TrackLocalStaticSample` and
+writes to it.
 
 **Open** (user extension points — sealing these would defeat their purpose):
 
@@ -78,7 +89,7 @@ The rule we apply:
 | `Runtime` | The pluggable-runtime design depends on downstream implementations. |
 | `AsyncUdpSocket`, `AsyncTcpListener`, `AsyncTcpStream`, `AsyncInterval`, `JoinHandle` | Same extension surface as `Runtime`; a custom runtime must supply all of them. |
 | `PeerConnectionEventHandler` | The application's callback surface. |
-| `Track`, `TrackLocal`, `TrackRemote` | Applications provide their own media sources and sinks. |
+| `UDPMux`, `TCPMux` | An application can share its sockets between connections in its own way. |
 
 Adding a required method to any *open* trait is a breaking change. Add methods with a
 default body, or accept the major bump.
