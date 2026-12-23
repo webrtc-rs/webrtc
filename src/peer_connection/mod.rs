@@ -47,16 +47,16 @@
 //! # }
 //! ```
 //!
-//! ## Allowing DTLS 1.3
+//! ## DTLS versions
 //!
-//! The default is DTLS 1.2. With this, the connection uses DTLS 1.3 (RFC 9147) if the peer has it
-//! too:
+//! A connection uses DTLS 1.3 (RFC 9147) if the peer has it, and DTLS 1.2 otherwise. This allows DTLS
+//! 1.2 only:
 //!
 //! ```
 //! use webrtc::peer_connection::{DtlsVersion, SettingEngineBuilder};
 //!
 //! let setting_engine = SettingEngineBuilder::new()
-//!     .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_3)
+//!     .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_2)
 //!     .build();
 //! ```
 //!

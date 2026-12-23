@@ -108,16 +108,18 @@
 //!
 //! ## DTLS 1.3
 //!
-//! The default is DTLS 1.2 (RFC 6347). An application allows DTLS 1.3 (RFC 9147) with the setting
-//! engine. If both are allowed, a connection uses DTLS 1.3 if the peer has it, as current versions of
-//! Chrome do, and DTLS 1.2 otherwise. It works with each crypto provider and needs no Cargo feature:
+//! DTLS 1.2 (RFC 6347) and DTLS 1.3 (RFC 9147) are both allowed by default. A connection uses DTLS
+//! 1.3 if the peer has it, as current versions of Chrome, Firefox and Safari do, and DTLS 1.2
+//! otherwise. DTLS 1.3 works with each crypto provider and needs no Cargo feature. The setting engine
+//! changes the versions and the key exchange:
 //!
 //! ```
 //! use webrtc::peer_connection::{DtlsVersion, NamedCurve, SettingEngineBuilder};
 //!
 //! let setting_engine = SettingEngineBuilder::new()
-//!     .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_3)
-//!     // Optional: prefer the post-quantum key exchange.
+//!     // Do not fall back to DTLS 1.2.
+//!     .with_dtls_version_range(DtlsVersion::V1_3, DtlsVersion::V1_3)
+//!     // Prefer the post-quantum key exchange.
 //!     .with_dtls_named_curves(vec![
 //!         NamedCurve::X25519MlKem768,
 //!         NamedCurve::X25519,

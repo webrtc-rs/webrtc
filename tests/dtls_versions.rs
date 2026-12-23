@@ -187,10 +187,10 @@ async fn assert_uses(version: &str, ranges: [Range; 2], groups: [&[NamedCurve]; 
 fn peers_use_the_highest_version_in_common() -> Result<()> {
     block_on(async {
         for (ranges, version) in [
-            ([DEFAULT, DEFAULT], DTLS12),
-            ([DEFAULT, BOTH], DTLS12),
-            ([BOTH, DEFAULT], DTLS12),
-            ([ONLY_12, BOTH], DTLS12),
+            ([DEFAULT, DEFAULT], DTLS13),
+            ([DEFAULT, ONLY_12], DTLS12),
+            ([ONLY_12, DEFAULT], DTLS12),
+            ([ONLY_12, ONLY_12], DTLS12),
             ([BOTH, BOTH], DTLS13),
             ([ONLY_13, BOTH], DTLS13),
             ([BOTH, ONLY_13], DTLS13),
@@ -228,7 +228,7 @@ fn peers_use_the_post_quantum_key_exchange() -> Result<()> {
 #[test]
 fn peers_without_a_common_version_fail() -> Result<()> {
     block_on(async {
-        for ranges in [[DEFAULT, ONLY_13], [ONLY_13, DEFAULT]] {
+        for ranges in [[ONLY_12, ONLY_13], [ONLY_13, ONLY_12]] {
             let mut offerer = Peer::new(ranges[0], &[]).await?;
             let mut answerer = Peer::new(ranges[1], &[]).await?;
             signal(&mut offerer, &mut answerer, |sdp| sdp).await?;

@@ -139,18 +139,18 @@ Applications needing a FIPS-validated module, an HSM, or a platform backend impl
 an implementation against the same RFC vectors the built-ins pass. No cryptography happens in this
 crate — it forwards the provider to `rtc`.
 
-**Allowing DTLS 1.3.** The default is DTLS 1.2. This allows DTLS 1.3 as well, which a connection then uses if the peer has
-it, as current versions of Chrome do:
+**DTLS 1.3.** DTLS 1.2 and 1.3 are both allowed by default. A connection uses DTLS 1.3 if the peer has it, as current
+versions of Chrome, Firefox and Safari do. This allows DTLS 1.2 only:
 
 ```rust
 use webrtc::peer_connection::{DtlsVersion, SettingEngineBuilder};
 
 let setting_engine = SettingEngineBuilder::new()
-    .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_3)
+    .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_2)
     .build();
 ```
 
-It needs no Cargo feature and works with each crypto provider. With DTLS 1.3 comes a **post-quantum key exchange**,
+DTLS 1.3 needs no Cargo feature and works with each crypto provider. With it comes a **post-quantum key exchange**,
 X25519MLKEM768, which protects traffic recorded today from quantum computers of the future. It is used if the peer sends a
 key for it, and `with_dtls_named_curves` puts it first, or leaves it out. Resumption and 0-RTT are not supported. See the
 [crate documentation](https://docs.rs/webrtc) for how to tell which version a connection uses. Every example takes
@@ -269,8 +269,8 @@ point of the pre-`1.0` work.
 `v0.22` continues the run-up to `1.0`, whose goal is a **stable public API** — not every feature, but an API that
 will not break under you. New in this release:
 
-✅ **DTLS 1.3** — with the post-quantum key exchange X25519MLKEM768, off by default. See
-[Allowing DTLS 1.3](#getting-started).
+✅ **DTLS 1.3** — with the post-quantum key exchange X25519MLKEM768, used by default if the peer has
+it. See [Getting Started](#getting-started).
 
 ✅ **DTLS failures are reported** — a connection whose DTLS handshake times out, or whose certificate a peer refuses,
 goes to `Failed`, and its data channels get `OnError` and then `OnClose`.
