@@ -96,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** `TurnTlsTrust::Roots` takes certificates in DER, a `Vec<CertificateDer>`, instead of a
+  `RootCertStore` of rustls. `webrtc::peer_connection::turn_tls` has `CertificateDer`, and `PemObject` to
+  read it from PEM. The types of rustls in that module are not covered by semver, see `docs/semver.md`.
 - **BREAKING:** `Ein` and `Eout` of an `Interceptor` are `TaggedInterceptorEvent` instead of `()`. There
   are no events yet, so an interceptor only has to name the type. The values of three `Attribute`s are
   structs, and the parts that rtc's interceptors are made of are private; the changelog of rtc has the
