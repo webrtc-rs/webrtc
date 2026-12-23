@@ -35,44 +35,35 @@ Copy the base64 string that `stats` just emitted and paste it into the second te
 
 ### Hit 'Start Session' in jsfiddle
 
-The `stats` program will now print WebRTC statistics every 5 seconds, including InboundRTPStreamStats for each incoming stream and Remote IP+Ports.
+The `stats` program will now print WebRTC statistics every 5 seconds, including InboundRTPStreamStats for each incoming stream and Remote IP+Ports. Times are in seconds, and timestamps in milliseconds since 1970.
 
 You will see the following in your console:
 
 ```
 === WebRTC Stats ===
 {
-  "data_channels_closed": 0,
-  "data_channels_opened": 0
+  "type": "peer-connection",
+  "dataChannelsOpened": 0,
+  ...
 }
 
 Inbound RTP Stats for: video/vp8
 {
-  "packets_received": 1255,
-  "packets_lost": 0,
-  "jitter": 588.9559641717999,
-  "bytes_received": 1361125,
-  "track_identifier": "video-track",
-  "ssrc": 1234567890,
-  ...
-}
-
-Inbound RTP Stats for: audio/opus
-{
-  "packets_received": 2450,
-  "packets_lost": 0,
-  "jitter": 12.5,
-  "bytes_received": 245000,
-  "track_identifier": "audio-track",
-  "ssrc": 987654321,
+  "type": "inbound-rtp",
+  "ssrc": 193895346,
+  "kind": "video",
+  "codecId": "RTCCodec_RTCTransport_recv_PT96",
+  "packetsReceived": 175,
+  "bytesReceived": 9996,
+  "jitter": 0.0021,
   ...
 }
 
 Remote Candidate:
 {
+  "type": "remote-candidate",
   "address": "192.168.1.93",
   "port": 59239,
-  "candidate_type": "host",
   ...
 }
 ====================
