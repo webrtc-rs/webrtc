@@ -1,9 +1,6 @@
 use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
-use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
-use rtc::statistics::StatsSelector;
-use rtc::statistics::stats::RTCStatsType;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::sync::Arc;
@@ -12,12 +9,13 @@ use std::{fs, io::Write, str::FromStr};
 use webrtc::error::Result;
 use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
-    MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
-    RTCPeerConnectionState, RTCSessionDescription, Registry, register_default_interceptors,
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, SettingEngineBuilder, StatsSelector,
+    register_default_interceptors,
 };
-use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, SettingEngineBuilder,
-};
+use webrtc::rtc::statistics::stats::RTCStatsType;
+use webrtc::rtp_transceiver::RtpCodecKind;
 use webrtc::runtime::{Mutex, Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -228,7 +226,7 @@ async fn async_main() -> Result<()> {
 
             // Print ICE candidate stats (only remote candidates)
             for entry in report.iter_by_type(RTCStatsType::RemoteCandidate) {
-                if let rtc::statistics::report::RTCStatsReportEntry::RemoteCandidate(cand_stats) =
+                if let webrtc::peer_connection::RTCStatsReportEntry::RemoteCandidate(cand_stats) =
                     entry
                 {
                     println!(

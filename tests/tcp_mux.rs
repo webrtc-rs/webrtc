@@ -12,8 +12,8 @@ use rtc::ice::network_type::NetworkType;
 use rtc::peer_connection::configuration::RTCOfferOptions;
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxDefault};
-use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
+use webrtc::peer_connection::transport::tcp_mux::{TcpMux, TcpMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UdpMux, UdpMuxDefault};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState,
@@ -81,7 +81,7 @@ struct TestPeer {
 /// Build an ICE-TCP-only peer with a shared or dedicated listener.
 /// Both configurations can dial a remote passive candidate.
 async fn build_peer(
-    mux: Option<&Arc<TCPMuxDefault>>,
+    mux: Option<&Arc<TcpMuxDefault>>,
     echo: bool,
     create_dc: bool,
 ) -> Result<TestPeer> {
@@ -91,8 +91,8 @@ async fn build_peer(
 /// [`build_peer`] with a choice of muxes and network types. Without a mux for a transport the
 /// peer binds a per-connection one on loopback.
 async fn build_peer_with(
-    tcp_mux: Option<&Arc<TCPMuxDefault>>,
-    udp_mux: Option<&Arc<UDPMuxDefault>>,
+    tcp_mux: Option<&Arc<TcpMuxDefault>>,
+    udp_mux: Option<&Arc<UdpMuxDefault>>,
     network_types: &[NetworkType],
     echo: bool,
     create_dc: bool,
@@ -101,8 +101,8 @@ async fn build_peer_with(
 }
 
 async fn build_peer_with_rebind(
-    tcp_mux: Option<&Arc<TCPMuxDefault>>,
-    udp_mux: Option<&Arc<UDPMuxDefault>>,
+    tcp_mux: Option<&Arc<TcpMuxDefault>>,
+    udp_mux: Option<&Arc<UdpMuxDefault>>,
     network_types: &[NetworkType],
     echo: bool,
     create_dc: bool,
@@ -114,7 +114,7 @@ async fn build_peer_with_rebind(
     let (msg_tx, msg_rx) = channel::<String>(8);
     let (dc_open_tx, dc_open_rx) = channel::<()>(1);
 
-    let builder = PeerConnectionBuilder::<String>::new()
+    let builder = PeerConnectionBuilder::new()
         .with_handler(Arc::new(PeerHandler {
             gather_complete_tx,
             connected_tx,
@@ -250,7 +250,7 @@ fn test_tcp_mux_two_connections_share_one_fixed_port() {
             .ok();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mux = TCPMuxDefault::new(runtime(), listener)?;
+        let mux = TcpMuxDefault::new(runtime(), listener)?;
         let mux_port = mux.local_addr()?.port();
         log::info!("TCP mux listening on port {mux_port}");
 
@@ -300,7 +300,7 @@ fn test_tcp_mux_conflicts_with_tcp_addrs() {
         impl PeerConnectionEventHandler for NoopHandler {}
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mux = TCPMuxDefault::new(runtime(), listener)?;
+        let mux = TcpMuxDefault::new(runtime(), listener)?;
 
         let result = PeerConnectionBuilder::new()
             .with_handler(Arc::new(NoopHandler))
@@ -328,7 +328,7 @@ fn test_tcp_mux_pinned_credentials_are_unique_and_freed_on_close() {
         impl PeerConnectionEventHandler for NoopHandler {}
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mux = TCPMuxDefault::new(runtime(), listener)?;
+        let mux = TcpMuxDefault::new(runtime(), listener)?;
 
         let pinned_engine = || {
             SettingEngineBuilder::new()
@@ -339,10 +339,10 @@ fn test_tcp_mux_pinned_credentials_are_unique_and_freed_on_close() {
                 .build()
         };
 
-        let build = |mux: Arc<TCPMuxDefault>| {
+        let build = |mux: Arc<TcpMuxDefault>| {
             let engine = pinned_engine();
             async move {
-                PeerConnectionBuilder::<String>::new()
+                PeerConnectionBuilder::new()
                     .with_handler(Arc::new(NoopHandler))
                     .with_runtime(runtime())
                     .with_setting_engine(engine)
@@ -436,7 +436,7 @@ async fn restart_with_check(
 fn test_tcp_mux_ice_restart() {
     block_on(async {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mux = TCPMuxDefault::new(runtime(), listener)?;
+        let mux = TcpMuxDefault::new(runtime(), listener)?;
         let mux_port = mux.local_addr()?.port();
 
         let mut server = build_peer(Some(&mux), true, false).await?;
@@ -459,11 +459,11 @@ fn test_tcp_mux_ice_restart() {
 fn test_one_connection_on_both_muxes() {
     block_on(async {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let tcp_mux = TCPMuxDefault::new(runtime(), listener)?;
+        let tcp_mux = TcpMuxDefault::new(runtime(), listener)?;
         let tcp_port = tcp_mux.local_addr()?.port();
         let crypto_provider = webrtc::peer_connection::crypto::default_provider()
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        let udp_mux = UDPMuxDefault::new(
+        let udp_mux = UdpMuxDefault::new(
             runtime(),
             std::net::UdpSocket::bind("127.0.0.1:0")?,
             crypto_provider,
@@ -496,7 +496,7 @@ fn closing_tcp_mux_before_gathering_keeps_only_udp_candidates() {
     block_on(async {
         for pinned in [true, false] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-            let mux = TCPMuxDefault::new(runtime(), listener)?;
+            let mux = TcpMuxDefault::new(runtime(), listener)?;
             let (gather_complete_tx, mut gathered) = channel(1);
             let mut engine = SettingEngineBuilder::new()
                 .with_network_types(vec![NetworkType::Tcp4, NetworkType::Udp4]);
@@ -506,7 +506,7 @@ fn closing_tcp_mux_before_gathering_keeps_only_udp_candidates() {
                     "pinned-password-32bytes-padded".to_owned(),
                 );
             }
-            let pc = PeerConnectionBuilder::<String>::new()
+            let pc = PeerConnectionBuilder::new()
                 .with_runtime(runtime())
                 .with_handler(Arc::new(PeerHandler {
                     gather_complete_tx,
@@ -546,8 +546,8 @@ fn closing_the_only_tcp_mux_stops_the_driver() {
         struct Handler;
         #[async_trait::async_trait]
         impl PeerConnectionEventHandler for Handler {}
-        let mux = TCPMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
-        let pc = PeerConnectionBuilder::<String>::new()
+        let mux = TcpMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
+        let pc = PeerConnectionBuilder::new()
             .with_runtime(runtime())
             .with_handler(Arc::new(Handler))
             .with_tcp_mux(mux.clone())
@@ -598,7 +598,7 @@ fn restart_preserves_the_selected_stream_while_rebinding() {
             inner: runtime().wrap_tcp_listener(std::net::TcpListener::bind("127.0.0.1:0")?)?,
             accepted: Mutex::new(Vec::new()),
         });
-        let mux = TCPMuxDefault::from_listener(runtime(), listener.clone())?;
+        let mux = TcpMuxDefault::from_listener(runtime(), listener.clone())?;
         let mut server =
             build_peer_with_rebind(Some(&mux), None, &[NetworkType::Tcp4], true, false, true)
                 .await?;
@@ -630,9 +630,9 @@ fn restart_preserves_the_selected_stream_while_rebinding() {
 fn both_peers_mux_tcp_only() {
     block_on(async {
         let server_mux =
-            TCPMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
+            TcpMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
         let client_mux =
-            TCPMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
+            TcpMuxDefault::new(runtime(), std::net::TcpListener::bind("127.0.0.1:0")?)?;
         let mut server = build_peer(Some(&server_mux), true, false).await?;
         let mut client = build_peer(Some(&client_mux), false, true).await?;
         exercise_pair(&mut server, &mut client, server_mux.local_addr()?.port()).await?;
@@ -651,9 +651,9 @@ fn test_tcp_mux_honors_interface_filter() {
         impl PeerConnectionEventHandler for NoopHandler {}
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let mux = TCPMuxDefault::new(runtime(), listener)?;
+        let mux = TcpMuxDefault::new(runtime(), listener)?;
 
-        let result = PeerConnectionBuilder::<String>::new()
+        let result = PeerConnectionBuilder::new()
             .with_handler(Arc::new(NoopHandler))
             .with_runtime(runtime())
             .with_setting_engine(

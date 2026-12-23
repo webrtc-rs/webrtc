@@ -17,11 +17,11 @@
 //! [`TrackLocalStaticSample::new`](crate::media_stream::track_local::static_sample::TrackLocalStaticSample::new)):
 //!
 //! ```no_run
-//! use rtc::media_stream::MediaStreamTrack;
-//! use rtc::rtp_transceiver::rtp_sender::{
+//! use webrtc::media_stream::MediaStreamTrack;
+//! use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+//! use webrtc::rtp_transceiver::{
 //!     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 //! };
-//! use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 //! use std::time::Instant;
 //!
 //! # fn example(video_codec: RTCRtpCodec, ssrc: u32) -> Result<(), Box<dyn std::error::Error>> {
@@ -46,7 +46,7 @@
 //! level or video orientation:
 //!
 //! ```no_run
-//! use rtc::media::Sample;
+//! use webrtc::media_stream::Sample;
 //! use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 //!
 //! # async fn example(

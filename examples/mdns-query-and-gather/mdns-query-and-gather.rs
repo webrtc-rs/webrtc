@@ -17,18 +17,15 @@ use anyhow::Result;
 use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
-use rtc::peer_connection::transport::RTCDtlsRole;
 use signal::get_local_ip;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
-    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCIceCandidateType, RTCIceConnectionState, RTCIceGatheringState,
-    RTCIceServer, RTCPeerConnectionState, Registry, SettingEngineBuilder,
-    register_default_interceptors,
+    MediaEngine, MulticastDnsMode, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCDtlsRole, RTCIceCandidateType,
+    RTCIceConnectionState, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, Registry,
+    SettingEngineBuilder, register_default_interceptors,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
-
-use rtc::ice::mdns::MulticastDnsMode;
 
 #[path = "../common/mod.rs"]
 mod common;

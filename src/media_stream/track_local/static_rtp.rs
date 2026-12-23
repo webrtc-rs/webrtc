@@ -18,10 +18,10 @@
 //! [`write_rtp`](crate::media_stream::track_local::TrackLocal::write_rtp) — so that trait must be in scope:
 //!
 //! ```no_run
-//! use rtc::media_stream::MediaStreamTrack;
-//! use rtc::rtp;
+//! use webrtc::media_stream::MediaStreamTrack;
 //! use webrtc::media_stream::track_local::TrackLocal;
 //! use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+//! use webrtc::rtp;
 //!
 //! # async fn example(track: MediaStreamTrack, packet: rtp::Packet)
 //! # -> Result<(), Box<dyn std::error::Error>> {

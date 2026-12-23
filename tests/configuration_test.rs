@@ -67,11 +67,9 @@ fn test_setting_engine_ice_timeouts() {
 
         // Configure ICE timeouts
         let setting_engine = SettingEngineBuilder::new()
-            .with_ice_timeouts(
-                Some(Duration::from_secs(5)),  // disconnect timeout
-                Some(Duration::from_secs(10)), // failed timeout
-                Some(Duration::from_secs(1)),  // keepalive interval
-            )
+            .with_ice_disconnected_timeout(Some(Duration::from_secs(5)))
+            .with_ice_failed_timeout(Some(Duration::from_secs(10)))
+            .with_ice_keepalive_interval(Some(Duration::from_secs(1)))
             .build();
 
         let config = RTCConfigurationBuilder::new().build();
@@ -136,11 +134,9 @@ fn test_combined_configuration() {
             .expect("Failed to register codecs");
 
         let setting_engine = SettingEngineBuilder::new()
-            .with_ice_timeouts(
-                Some(Duration::from_secs(7)),
-                Some(Duration::from_secs(15)),
-                Some(Duration::from_secs(2)),
-            )
+            .with_ice_disconnected_timeout(Some(Duration::from_secs(7)))
+            .with_ice_failed_timeout(Some(Duration::from_secs(15)))
+            .with_ice_keepalive_interval(Some(Duration::from_secs(2)))
             .with_srtp_replay_protection_window(256)
             .build();
 
@@ -186,19 +182,15 @@ fn test_peer_connection_with_full_configuration() {
             .expect("Failed to register codecs");
 
         let setting_engine_a = SettingEngineBuilder::new()
-            .with_ice_timeouts(
-                Some(Duration::from_secs(5)),
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(1)),
-            )
+            .with_ice_disconnected_timeout(Some(Duration::from_secs(5)))
+            .with_ice_failed_timeout(Some(Duration::from_secs(10)))
+            .with_ice_keepalive_interval(Some(Duration::from_secs(1)))
             .build();
 
         let setting_engine_b = SettingEngineBuilder::new()
-            .with_ice_timeouts(
-                Some(Duration::from_secs(5)),
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(1)),
-            )
+            .with_ice_disconnected_timeout(Some(Duration::from_secs(5)))
+            .with_ice_failed_timeout(Some(Duration::from_secs(10)))
+            .with_ice_keepalive_interval(Some(Duration::from_secs(1)))
             .build();
 
         let config_a = RTCConfigurationBuilder::new().build();
@@ -525,11 +517,9 @@ fn test_all_configuration_options_combined() {
             .expect("Failed to register codecs");
 
         let setting_engine = SettingEngineBuilder::new()
-            .with_ice_timeouts(
-                Some(Duration::from_secs(5)),
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(1)),
-            )
+            .with_ice_disconnected_timeout(Some(Duration::from_secs(5)))
+            .with_ice_failed_timeout(Some(Duration::from_secs(10)))
+            .with_ice_keepalive_interval(Some(Duration::from_secs(1)))
             .build();
 
         let ice_servers = vec![

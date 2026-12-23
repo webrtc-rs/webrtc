@@ -9,14 +9,14 @@
 //! half names the *receiving* connection — and, once a flow is established, by the peer's
 //! address alone.
 //!
-//! [`UDPMuxDefault`] is that socket. Create it once at startup, hand it to every
+//! [`UdpMuxDefault`] is that socket. Create it once at startup, hand it to every
 //! [`PeerConnectionBuilder`](crate::peer_connection::PeerConnectionBuilder) via
 //! [`with_udp_mux`](crate::peer_connection::PeerConnectionBuilder::with_udp_mux), and open or
 //! forward exactly one UDP port:
 //!
 //! ```no_run
 //! # use std::sync::Arc;
-//! # use webrtc::peer_connection::transport::udp_mux::UDPMuxDefault;
+//! # use webrtc::peer_connection::transport::udp_mux::UdpMuxDefault;
 //! # use webrtc::peer_connection::{PeerConnectionBuilder, PeerConnectionEventHandler};
 //! # use webrtc::peer_connection::SettingEngineBuilder;
 //! # struct MyHandler;
@@ -30,9 +30,9 @@
 //! let crypto_provider = webrtc::peer_connection::crypto::default_provider()
 //!     .map_err(|err| std::io::Error::other(err.to_string()))?;
 //! let socket = std::net::UdpSocket::bind("0.0.0.0:8189")?;
-//! let mux = UDPMuxDefault::new(runtime.clone(), socket, crypto_provider.clone())?;
+//! let mux = UdpMuxDefault::new(runtime.clone(), socket, crypto_provider.clone())?;
 //!
-//! let pc = PeerConnectionBuilder::<&'static str>::new()
+//! let pc = PeerConnectionBuilder::new()
 //!     .with_handler(Arc::new(MyHandler))
 //!     .with_runtime(runtime)
 //!     .with_setting_engine(
@@ -99,7 +99,7 @@
 //!   When the socket becomes writable, every waiting connection can retry. Size the socket's
 //!   send buffer for the aggregate rate of the connections it carries.
 //! * **Crypto provider.** STUN checks are verified with the provider the application passes
-//!   to [`UDPMuxDefault::new`]; give it the same one the muxed connections use.
+//!   to [`UdpMuxDefault::new`]; give it the same one the muxed connections use.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -254,17 +254,17 @@ struct MuxedPacket {
     ecn: Option<crate::runtime::EcnCodepoint>,
 }
 
-/// A connection's registration identity in a [`UDPMux`].
+/// A connection's registration identity in a [`UdpMux`].
 ///
-/// Opaque to callers; handed back by [`UDPMux::register_conn`] and passed to
-/// [`UDPMux::add_ufrag`]/[`UDPMux::remove_conn`]. Keying removal by the handle — rather than by
+/// Opaque to callers; handed back by [`UdpMux::register_conn`] and passed to
+/// [`UdpMux::add_ufrag`]/[`UdpMux::remove_conn`]. Keying removal by the handle — rather than by
 /// ufrag — is what makes a driver's `Drop` remove exactly *its* registration even after the
 /// ufrag has been reused by a newer connection on the same mux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct UDPMuxConnHandle(u64);
+pub struct UdpMuxConnHandle(u64);
 
-impl UDPMuxConnHandle {
-    /// Create an opaque registration token for a custom [`UDPMux`].
+impl UdpMuxConnHandle {
+    /// Create an opaque registration token for a custom [`UdpMux`].
     ///
     /// The mux must allocate a distinct id for each registration, including
     /// when a later connection reuses an earlier connection's ICE ufrag.
@@ -281,8 +281,8 @@ impl UDPMuxConnHandle {
 /// call. See the [module documentation](self) for the constraints.
 ///
 /// The trait is the seam for custom muxes (an existing socket pump, a tests-only fake, …);
-/// [`UDPMuxDefault`] is the built-in implementation.
-pub trait UDPMux: fmt::Debug + Send + Sync + 'static {
+/// [`UdpMuxDefault`] is the built-in implementation.
+pub trait UdpMux: fmt::Debug + Send + Sync + 'static {
     /// The address the shared socket is bound to.
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
@@ -290,12 +290,12 @@ pub trait UDPMux: fmt::Debug + Send + Sync + 'static {
     /// socket.
     ///
     /// The connection is created without a routing entry: the driver adds its ICE ufrag(s)
-    /// afterwards via [`add_ufrag`](UDPMux::add_ufrag), once the credentials are known — the
+    /// afterwards via [`add_ufrag`](UdpMux::add_ufrag), once the credentials are known — the
     /// agent-generated pair is only visible in the local description after the first
     /// `set_local_description`, while no inbound check can name the connection before the peer
     /// has that SDP. Until a ufrag is added, only outbound sends and address-routed inbound
     /// traffic work.
-    fn register_conn(&self) -> io::Result<(UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>)>;
+    fn register_conn(&self) -> io::Result<(UdpMuxConnHandle, Arc<dyn AsyncUdpSocket>)>;
 
     /// Adds `ufrag` to a registered connection — its first routing entry, or a second one
     /// alongside the previous during an ICE restart, so it routes checks under both ufrags.
@@ -307,7 +307,7 @@ pub trait UDPMux: fmt::Debug + Send + Sync + 'static {
     /// taken — two connections registered under one ufrag would share one route, so the
     /// duplicate must be refused rather than silently merged — and with
     /// [`io::ErrorKind::InvalidInput`] for an unknown handle or a malformed ufrag.
-    fn add_ufrag(&self, handle: UDPMuxConnHandle, ufrag: &str, pwd: &str) -> io::Result<()>;
+    fn add_ufrag(&self, handle: UdpMuxConnHandle, ufrag: &str, pwd: &str) -> io::Result<()>;
 
     /// Removes one ufrag from a connection (an ICE-restart grace period ending). The connection
     /// and its peer-address routes are left intact; only checks naming that ufrag stop routing.
@@ -315,7 +315,7 @@ pub trait UDPMux: fmt::Debug + Send + Sync + 'static {
 
     /// Deregisters the connection identified by `handle`. Its queued datagrams are dropped and
     /// its peer-address routes are removed.
-    fn remove_conn(&self, handle: UDPMuxConnHandle);
+    fn remove_conn(&self, handle: UdpMuxConnHandle);
 
     /// Closes the mux: every registered connection is dropped and the reader stops.
     fn close(&self);
@@ -331,23 +331,23 @@ pub trait UDPMux: fmt::Debug + Send + Sync + 'static {
 
     /// Number of inbound datagrams this connection dropped because its queue was full or it was
     /// already closed. Monotonic per connection; lets an operator observe mux-level loss.
-    fn dropped_datagrams(&self, handle: UDPMuxConnHandle) -> u64;
+    fn dropped_datagrams(&self, handle: UdpMuxConnHandle) -> u64;
 }
 
-/// The built-in [`UDPMux`]: one bound socket, one reader task, a ufrag table for STUN and a
+/// The built-in [`UdpMux`]: one bound socket, one reader task, a ufrag table for STUN and a
 /// peer-address table for everything else.
 ///
-/// Dropping the last handle closes the mux; [`UDPMux::close`] does the same explicitly.
-pub struct UDPMuxDefault {
+/// Dropping the last handle closes the mux; [`UdpMux::close`] does the same explicitly.
+pub struct UdpMuxDefault {
     socket: Arc<dyn AsyncUdpSocket>,
     local_addr: SocketAddr,
     /// Registered connections by their ICE username fragment. Several ufrags may name one
     /// connection: on an ICE restart the driver adds the new ufrag while the old one is still
     /// within its grace period.
     conns: Mutex<HashMap<String, Arc<UdpMuxedConn>>>,
-    /// The same connections by their [`UDPMuxConnHandle`], for handle-keyed removal.
-    conns_by_handle: Mutex<HashMap<UDPMuxConnHandle, Arc<UdpMuxedConn>>>,
-    /// Monotonic source of [`UDPMuxConnHandle`] tokens.
+    /// The same connections by their [`UdpMuxConnHandle`], for handle-keyed removal.
+    conns_by_handle: Mutex<HashMap<UdpMuxConnHandle, Arc<UdpMuxedConn>>>,
+    /// Monotonic source of [`UdpMuxConnHandle`] tokens.
     next_handle: AtomicU64,
     /// Learnt peer-address → connection routes. Filled when a connection *sends* to a peer
     /// and when an authenticated STUN check resolves to a connection by ufrag, so established
@@ -360,14 +360,14 @@ pub struct UDPMuxDefault {
     send_waiters: Arc<SendWaiters>,
     /// Verifies the `MESSAGE-INTEGRITY` of STUN checks before their ufrag is trusted.
     crypto: Arc<dyn crypto::RTCCryptoProvider>,
-    /// Wakes the reader out of its parked receive on [`close`](UDPMux::close). The reader
+    /// Wakes the reader out of its parked receive on [`close`](UdpMux::close). The reader
     /// parks in the socket's `poll_recv`, which no flag check can interrupt — so close
     /// notifies, and the loop also re-checks the flag on every packet.
     closed_notify: Arc<Notify>,
     closed: AtomicBool,
 }
 
-impl Drop for UDPMuxDefault {
+impl Drop for UdpMuxDefault {
     fn drop(&mut self) {
         // Last-handle drop is an implicit close: hang up the conns (their queues would
         // otherwise park on a receiver nobody feeds), and wake the reader out of its parked
@@ -382,16 +382,16 @@ impl Drop for UDPMuxDefault {
     }
 }
 
-impl fmt::Debug for UDPMuxDefault {
+impl fmt::Debug for UdpMuxDefault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UDPMuxDefault")
+        f.debug_struct("UdpMuxDefault")
             .field("local_addr", &self.local_addr)
             .field("closed", &self.closed.load(Ordering::Relaxed))
             .finish()
     }
 }
 
-impl UDPMuxDefault {
+impl UdpMuxDefault {
     /// Creates a mux over `socket` on the given runtime and starts its reader task.
     ///
     /// The socket should be bound already; it is wrapped with the runtime's usual GSO/GRO
@@ -495,7 +495,7 @@ impl UDPMuxDefault {
                     warn!("udp_mux: socket read failed, closing the mux: {err}");
                     // Hang up every conn so its driver fails instead of waiting forever on a
                     // socket nobody reads, and refuse new registrations.
-                    UDPMux::close(&*this);
+                    UdpMux::close(&*this);
                     return;
                 }
             }
@@ -592,13 +592,13 @@ impl UDPMuxDefault {
     }
 }
 
-impl UDPMux for UDPMuxDefault {
+impl UdpMux for UdpMuxDefault {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.local_addr)
     }
 
-    fn register_conn(&self) -> io::Result<(UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>)> {
-        let handle = UDPMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
+    fn register_conn(&self) -> io::Result<(UdpMuxConnHandle, Arc<dyn AsyncUdpSocket>)> {
+        let handle = UdpMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = async_channel::bounded(MUXED_CONN_CHANNEL_CAPACITY);
         let conn = Arc::new(UdpMuxedConn {
             handle,
@@ -632,7 +632,7 @@ impl UDPMux for UDPMuxDefault {
         Ok((handle, conn))
     }
 
-    fn add_ufrag(&self, handle: UDPMuxConnHandle, ufrag: &str, pwd: &str) -> io::Result<()> {
+    fn add_ufrag(&self, handle: UdpMuxConnHandle, ufrag: &str, pwd: &str) -> io::Result<()> {
         validate_ufrag(ufrag)?;
         let mut conns = self.conns.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
@@ -674,7 +674,7 @@ impl UDPMux for UDPMuxDefault {
         }
     }
 
-    fn remove_conn(&self, handle: UDPMuxConnHandle) {
+    fn remove_conn(&self, handle: UdpMuxConnHandle) {
         let removed = self.conns_by_handle.lock().unwrap().remove(&handle);
         if let Some(conn) = removed {
             // Drop queued datagrams and wake any poll of the connection.
@@ -724,7 +724,7 @@ impl UDPMux for UDPMuxDefault {
         self.closed_notify.notify_waiters();
     }
 
-    fn dropped_datagrams(&self, handle: UDPMuxConnHandle) -> u64 {
+    fn dropped_datagrams(&self, handle: UdpMuxConnHandle) -> u64 {
         self.conns_by_handle
             .lock()
             .unwrap()
@@ -816,7 +816,7 @@ impl LearnedAddrs {
 /// the mux's routing. Learning a peer's address happens here on send — a connection's first
 /// outbound datagram to a peer is what lets later non-STUN traffic from it route back.
 struct UdpMuxedConn {
-    handle: UDPMuxConnHandle,
+    handle: UdpMuxConnHandle,
     local_addr: SocketAddr,
     socket: Arc<dyn AsyncUdpSocket>,
     address_map: Arc<Mutex<HashMap<SocketAddr, Weak<UdpMuxedConn>>>>,
@@ -842,7 +842,7 @@ struct UdpMuxedConn {
     /// Rate-limits the STUN check HMAC this connection's traffic can drive in the reader.
     check_rate: Mutex<CheckRateLimiter>,
     /// Self-reference for registering peer-address routes on send, installed by
-    /// [`UDPMuxDefault::register_conn`] once the `Arc` exists.
+    /// [`UdpMuxDefault::register_conn`] once the `Arc` exists.
     me: OnceLock<Weak<UdpMuxedConn>>,
 }
 
@@ -1058,12 +1058,12 @@ mod tests {
         }
     }
 
-    fn mux() -> Arc<UDPMuxDefault> {
+    fn mux() -> Arc<UdpMuxDefault> {
         mux_over(Arc::new(FakeSocket::default()))
     }
 
-    fn mux_over(socket: Arc<dyn AsyncUdpSocket>) -> Arc<UDPMuxDefault> {
-        Arc::new(UDPMuxDefault {
+    fn mux_over(socket: Arc<dyn AsyncUdpSocket>) -> Arc<UdpMuxDefault> {
+        Arc::new(UdpMuxDefault {
             local_addr: socket.local_addr().unwrap(),
             socket,
             conns: Mutex::new(HashMap::new()),
@@ -1133,10 +1133,10 @@ mod tests {
     /// Register a connection and add its first ufrag, the way the driver does once it knows
     /// the connection's credentials.
     fn register(
-        mux: &Arc<UDPMuxDefault>,
+        mux: &Arc<UdpMuxDefault>,
         ufrag: &str,
         pwd: &str,
-    ) -> (UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>) {
+    ) -> (UdpMuxConnHandle, Arc<dyn AsyncUdpSocket>) {
         let (handle, conn) = mux.register_conn().unwrap();
         mux.add_ufrag(handle, ufrag, pwd).unwrap();
         (handle, conn)
@@ -1809,7 +1809,7 @@ mod tokio_tests {
         crate::runtime::TokioRuntime.block_on(Box::pin(async {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let port = socket.local_addr().unwrap().port();
-            let mux = UDPMuxDefault::new(
+            let mux = UdpMuxDefault::new(
                 Arc::new(crate::runtime::TokioRuntime),
                 socket,
                 crypto::default_provider().unwrap(),
@@ -1835,7 +1835,7 @@ mod tokio_tests {
         crate::runtime::TokioRuntime.block_on(Box::pin(async {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let port = socket.local_addr().unwrap().port();
-            let mux = UDPMuxDefault::new(
+            let mux = UdpMuxDefault::new(
                 Arc::new(crate::runtime::TokioRuntime),
                 socket,
                 crypto::default_provider().unwrap(),

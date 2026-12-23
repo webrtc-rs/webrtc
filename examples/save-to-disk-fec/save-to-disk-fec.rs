@@ -27,33 +27,30 @@ use anyhow::Result;
 use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
-use rtc::interceptor::{
-    Attribute, FlexFec03ReceiveBuilder, Interceptor, Packet, Place, Registry, Slot, StreamInfo,
-    TaggedInterceptorEvent, TaggedPacket,
-};
-use rtc::media::io::Writer;
-use rtc::media::io::ivf_reader::IVFFileHeader;
-use rtc::media::io::ivf_writer::IVFWriter;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{
-    MIME_TYPE_FLEX_FEC03, MIME_TYPE_VP8, MediaEngine,
-};
-use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::transport::RTCIceServer;
-use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
-use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, SSRC};
-use rtc::sansio::Protocol;
-use rtc::shared::error::Error as RtcError;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::Arc;
 use std::time::Instant;
 use std::{fs, fs::OpenOptions, io::Write as IoWrite, str::FromStr};
+use webrtc::error::Error as RtcError;
+use webrtc::interceptor::{
+    Attribute, FlexFec03ReceiveBuilder, Interceptor, Packet, StreamInfo, TaggedInterceptorEvent,
+    TaggedPacket,
+};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, SettingEngineBuilder,
+    MIME_TYPE_FLEX_FEC03, MIME_TYPE_VP8, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, Place, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder, Slot,
+    register_default_interceptors,
+};
+use webrtc::rtc::media::io::Writer;
+use webrtc::rtc::media::io::ivf_reader::IVFFileHeader;
+use webrtc::rtc::media::io::ivf_writer::IVFWriter;
+use webrtc::rtc::sansio::Protocol;
+use webrtc::rtp_transceiver::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+    RtpCodecKind, SSRC,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 

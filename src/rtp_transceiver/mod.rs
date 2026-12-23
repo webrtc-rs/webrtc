@@ -50,14 +50,19 @@ use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
 use crate::runtime::Mutex;
 use crate::runtime::channel;
 use rtc::media_stream::MediaStreamId;
-use rtc::rtp_transceiver::RTCRtpTransceiverId;
-use rtc::rtp_transceiver::rtp_receiver::{RTCRtpContributingSource, RTCRtpSynchronizationSource};
-use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCapabilities, RTCRtpCodecParameters, RTCRtpReceiveParameters, RTCRtpSendParameters,
-    RTCSetParameterOptions, RtpCodecKind,
+pub use rtc::rtp_transceiver::rtp_receiver::{
+    RTCRtpContributingSource, RTCRtpSynchronizationSource,
+};
+pub use rtc::rtp_transceiver::rtp_sender::{
+    RTCPFeedback, RTCRtcpParameters, RTCRtpCapabilities, RTCRtpCodec, RTCRtpCodecParameters,
+    RTCRtpCodingParameters, RTCRtpEncodingParameters, RTCRtpFecParameters,
+    RTCRtpHeaderExtensionCapability, RTCRtpHeaderExtensionParameters, RTCRtpParameters,
+    RTCRtpReceiveParameters, RTCRtpRtxParameters, RTCRtpSendParameters, RTCSetParameterOptions,
+    RtpCodecKind,
 };
 pub use rtc::rtp_transceiver::{
-    RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+    PayloadType, RTCRtpReceiverId, RTCRtpSenderId, RTCRtpTransceiverDirection, RTCRtpTransceiverId,
+    RTCRtpTransceiverInit, RtpStreamId, SSRC,
 };
 use rtc::shared::error::Result;
 use rtc::statistics::report::RTCStatsReport;

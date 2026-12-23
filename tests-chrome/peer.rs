@@ -87,7 +87,7 @@ impl Peer {
     }
 
     /// Builds the connection with the handler that this peer reports from.
-    pub async fn build(builder: PeerConnectionBuilder<&'static str>) -> Result<Self> {
+    pub async fn build(builder: PeerConnectionBuilder) -> Result<Self> {
         let (gathered_tx, gathered) = mpsc::unbounded_channel();
         let (state_tx, state) = watch::channel(RTCPeerConnectionState::New);
         let (channels_tx, channels) = mpsc::unbounded_channel();

@@ -89,7 +89,7 @@ writes to it.
 | `Runtime` | The pluggable-runtime design depends on downstream implementations. |
 | `AsyncUdpSocket`, `AsyncTcpListener`, `AsyncTcpStream`, `AsyncInterval`, `JoinHandle` | Same extension surface as `Runtime`; a custom runtime must supply all of them. |
 | `PeerConnectionEventHandler` | The application's callback surface. |
-| `UDPMux`, `TCPMux` | An application can share its sockets between connections in its own way. |
+| `UdpMux`, `TcpMux` | An application can share its sockets between connections in its own way. |
 
 Adding a required method to any *open* trait is a breaking change. Add methods with a
 default body, or accept the major bump.
@@ -98,6 +98,10 @@ default body, or accept the major bump.
 
 Items defined in `rtc` and re-exported here carry the decision recorded in
 `rtc/docs/semver.md`; re-exporting one ties this crate's semver to it.
+
+The whole core is `webrtc::rtc`, so a major release of `rtc` is one of this crate too. The modules
+also name each type that their API takes or returns. List such names one by one: with a glob, a
+new item of `rtc` would become part of this API unseen.
 
 | Item | Path in `webrtc` | Decision |
 |---|---|---|

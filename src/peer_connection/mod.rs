@@ -82,8 +82,9 @@ use crate::runtime::{Mutex, Sender, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use driver::{
-    APPLICATION_TO_DRIVER_EVENT_CHANNEL_CAPACITY, DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY,
-    DriverTask, PeerConnectionDriver, is_polling_driver,
+    APPLICATION_TO_DRIVER_EVENT_CHANNEL_CAPACITY, ConfiguredAddrs,
+    DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY, DriverTask, PeerConnectionDriver,
+    is_polling_driver,
 };
 
 use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
@@ -91,7 +92,6 @@ use rtc::ice::candidate::Candidate;
 use rtc::ice::tcp_type::TcpType;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
 use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
-use rtc::peer_connection::configuration::{RTCAnswerOptions, RTCOfferOptions};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
 use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
@@ -107,46 +107,52 @@ use crate::media_stream::track_remote::TrackRemoteEvent;
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::peer_connection::transport::{tcp_mux, udp_mux};
 use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
-pub use rtc::interceptor::Registry;
-
-// Argument types for `SettingEngine`'s DTLS/SRTP setters. Re-exported because `rtc` is a
-// private dependency of this crate: without these, calling `set_dtls_cipher_suites` or
-// `set_srtp_protection_profiles` would force an application to add a second, version-locked
-// dependency just to name the enum it passes in.
-//
-// `SettingEngineBuilder::with_dtls_version_range` takes a `DtlsVersion`, and
-// `with_dtls_named_curves` takes a `NamedCurve`.
-/// The crypto provider API, re-exported for the same reason: `SettingEngine::set_crypto_provider`
-/// takes an `Arc<dyn RTCCryptoProvider>`, and an application implementing its own provider needs
-/// the traits too.
+// The types that this module's API and the setters of its builders take or return. The rest of the
+// core is in `webrtc::rtc`.
 pub use rtc::crypto;
 pub use rtc::dtls::cipher_suite::CipherSuiteId;
-pub use rtc::dtls::config::DtlsVersion;
+pub use rtc::dtls::config::{DtlsVersion, SrtpProfileSelection};
 pub use rtc::dtls::curve::named_curve::NamedCurve;
 pub use rtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
+pub use rtc::ice::mdns::MulticastDnsMode;
+pub use rtc::ice::network_type::NetworkType;
+pub use rtc::interceptor::{Place, Registry, Slot};
 use rtc::media_stream::MediaStreamTrackId;
+use rtc::peer_connection::RTCPeerConnection;
 pub use rtc::peer_connection::{
-    RTCPeerConnection,
-    certificate::RTCCertificate,
+    certificate::{CertificateDer, CertificateParams, RTCCertificate},
     configuration::{
-        RTCBundlePolicy, RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
-        RTCIceTransportPolicy, RTCRtcpMuxPolicy,
-        interceptor_registry::*,
-        media_engine::MediaEngine,
-        setting_engine::{SettingEngine, SettingEngineBuilder},
+        RTCAnswerOptions, RTCBundlePolicy, RTCConfiguration, RTCConfigurationBuilder, RTCIceServer,
+        RTCIceTransportPolicy, RTCOfferOptions, RTCRtcpMuxPolicy,
+        interceptor_registry::{
+            CongestionFeedback, configure_congestion_control, configure_nack,
+            configure_rtcp_reports, configure_simulcast_extension_headers, configure_twcc,
+            configure_twcc_receiver_only, configure_twcc_sender_only,
+            register_default_interceptors,
+        },
+        media_engine::{
+            MIME_TYPE_AV1, MIME_TYPE_FLEX_FEC, MIME_TYPE_FLEX_FEC03, MIME_TYPE_G722,
+            MIME_TYPE_H264, MIME_TYPE_HEVC, MIME_TYPE_OPUS, MIME_TYPE_PCMA, MIME_TYPE_PCMU,
+            MIME_TYPE_RTX, MIME_TYPE_SMPTE336M, MIME_TYPE_TELEPHONE_EVENT, MIME_TYPE_ULP_FEC,
+            MIME_TYPE_VP8, MIME_TYPE_VP9, MediaEngine, NegotiatedHeaderExtension,
+        },
+        setting_engine::{
+            IceSpedMode, SctpMaxMessageSize, SctpSnapMode, SettingEngine, SettingEngineBuilder,
+        },
     },
     event::{
-        RTCDataChannelErrorEvent, RTCDataChannelEvent, RTCError, RTCErrorDetailType,
-        RTCIceCandidateErrorCause, RTCPeerConnectionEvent, RTCPeerConnectionIceErrorEvent,
-        RTCPeerConnectionIceEvent, RTCTrackEvent,
+        RTCDataChannelErrorEvent, RTCError, RTCErrorDetailType, RTCIceCandidateErrorCause,
+        RTCPeerConnectionIceErrorEvent, RTCPeerConnectionIceEvent, RTCTrackEventInit,
     },
     sdp::{RTCSdpType, RTCSessionDescription},
     state::{
         RTCIceConnectionState, RTCIceGatheringState, RTCPeerConnectionState, RTCSignalingState,
     },
     transport::{
-        RTCIceCandidate, RTCIceCandidateInit, RTCIceCandidateType, RTCIceParameters,
-        RTCIceProtocol, RTCIceServerTransportProtocol,
+        RTCDtlsRole, RTCDtlsTransportState, RTCIceCandidate, RTCIceCandidateInit,
+        RTCIceCandidatePair, RTCIceCandidateType, RTCIceComponent, RTCIceParameters,
+        RTCIceProtocol, RTCIceRole, RTCIceServerTransportProtocol, RTCIceTcpCandidateType,
+        RTCIceTransportState, RTCSctpTransportState,
     },
 };
 /// The TURN over TLS configuration types `SettingEngineBuilder::with_turn_tls` takes, the certificates
@@ -216,14 +222,14 @@ pub trait PeerConnectionEventHandler: Send + Sync + 'static {
 ///
 /// Configures the configuration, media engine, setting engine, interceptor registry,
 /// event handler, async runtime, and local socket addresses.
-pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
+pub struct PeerConnectionBuilder {
     builder: RTCPeerConnectionBuilder,
     runtime: Option<Arc<dyn Runtime>>,
     handler: Option<Arc<dyn PeerConnectionEventHandler>>,
-    udp_addrs: Vec<A>,
-    tcp_addrs: Vec<A>,
-    udp_mux: Option<Arc<dyn udp_mux::UDPMux>>,
-    tcp_mux: Option<Arc<dyn tcp_mux::TCPMux>>,
+    udp_addrs: ConfiguredAddrs,
+    tcp_addrs: ConfiguredAddrs,
+    udp_mux: Option<Arc<dyn udp_mux::UdpMux>>,
+    tcp_mux: Option<Arc<dyn tcp_mux::TcpMux>>,
     dedicated_reactor_pool_size: usize,
     data_channel_send_buffer_limit: usize,
     /// Held rather than forwarded immediately, so [`build`](Self::build) can resolve the crypto
@@ -231,14 +237,14 @@ pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
     setting_engine: SettingEngine,
 }
 
-impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
+impl Default for PeerConnectionBuilder {
     fn default() -> Self {
         Self {
             builder: RTCPeerConnectionBuilder::new(),
             runtime: None,
             handler: None,
-            udp_addrs: vec![],
-            tcp_addrs: vec![],
+            udp_addrs: ConfiguredAddrs::default(),
+            tcp_addrs: ConfiguredAddrs::default(),
             udp_mux: None,
             tcp_mux: None,
             dedicated_reactor_pool_size: 0,
@@ -251,14 +257,12 @@ impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A> {
     }
 }
 
-impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
+impl PeerConnectionBuilder {
     /// Creates a new `PeerConnectionBuilder`.
     pub fn new() -> Self {
         Self::default()
     }
-}
 
-impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Configures the builder with the specified WebRTC [`RTCConfiguration`].
     pub fn with_configuration(mut self, configuration: RTCConfiguration) -> Self {
         self.builder = self.builder.with_configuration(configuration);
@@ -279,8 +283,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
 
     /// Configures the builder with the specified interceptor [`Registry`].
     ///
-    /// A registry is a list rather than a nest of types, so it carries no type parameter and
-    /// neither does this builder. The chain is assembled by [`Self::build`].
+    /// The chain is assembled by [`Self::build`].
     pub fn with_interceptor_registry(mut self, interceptor_registry: Registry) -> Self {
         self.builder = self.builder.with_interceptor_registry(interceptor_registry);
         self
@@ -302,7 +305,12 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     ///
     /// The addresses are kept as given and resolved each time the sockets are bound — at startup
     /// and again on every ICE-restart rebind — so a host name follows its DNS record and a
-    /// wildcard follows the machine's interfaces.
+    /// wildcard follows the machine's interfaces. [`build`](Self::build) returns the error of a
+    /// failed first lookup.
+    ///
+    /// Any type that implements [`ToSocketAddrs`] will do, such as `String`, `SocketAddr` or
+    /// `(String, u16)`. The addresses live as long as the connection, so a `&str` borrowed from a
+    /// local has to be passed owned.
     ///
     /// A wildcard address (`0.0.0.0:port`, `[::]:port`) is not bound verbatim: it means *every
     /// local interface of that family*, and one socket is bound per interface address that
@@ -321,16 +329,17 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// They cannot change an existing listener or the OS routing table.
     ///
     /// Port `0` picks an ephemeral port per socket, freshly on every rebind.
-    pub fn with_udp_addrs(mut self, udp_addrs: Vec<A>) -> Self {
-        self.udp_addrs = udp_addrs;
+    pub fn with_udp_addrs<A: ToSocketAddrs + Send + 'static>(mut self, udp_addrs: Vec<A>) -> Self {
+        self.udp_addrs = ConfiguredAddrs::new(udp_addrs);
         self
     }
 
     /// Configures the builder with the local TCP socket addresses to bind.
     ///
-    /// Resolved and expanded exactly like [`with_udp_addrs`](Self::with_udp_addrs).
-    pub fn with_tcp_addrs(mut self, tcp_addrs: Vec<A>) -> Self {
-        self.tcp_addrs = tcp_addrs;
+    /// Resolved and expanded exactly like [`with_udp_addrs`](Self::with_udp_addrs). Their type may
+    /// be another one.
+    pub fn with_tcp_addrs<A: ToSocketAddrs + Send + 'static>(mut self, tcp_addrs: Vec<A>) -> Self {
+        self.tcp_addrs = ConfiguredAddrs::new(tcp_addrs);
         self
     }
 
@@ -349,7 +358,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Leave both ICE credentials unset to support restarts. When either value is pinned,
     /// the core reuses it, so muxed connections reject local and remote ICE restarts
     /// before changing the active session (RFC 8445 §9).
-    pub fn with_udp_mux(mut self, udp_mux: Arc<dyn udp_mux::UDPMux>) -> Self {
+    pub fn with_udp_mux(mut self, udp_mux: Arc<dyn udp_mux::UdpMux>) -> Self {
         self.udp_mux = Some(udp_mux);
         self
     }
@@ -364,7 +373,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Mutually exclusive with [`with_tcp_addrs`](Self::with_tcp_addrs), and combinable with
     /// [`with_udp_mux`](Self::with_udp_mux): one connection may ride both muxes, and the same
     /// credentials (pinned or agent-generated) are registered on both.
-    pub fn with_tcp_mux(mut self, tcp_mux: Arc<dyn tcp_mux::TCPMux>) -> Self {
+    pub fn with_tcp_mux(mut self, tcp_mux: Arc<dyn tcp_mux::TcpMux>) -> Self {
         self.tcp_mux = Some(tcp_mux);
         self
     }
@@ -418,15 +427,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     }
 
     /// Builds the [`PeerConnection`] and starts the background event loop driver.
-    ///
-    /// `A: Send + 'static` because the configured addresses are handed to the driver unresolved
-    /// and re-resolved on every bind (see [`with_udp_addrs`](Self::with_udp_addrs)), so they live
-    /// as long as the connection. Owned addresses — `String`, `SocketAddr`, `(String, u16)`,
-    /// `&'static str` — all qualify; a `&str` borrowed from a local does not, so pass it owned.
-    pub async fn build(mut self) -> Result<impl PeerConnection>
-    where
-        A: Send + 'static,
-    {
+    pub async fn build(mut self) -> Result<impl PeerConnection> {
         let runtime = if let Some(runtime) = self.runtime {
             runtime
         } else {
@@ -1160,17 +1161,17 @@ impl PeerConnectionRef {
 impl PeerConnectionImpl {
     /// Create a new peer connection with a custom runtime
     #[allow(clippy::too_many_arguments)] // private constructor fanned out from the builder
-    async fn new<A: ToSocketAddrs + Send + 'static>(
+    async fn new(
         core: RTCPeerConnection,
         runtime: Arc<dyn Runtime>,
         handler: Arc<dyn PeerConnectionEventHandler>,
         mdns: MulticastDNS,
         filters: IceCandidateFilters,
         discard_local_candidates_during_ice_restart: bool,
-        udp_addrs: Vec<A>,
-        tcp_addrs: Vec<A>,
-        udp_mux: Option<Arc<dyn udp_mux::UDPMux>>,
-        tcp_mux: Option<Arc<dyn tcp_mux::TCPMux>>,
+        udp_addrs: ConfiguredAddrs,
+        tcp_addrs: ConfiguredAddrs,
+        udp_mux: Option<Arc<dyn udp_mux::UdpMux>>,
+        tcp_mux: Option<Arc<dyn tcp_mux::TcpMux>>,
         mux_pinned_credentials: Option<(String, String)>,
         dedicated_reactor_pool_size: usize,
         data_channel_send_buffer_limit: usize,

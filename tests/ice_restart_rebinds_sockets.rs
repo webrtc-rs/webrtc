@@ -17,7 +17,8 @@
 
 use anyhow::Result;
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 use webrtc::data_channel::RTCDataChannelInit;
@@ -968,4 +969,92 @@ fn filters_reject_all_transports_before_gathering() {
             }
         }
     });
+}
+
+/// An address which counts how often it is looked up.
+struct CountedAddr {
+    addr: SocketAddr,
+    lookups: Arc<AtomicUsize>,
+}
+
+impl ToSocketAddrs for CountedAddr {
+    type Iter = std::option::IntoIter<SocketAddr>;
+
+    fn to_socket_addrs(&self) -> std::io::Result<Self::Iter> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(self.addr).into_iter())
+    }
+}
+
+/// A restart follows a host name whose address changed, so the lookup has to run on every bind and
+/// not once in the builder (webrtc#874). The UDP and the TCP address have different types.
+async fn each_bind_looks_the_addresses_up() -> Result<()> {
+    let (gather_tx, mut gather_rx) = channel::<()>(1);
+    let (connected_tx, _connected_rx) = channel::<()>(1);
+    let (b_gather_tx, mut b_gather_rx) = channel::<()>(1);
+    let (b_connected_tx, _b_connected_rx) = channel::<()>(1);
+    let build = |gather_tx, connected_tx| {
+        PeerConnectionBuilder::new()
+            .with_handler(Arc::new(Handler {
+                gather_tx,
+                connected_tx,
+            }))
+            .with_runtime(runtime())
+            .with_setting_engine(
+                SettingEngineBuilder::new()
+                    .with_discard_local_candidates_during_ice_restart(true)
+                    .build(),
+            )
+    };
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let builder = build(gather_tx, connected_tx)
+        .with_udp_addrs(vec![CountedAddr {
+            addr: "127.0.0.1:0".parse()?,
+            lookups: Arc::clone(&lookups),
+        }])
+        .with_tcp_addrs(vec!["127.0.0.1:0"]);
+    assert_eq!(lookups.load(Ordering::SeqCst), 0, "the setter looks up");
+
+    let pc_a = builder.build().await?;
+    assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    let pc_b = build(b_gather_tx, b_connected_tx)
+        .with_udp_addrs(vec!["127.0.0.1:0"])
+        .build()
+        .await?;
+    let _dc = pc_a.create_data_channel("lookup", None).await?;
+
+    let mut ports = vec![];
+    for round in 1..=2 {
+        if round == 2 {
+            pc_a.restart_ice().await?;
+        }
+        let offer = pc_a.create_offer(None).await?;
+        pc_a.set_local_description(offer).await?;
+        timeout(Duration::from_secs(5), gather_rx.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("timeout: gathering {round}"))?;
+        let offer = pc_a.local_description().await.expect("offer");
+        pc_b.set_remote_description(offer).await?;
+        let answer = pc_b.create_answer(None).await?;
+        pc_b.set_local_description(answer).await?;
+        let _ = timeout(Duration::from_secs(5), b_gather_rx.recv()).await;
+        let answer = pc_b.local_description().await.expect("answer");
+        pc_a.set_remote_description(answer).await?;
+        wait_ice_connected(&pc_a).await?;
+
+        assert_eq!(lookups.load(Ordering::SeqCst), round);
+        let udp = udp_socket_ports(&pc_a).await?;
+        let tcp = tcp_listener_ports(&pc_a).await?;
+        assert_eq!((udp.len(), tcp.len()), (1, 1), "a UDP and a TCP address");
+        ports.push(udp);
+    }
+    assert!(ports[0].is_disjoint(&ports[1]), "{ports:?}");
+    pc_a.close().await?;
+    pc_b.close().await?;
+    Ok(())
+}
+
+#[test]
+fn test_each_bind_looks_the_addresses_up() {
+    block_on(each_bind_looks_the_addresses_up()).unwrap();
 }

@@ -290,6 +290,14 @@
 //! variables name the server; their module docs give a coturn setup. CI does not run a TURN
 //! server, so they are run by hand.
 
+/// The sans-I/O core this crate is built on, in the version this crate uses.
+///
+/// The modules of this crate re-export the types that their API takes and returns. For anything
+/// else of the core, such as the readers and writers of media files in `rtc::media`, use this
+/// instead of a second dependency on `rtc`, whose version could differ.
+pub use rtc;
+pub use rtc::{interceptor, rtcp, rtp};
+
 pub mod data_channel;
 pub mod media_stream;
 pub mod peer_connection;

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `webrtc::rtc` is the core in the version this crate uses, so an application needs no `rtc` dependency of
+  its own. `webrtc::{rtp, rtcp, interceptor}` are there too, and the modules re-export all types that their
+  API takes and returns, such as `RTCOfferOptions`, `RTCRtpCodec` and `Sample`.
 - **DTLS 1.3 (RFC 9147) with the post-quantum key exchange X25519MLKEM768**
   ([webrtc#801](https://github.com/webrtc-rs/webrtc/issues/801)), without resumption and 0-RTT. It
   is on by default: a connection uses it if the peer has it, and DTLS 1.2 otherwise.
@@ -96,6 +99,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** `PeerConnectionBuilder` has no type parameter any more, so write
+  `PeerConnectionBuilder::new()` instead of `PeerConnectionBuilder::<String>::new()`. `with_udp_addrs` and
+  `with_tcp_addrs` each take any type that implements `ToSocketAddrs`. The addresses are still looked up
+  on each bind.
+- **BREAKING:** The types of the shared sockets are now called `UdpMux`, `UdpMuxDefault`, `UdpMuxConnHandle`,
+  `TcpMux`, `TcpMuxDefault` and `TcpMuxConnHandle`, instead of `UDPMux…` and `TCPMux…`.
+- **BREAKING:** `webrtc::peer_connection` no longer re-exports `RTCPeerConnection`, `RTCPeerConnectionEvent`,
+  `RTCDataChannelEvent` and `RTCTrackEvent` of rtc, which no API of this crate uses. They are in
+  `webrtc::rtc::peer_connection`.
+- **BREAKING:** From rtc: `with_ice_disconnected_timeout`, `with_ice_failed_timeout` and
+  `with_ice_keepalive_interval` replace `with_ice_timeouts`, `MediaEngine::get_header_extension_id` returns an
+  `Option`, and `configure_nack` and `configure_rtcp_reports` return a `Result`.
 - **BREAKING:** `get_stats` of `PeerConnection`, `RtpSender` and `RtpReceiver` has no `now` any more and
   uses the clock of the runtime. That of `PeerConnection` returns a `Result`, as the other two do.
 - **BREAKING:** `RTCDataChannelId` and `RTCRtpTransceiverId` are types of their own instead of `usize`. The

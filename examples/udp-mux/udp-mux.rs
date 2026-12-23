@@ -1,7 +1,7 @@
 //! udp-mux serves any number of browser data-channel sessions over **one** UDP port.
 //!
 //! This example demonstrates:
-//! - `UDPMuxDefault` sharing one UDP socket across every peer connection
+//! - `UdpMuxDefault` sharing one UDP socket across every peer connection
 //! - HTTP signaling (offer → answer, trickle ICE), one browser tab per connection
 //! - Why: with per-connection binds (`with_udp_addrs`), pinning one port fails the second
 //!   connection with `EADDRINUSE`; with a mux, only the mux binds, so one firewall/forward
@@ -14,7 +14,7 @@ use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
 use webrtc::peer_connection::SettingEngineBuilder;
-use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UdpMux, UdpMuxDefault};
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -44,7 +44,7 @@ fn main() -> Result<()> {
         // The mux verifies STUN checks with the same provider the sessions use: the built-in default.
         let crypto_provider = webrtc::peer_connection::crypto::default_provider()
             .map_err(|err| anyhow::anyhow!("{err}"))?;
-        let mux = UDPMuxDefault::new(runtime.clone(), mux_socket, crypto_provider)?;
+        let mux = UdpMuxDefault::new(runtime.clone(), mux_socket, crypto_provider)?;
         log::info!("UDP mux: all sessions share {}", mux.local_addr()?);
 
         let result = signaling::serve(format!("UDP/{MUX_UDP_PORT}"), |builder| {

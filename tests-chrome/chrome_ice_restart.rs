@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use webrtc::data_channel::DataChannel;
-use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UdpMux, UdpMuxDefault};
 use webrtc::peer_connection::{
     PeerConnectionBuilder, RTCPeerConnectionState, SettingEngineBuilder, crypto,
 };
@@ -141,7 +141,7 @@ chrome_test!(pinned_credentials_restart, 90, async {
     const PINNED: (&str, &str) = ("pinnedufrag", "pinnedPasswordForTestingOnly");
     let runtime = default_runtime().context("no runtime")?;
     let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let mux = UDPMuxDefault::new(runtime, socket, crypto::default_provider()?)?;
+    let mux = UdpMuxDefault::new(runtime, socket, crypto::default_provider()?)?;
     let provided = |n| (format!("{}{n}", PINNED.0), format!("{}{n}", PINNED.1));
     let restarts = AtomicUsize::new(0);
     let settings = SettingEngineBuilder::new()

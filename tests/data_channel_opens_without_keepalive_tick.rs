@@ -261,7 +261,7 @@ async fn build_peer(
     };
 
     let setting_engine = SettingEngineBuilder::new()
-        .with_ice_timeouts(None, None, Some(LONG_KEEP_ALIVE))
+        .with_ice_keepalive_interval(Some(LONG_KEEP_ALIVE))
         .build();
 
     let mut cfg_builder = RTCConfigurationBuilder::new();

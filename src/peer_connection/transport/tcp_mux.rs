@@ -22,7 +22,7 @@
 //!
 //! ```no_run
 //! # use std::sync::Arc;
-//! # use webrtc::peer_connection::transport::tcp_mux::TCPMuxDefault;
+//! # use webrtc::peer_connection::transport::tcp_mux::TcpMuxDefault;
 //! # use webrtc::peer_connection::{PeerConnectionBuilder, PeerConnectionEventHandler};
 //! # struct MyHandler;
 //! # #[async_trait::async_trait]
@@ -32,9 +32,9 @@
 //! let runtime = webrtc::runtime::default_runtime()
 //!     .ok_or_else(|| std::io::Error::other("no async runtime"))?;
 //! let listener = std::net::TcpListener::bind("0.0.0.0:8443")?;
-//! let mux = TCPMuxDefault::new(runtime.clone(), listener)?;
+//! let mux = TcpMuxDefault::new(runtime.clone(), listener)?;
 //!
-//! let pc = PeerConnectionBuilder::<&'static str>::new()
+//! let pc = PeerConnectionBuilder::new()
 //!     .with_handler(Arc::new(MyHandler))
 //!     .with_runtime(runtime)
 //!     .with_tcp_mux(mux.clone())
@@ -80,17 +80,17 @@ const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 /// queue rides out the gap between the mux's dispatch and the driver's next select pass.
 const MUXED_CONN_CHANNEL_CAPACITY: usize = 64;
 
-/// A connection's registration identity in a [`TCPMux`].
+/// A connection's registration identity in a [`TcpMux`].
 ///
-/// Opaque to callers; handed back by [`TCPMux::register_conn`] and passed to
-/// [`TCPMux::add_ufrag`]/[`TCPMux::remove_conn`]. Keying removal by the handle — rather than
+/// Opaque to callers; handed back by [`TcpMux::register_conn`] and passed to
+/// [`TcpMux::add_ufrag`]/[`TcpMux::remove_conn`]. Keying removal by the handle — rather than
 /// by ufrag — is what makes a driver's `Drop` remove exactly *its* registration even after
 /// the ufrag has been reused by a newer connection on the same mux.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TCPMuxConnHandle(u64);
+pub struct TcpMuxConnHandle(u64);
 
-impl TCPMuxConnHandle {
-    /// Create an opaque registration token for a custom [`TCPMux`].
+impl TcpMuxConnHandle {
+    /// Create an opaque registration token for a custom [`TcpMux`].
     ///
     /// The mux must allocate a distinct id for each registration, including when a later
     /// connection reuses an earlier connection's ICE ufrag.
@@ -106,8 +106,8 @@ impl TCPMuxConnHandle {
 /// [`PeerConnectionBuilder::with_tcp_mux`](crate::peer_connection::PeerConnectionBuilder::with_tcp_mux)
 /// call. See the [module documentation](self) for how dispatch works.
 ///
-/// The trait is the seam for custom muxes; [`TCPMuxDefault`] is the built-in implementation.
-pub trait TCPMux: fmt::Debug + Send + Sync + 'static {
+/// The trait is the seam for custom muxes; [`TcpMuxDefault`] is the built-in implementation.
+pub trait TcpMux: fmt::Debug + Send + Sync + 'static {
     /// The address the shared listener is bound to.
     fn local_addr(&self) -> io::Result<SocketAddr>;
 
@@ -115,11 +115,11 @@ pub trait TCPMux: fmt::Debug + Send + Sync + 'static {
     /// streams arrive on.
     ///
     /// The registration is created without a routing entry: the driver adds the connection's
-    /// ICE ufrag(s) afterwards via [`add_ufrag`](TCPMux::add_ufrag), once the credentials are
+    /// ICE ufrag(s) afterwards via [`add_ufrag`](TcpMux::add_ufrag), once the credentials are
     /// known — the agent-generated pair is only visible in the local description after the
     /// first `set_local_description`, which is also the earliest moment an inbound stream can
     /// name the connection (the peer needs our SDP first).
-    fn register_conn(&self) -> io::Result<(TCPMuxConnHandle, TcpMuxedConn)>;
+    fn register_conn(&self) -> io::Result<(TcpMuxConnHandle, TcpMuxedConn)>;
 
     /// Adds `ufrag` to a registered connection — its first routing entry, or a second one
     /// alongside the previous during an ICE restart, so streams opening with either ufrag
@@ -129,7 +129,7 @@ pub trait TCPMux: fmt::Debug + Send + Sync + 'static {
     /// registered under one ufrag would be handed each other's streams, so the duplicate must
     /// be refused rather than silently merged — and with [`io::ErrorKind::InvalidInput`] for
     /// an unknown handle or a malformed ufrag.
-    fn add_ufrag(&self, handle: TCPMuxConnHandle, ufrag: &str) -> io::Result<()>;
+    fn add_ufrag(&self, handle: TcpMuxConnHandle, ufrag: &str) -> io::Result<()>;
 
     /// Removes one ufrag from a connection (an ICE-restart grace period ending). The
     /// connection itself is left intact; only streams opening with that ufrag stop routing.
@@ -137,53 +137,53 @@ pub trait TCPMux: fmt::Debug + Send + Sync + 'static {
 
     /// Deregisters the connection identified by `handle`. Its dispatched-stream channel is
     /// closed and all its ufrags stop routing.
-    fn remove_conn(&self, handle: TCPMuxConnHandle);
+    fn remove_conn(&self, handle: TcpMuxConnHandle);
 
     /// Closes the mux: every registered connection is dropped and the accept loop stops.
     fn close(&self);
 
     /// How long an ICE-restarted ufrag stays routable after it is rotated away. Matches
-    /// [`UDPMux::ufrag_grace`](crate::peer_connection::transport::udp_mux::UDPMux::ufrag_grace).
+    /// [`UdpMux::ufrag_grace`](crate::peer_connection::transport::udp_mux::UdpMux::ufrag_grace).
     fn ufrag_grace(&self) -> Duration {
         Duration::from_secs(30)
     }
 }
 
-/// The built-in [`TCPMux`]: one listener, an accept loop, and a first-frame peek per accepted
+/// The built-in [`TcpMux`]: one listener, an accept loop, and a first-frame peek per accepted
 /// stream.
 ///
-/// Dropping the last handle closes the mux; [`TCPMux::close`] does the same explicitly.
-pub struct TCPMuxDefault {
+/// Dropping the last handle closes the mux; [`TcpMux::close`] does the same explicitly.
+pub struct TcpMuxDefault {
     local_addr: SocketAddr,
     /// Routing entries: ufrag → registration handle. Several ufrags may name one connection
     /// during an ICE-restart grace period.
-    ufrags: Mutex<HashMap<String, TCPMuxConnHandle>>,
+    ufrags: Mutex<HashMap<String, TcpMuxConnHandle>>,
     /// Registration handle → the connection's dispatched-stream channel.
-    conns: Mutex<HashMap<TCPMuxConnHandle, TcpMuxedConnSender>>,
+    conns: Mutex<HashMap<TcpMuxConnHandle, TcpMuxedConnSender>>,
     /// Accepted streams still waiting for their first frame; bounded by
     /// [`MAX_PENDING_DISPATCHES`].
     pending_dispatches: Arc<AtomicUsize>,
-    /// Monotonic source of [`TCPMuxConnHandle`] tokens.
+    /// Monotonic source of [`TcpMuxConnHandle`] tokens.
     next_handle: AtomicU64,
     /// Kept to spawn the per-stream dispatch tasks off the accept loop.
     runtime: Arc<dyn Runtime>,
-    /// Wakes the accept loop out of its parked accept on [`close`](TCPMux::close): the loop
+    /// Wakes the accept loop out of its parked accept on [`close`](TcpMux::close): the loop
     /// parks in `listener.accept()`, which no flag check can interrupt — so close notifies,
     /// and the loop also checks the flag before it starts listening.
     closed_notify: Arc<Notify>,
     closed: AtomicBool,
 }
 
-impl fmt::Debug for TCPMuxDefault {
+impl fmt::Debug for TcpMuxDefault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TCPMuxDefault")
+        f.debug_struct("TcpMuxDefault")
             .field("local_addr", &self.local_addr)
             .field("closed", &self.closed.load(Ordering::Relaxed))
             .finish()
     }
 }
 
-impl Drop for TCPMuxDefault {
+impl Drop for TcpMuxDefault {
     fn drop(&mut self) {
         // Last-handle drop is an implicit close: hang up the conns (their receivers would
         // otherwise park on a channel nobody feeds), and wake the accept loop out of its
@@ -196,7 +196,7 @@ impl Drop for TCPMuxDefault {
     }
 }
 
-impl TCPMuxDefault {
+impl TcpMuxDefault {
     /// Creates a mux over `listener` on the given runtime and starts its accept loop.
     pub fn new(
         runtime: Arc<dyn Runtime>,
@@ -418,7 +418,7 @@ async fn read_exact(stream: &Arc<dyn AsyncTcpStream>, buf: &mut [u8]) -> io::Res
     Ok(())
 }
 
-impl TCPMux for TCPMuxDefault {
+impl TcpMux for TcpMuxDefault {
     fn local_addr(&self) -> io::Result<SocketAddr> {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -426,7 +426,7 @@ impl TCPMux for TCPMuxDefault {
         Ok(self.local_addr)
     }
 
-    fn register_conn(&self) -> io::Result<(TCPMuxConnHandle, TcpMuxedConn)> {
+    fn register_conn(&self) -> io::Result<(TcpMuxConnHandle, TcpMuxedConn)> {
         let mut conns = self.conns.lock().unwrap();
         // The closed check must hold the lock: close() sets the flag *before* draining the
         // table, so a registration that checked the flag unlocked could slip in behind the
@@ -438,13 +438,13 @@ impl TCPMux for TCPMuxDefault {
             ));
         }
 
-        let handle = TCPMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
+        let handle = TcpMuxConnHandle::new(self.next_handle.fetch_add(1, Ordering::Relaxed));
         let (tx, conn) = TcpMuxedConn::channel(MUXED_CONN_CHANNEL_CAPACITY);
         conns.insert(handle, tx);
         Ok((handle, conn))
     }
 
-    fn add_ufrag(&self, handle: TCPMuxConnHandle, ufrag: &str) -> io::Result<()> {
+    fn add_ufrag(&self, handle: TcpMuxConnHandle, ufrag: &str) -> io::Result<()> {
         validate_ufrag(ufrag)?;
         let mut ufrags = self.ufrags.lock().unwrap();
         if self.closed.load(Ordering::Acquire) {
@@ -473,7 +473,7 @@ impl TCPMux for TCPMuxDefault {
         self.ufrags.lock().unwrap().remove(ufrag);
     }
 
-    fn remove_conn(&self, handle: TCPMuxConnHandle) {
+    fn remove_conn(&self, handle: TcpMuxConnHandle) {
         // Dropping the sender closes the channel, which is what the owning driver's
         // receive arm sees as the end of the stream.
         self.conns.lock().unwrap().remove(&handle);
@@ -491,14 +491,14 @@ impl TCPMux for TCPMuxDefault {
     }
 }
 
-/// A connection's registration in a [`TCPMux`]: the stream of inbound TCP streams routed to
+/// A connection's registration in a [`TcpMux`]: the stream of inbound TCP streams routed to
 /// its ufrag, each already carrying its peeked first frame for replay.
 ///
 /// Received streams arrive in accept order and end (`None`) when the connection is
 /// deregistered or the mux is closed — that is, when every [`TcpMuxedConnSender`] for it has
 /// been dropped.
 ///
-/// A custom [`TCPMux`] creates one with [`TcpMuxedConn::channel`]. Every stream it sends must
+/// A custom [`TcpMux`] creates one with [`TcpMuxedConn::channel`]. Every stream it sends must
 /// read from the stream's first byte: if the mux consumed the first frame to find the ufrag, it
 /// must replay that frame, or the connection loses the peer's first connectivity check (STUN
 /// over TCP is not retransmitted).
@@ -537,7 +537,7 @@ impl TcpMuxedConnSender {
 
 impl TcpMuxedConn {
     /// A connection's stream channel, holding up to `capacity` undelivered streams, for a
-    /// custom [`TCPMux`] to return from [`register_conn`](TCPMux::register_conn).
+    /// custom [`TcpMux`] to return from [`register_conn`](TcpMux::register_conn).
     pub fn channel(capacity: usize) -> (TcpMuxedConnSender, TcpMuxedConn) {
         let (tx, rx) = async_channel::bounded(capacity);
         (TcpMuxedConnSender { tx }, TcpMuxedConn { rx })
@@ -697,8 +697,8 @@ mod tests {
         }
     }
 
-    fn mux() -> Arc<TCPMuxDefault> {
-        Arc::new(TCPMuxDefault {
+    fn mux() -> Arc<TcpMuxDefault> {
+        Arc::new(TcpMuxDefault {
             local_addr: SocketAddr::from(([127, 0, 0, 1], 8443)),
             ufrags: Mutex::new(HashMap::new()),
             conns: Mutex::new(HashMap::new()),
@@ -712,7 +712,7 @@ mod tests {
 
     /// Register a connection and add its first ufrag, the way the driver does once it knows
     /// the connection's credentials.
-    fn register(mux: &Arc<TCPMuxDefault>, ufrag: &str) -> (TCPMuxConnHandle, TcpMuxedConn) {
+    fn register(mux: &Arc<TcpMuxDefault>, ufrag: &str) -> (TcpMuxConnHandle, TcpMuxedConn) {
         let (handle, conn) = mux.register_conn().unwrap();
         mux.add_ufrag(handle, ufrag).unwrap();
         (handle, conn)
@@ -740,7 +740,7 @@ mod tests {
 
             let frame = framed_binding_request("aaaa:remote");
             let stream: Arc<dyn AsyncTcpStream> = FakeStream::scripted(&[&frame]);
-            TCPMuxDefault::dispatch(Arc::downgrade(&mux), stream).await;
+            TcpMuxDefault::dispatch(Arc::downgrade(&mux), stream).await;
 
             let routed = conn.recv().await.expect("stream routed to aaaa");
             // The peeked frame is replayed: the whole stream content is still there.
@@ -758,7 +758,7 @@ mod tests {
             // One byte at a time: the worst case for the framing read.
             let chunks: Vec<&[u8]> = frame.as_slice().chunks(1).collect();
             let stream: Arc<dyn AsyncTcpStream> = FakeStream::scripted(&chunks);
-            let (got, ufrag) = TCPMuxDefault::peek(&stream).await.unwrap();
+            let (got, ufrag) = TcpMuxDefault::peek(&stream).await.unwrap();
             assert_eq!(got, frame);
             assert_eq!(ufrag, "aaaa");
         }));
@@ -772,15 +772,15 @@ mod tests {
 
             // Unknown ufrag.
             let frame = framed_binding_request("zzzz:remote");
-            TCPMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&frame])).await;
+            TcpMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&frame])).await;
             // Not STUN at all.
-            TCPMuxDefault::dispatch(
+            TcpMuxDefault::dispatch(
                 Arc::downgrade(&mux),
                 FakeStream::scripted(&[b"\x00\x04junk"]),
             )
             .await;
             // Empty stream (EOF before a frame).
-            TCPMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[])).await;
+            TcpMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[])).await;
 
             assert!(conn.recv().now_or_never().is_none(), "nothing was routed");
         }));
@@ -797,7 +797,7 @@ mod tests {
 
             for ufrag in ["aaaa", "bbbb"] {
                 let frame = framed_binding_request(&format!("{ufrag}:remote"));
-                TCPMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&frame]))
+                TcpMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&frame]))
                     .await;
                 assert!(conn.recv().now_or_never().is_some(), "{ufrag} routes");
             }
@@ -805,14 +805,14 @@ mod tests {
             // Removing one ufrag stops that half only; the other still routes.
             mux.remove_ufrag("aaaa");
             let old_frame = framed_binding_request("aaaa:remote");
-            TCPMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&old_frame]))
+            TcpMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&old_frame]))
                 .await;
             assert!(
                 conn.recv().now_or_never().is_none(),
                 "removed ufrag no longer routes"
             );
             let new_frame = framed_binding_request("bbbb:remote");
-            TCPMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&new_frame]))
+            TcpMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&new_frame]))
                 .await;
             assert!(
                 conn.recv().now_or_never().is_some(),
@@ -835,7 +835,7 @@ mod tests {
             mux.remove_conn(handle_a);
 
             let frame = framed_binding_request("aaaa:remote");
-            TCPMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&frame])).await;
+            TcpMuxDefault::dispatch(Arc::downgrade(&mux), FakeStream::scripted(&[&frame])).await;
             assert!(
                 conn_b.recv().now_or_never().is_some(),
                 "the reused ufrag still routes"
@@ -904,7 +904,7 @@ mod tests {
     fn a_failing_accept_backs_off() {
         crate::runtime::TokioRuntime.block_on(Box::pin(async {
             let listener = Arc::new(FailingListener::default());
-            let mux = TCPMuxDefault::from_listener(
+            let mux = TcpMuxDefault::from_listener(
                 Arc::new(crate::runtime::TokioRuntime),
                 listener.clone(),
             )
@@ -939,7 +939,7 @@ mod tests {
                 .unwrap();
             let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             let (stream, _) = listener.accept().await.unwrap();
-            let mut dispatch = Box::pin(TCPMuxDefault::dispatch(weak.clone(), stream));
+            let mut dispatch = Box::pin(TcpMuxDefault::dispatch(weak.clone(), stream));
             assert!(futures::poll!(&mut dispatch).is_pending());
             drop(mux);
             assert!(weak.upgrade().is_none(), "an idle stream retained the mux");
