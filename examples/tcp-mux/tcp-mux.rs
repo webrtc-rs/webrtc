@@ -11,7 +11,7 @@ use clap::Parser;
 use rtc::ice::network_type::NetworkType;
 use std::net::TcpListener;
 use webrtc::peer_connection::SettingEngineBuilder;
-use webrtc::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxDefault};
+use webrtc::peer_connection::transport::tcp_mux::{TcpMux, TcpMuxDefault};
 
 #[path = "../common/mod.rs"]
 mod common;
@@ -37,7 +37,7 @@ fn main() -> Result<()> {
     common::block_on(async {
         // Bind once, outside the per-offer builder.
         let listener = TcpListener::bind(("0.0.0.0", MUX_TCP_PORT))?;
-        let mux = TCPMuxDefault::new(common::runtime(), listener)?;
+        let mux = TcpMuxDefault::new(common::runtime(), listener)?;
         log::info!("TCP mux: all sessions share {}", mux.local_addr()?);
 
         let result = signaling::serve(format!("TCP/{MUX_TCP_PORT}"), |builder| {

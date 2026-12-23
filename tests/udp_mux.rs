@@ -2,14 +2,14 @@
 ///
 /// The headline property: two connections bound to the **same fixed port** coexist, which is
 /// impossible with per-connection binds (`with_udp_addrs` on one port fails the second bind
-/// with `EADDRINUSE`) and is the whole point of [`UDPMux`].
+/// with `EADDRINUSE`) and is the whole point of [`UdpMux`].
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rtc::peer_connection::configuration::{RTCOfferOptions, setting_engine::SettingEngineBuilder};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle, UDPMuxDefault};
+use webrtc::peer_connection::transport::udp_mux::{UdpMux, UdpMuxConnHandle, UdpMuxDefault};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
     RTCPeerConnectionState, RTCSessionDescription,
@@ -92,7 +92,7 @@ struct TestPeer {
 /// tell apart once checks give way to ufrag-less traffic. That is fine in practice: muxing is
 /// a server-side deployment shape, and the clients are elsewhere.
 async fn build_peer(
-    mux: Option<&Arc<UDPMuxDefault>>,
+    mux: Option<&Arc<UdpMuxDefault>>,
     echo: bool,
     create_dc: bool,
     setting_engine: Option<webrtc::peer_connection::SettingEngine>,
@@ -246,7 +246,7 @@ fn test_udp_mux_two_connections_share_one_fixed_port() {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
         log::info!("UDP mux listening on port {mux_port}");
 
@@ -292,7 +292,7 @@ fn test_udp_mux_two_connections_share_one_fixed_port() {
 fn test_udp_mux_conflicts_with_udp_addrs() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
 
         struct NoopHandler;
         #[async_trait::async_trait]
@@ -324,7 +324,7 @@ fn test_udp_mux_pinned_credentials_are_unique_and_freed_on_close() {
         impl PeerConnectionEventHandler for NoopHandler {}
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
 
         let pinned_engine = || {
             SettingEngineBuilder::new()
@@ -335,7 +335,7 @@ fn test_udp_mux_pinned_credentials_are_unique_and_freed_on_close() {
                 .build()
         };
 
-        let build = |mux: Arc<UDPMuxDefault>| {
+        let build = |mux: Arc<UdpMuxDefault>| {
             let engine = pinned_engine();
             async move {
                 PeerConnectionBuilder::<String>::new()
@@ -401,7 +401,7 @@ fn run_mux_ice_restart(discard_local_candidates: bool) {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
 
         // The muxed peer offers (full ICE — ICE Lite agents cannot initiate a restart). The
@@ -573,7 +573,7 @@ fn test_udp_mux_failed_duplicate_build_keeps_the_live_connection() {
             .ok();
 
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
 
         let pinned = || {
@@ -663,7 +663,7 @@ fn test_udp_mux_wildcard_listen_and_dst_ip_attribution() {
         log::info!("wildcard test over interface {nic}");
 
         let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let mux_port = mux.local_addr()?.port();
 
         let mut server = build_peer(Some(&mux), true, false, None).await?;
@@ -791,10 +791,10 @@ async fn build_peer_wildcard() -> Result<TestPeer> {
 #[test]
 fn custom_mux_can_allocate_registration_handles() {
     let mut registrations = std::collections::HashMap::new();
-    registrations.insert(UDPMuxConnHandle::new(1), "first");
-    registrations.insert(UDPMuxConnHandle::new(2), "second");
+    registrations.insert(UdpMuxConnHandle::new(1), "first");
+    registrations.insert(UdpMuxConnHandle::new(2), "second");
     assert_eq!(
-        registrations.remove(&UDPMuxConnHandle::new(1)),
+        registrations.remove(&UdpMuxConnHandle::new(1)),
         Some("first")
     );
     assert_eq!(registrations.len(), 1);
@@ -886,7 +886,7 @@ async fn reoffer(
 fn a_local_restart_replaces_pinned_credentials() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         for (ufrag, pwd) in PINNED {
             let engine = SettingEngineBuilder::new()
                 .with_ice_credentials(ufrag.into(), pwd.into())
@@ -935,7 +935,7 @@ fn a_local_restart_replaces_pinned_credentials() {
 fn a_remote_restart_replaces_pinned_credentials() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         for (ufrag, pwd) in PINNED {
             let engine = SettingEngineBuilder::new()
                 .with_ice_credentials(ufrag.into(), pwd.into())
@@ -981,7 +981,7 @@ fn a_remote_restart_replaces_pinned_credentials() {
 fn a_remote_restart_takes_the_credentials_of_the_application() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
         let (ufrag, pwd) = PINNED[2];
         let calls = std::sync::atomic::AtomicUsize::new(0);
         let engine = SettingEngineBuilder::new()
@@ -1029,7 +1029,7 @@ fn a_remote_restart_takes_the_credentials_of_the_application() {
 fn test_udp_mux_honors_interface_filter() {
     block_on(async {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-        let mux = UDPMuxDefault::new(runtime(), socket, crypto_provider()?)?;
+        let mux = UdpMuxDefault::new(runtime(), socket, crypto_provider()?)?;
 
         struct NoopHandler;
         #[async_trait::async_trait]

@@ -16,9 +16,9 @@ use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::ice_credentials;
-use crate::peer_connection::transport::tcp_mux::{TCPMux, TCPMuxConnHandle, TcpMuxedConn};
+use crate::peer_connection::transport::tcp_mux::{TcpMux, TcpMuxConnHandle, TcpMuxedConn};
 use crate::peer_connection::transport::tcp_transport::{self, RTCTcpTransport, TcpPassiveDialer};
-use crate::peer_connection::transport::udp_mux::{UDPMux, UDPMuxConnHandle};
+use crate::peer_connection::transport::udp_mux::{UdpMux, UdpMuxConnHandle};
 use crate::peer_connection::transport::{
     MAX_GSO_BATCH_BYTES, MAX_GSO_SEGMENTS, MIN_GSO_RUN, SocketRecvResult, UDP_RECV_BUF_LEN,
     gro_recv_buf_len, is_retryable_socket_recv_error,
@@ -594,7 +594,7 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// The shared socket this connection rides on, when it is muxed. Mutually exclusive with
     /// binding `udp_addrs` per connection; see
     /// [`udp_mux`](crate::peer_connection::transport::udp_mux).
-    udp_mux: Option<Arc<dyn UDPMux>>,
+    udp_mux: Option<Arc<dyn UdpMux>>,
     /// Register a complete pinned pair at first bind so a duplicate ufrag fails
     /// `build`. When either value is generated, [`Self::sync_mux_credentials`]
     /// registers the completed pair from the local description instead. One pair covers both
@@ -605,7 +605,7 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// socket view never change. Kept separately from `udp_sockets`: that map keys the conn by
     /// every advertised interface address for the write path, while the receive loop wants
     /// exactly one entry for it.
-    mux_conn: Option<(UDPMuxConnHandle, Arc<dyn AsyncUdpSocket>)>,
+    mux_conn: Option<(UdpMuxConnHandle, Arc<dyn AsyncUdpSocket>)>,
     /// The exact credential pair registered on the mux(es) for this generation (a UDP mux and
     /// a TCP mux share the connection's one pair).
     mux_active_credentials: Option<(String, String)>,
@@ -615,9 +615,9 @@ pub(crate) struct PeerConnectionDriver<A = SocketAddr> {
     /// exclusive with binding `tcp_addrs` per connection; see
     /// [`tcp_mux`](crate::peer_connection::transport::tcp_mux). Only the passive side is
     /// muxed — active ICE-TCP connects are outbound dials and need no shared listener.
-    tcp_mux: Option<Arc<dyn TCPMux>>,
+    tcp_mux: Option<Arc<dyn TcpMux>>,
     /// Poll the dispatch channel directly so its closure wakes the driver.
-    tcp_mux_conn: Option<(TCPMuxConnHandle, Arc<TcpMuxedConn>)>,
+    tcp_mux_conn: Option<(TcpMuxConnHandle, Arc<TcpMuxedConn>)>,
     filters: IceCandidateFilters,
     /// Eligible listener addresses for the current shared TCP registration.
     tcp_mux_addrs: Vec<BindAddr>,
@@ -648,8 +648,8 @@ where
         inner: Arc<PeerConnectionRef>,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
-        udp_mux: Option<Arc<dyn UDPMux>>,
-        tcp_mux: Option<Arc<dyn TCPMux>>,
+        udp_mux: Option<Arc<dyn UdpMux>>,
+        tcp_mux: Option<Arc<dyn TcpMux>>,
         mux_pinned_credentials: Option<(String, String)>,
         mdns: MulticastDNS,
         filters: IceCandidateFilters,
@@ -827,7 +827,7 @@ where
     /// Registration happens once; a rebind keeps it, and the ICE restart that caused the
     /// rebind rotates its ufrag through [`sync_mux_credentials`](Self::sync_mux_credentials).
     /// No listener exists per connection: the mux owns it.
-    fn bind_muxed_tcp(&mut self, mux: &Arc<dyn TCPMux>) -> Result<()> {
+    fn bind_muxed_tcp(&mut self, mux: &Arc<dyn TcpMux>) -> Result<()> {
         self.tcp_mux_addrs = resolve_bind_addrs(&[mux.local_addr()?], &self.filters)?;
         if self.tcp_mux_addrs.is_empty() {
             if let Some((handle, _)) = self.tcp_mux_conn.take() {
@@ -895,7 +895,7 @@ where
     /// mux cannot tell apart. Configured `ice_servers` are therefore not handed to the
     /// gatherers (with a warning), matching the restriction Pion documents for `ICEUDPMux`,
     /// and an ICE transport policy of `Relay` is rejected — it would gather nothing at all.
-    fn bind_muxed_udp(&mut self, mux: &Arc<dyn UDPMux>) -> Result<()> {
+    fn bind_muxed_udp(&mut self, mux: &Arc<dyn UdpMux>) -> Result<()> {
         // Relay-only ICE has nothing to gather on a mux: srflx/relay are dropped (host-only),
         // and Relay policy skips host candidates, so the connection would gather zero
         // candidates. Fail loudly instead of returning a connection that can never connect.
@@ -3380,12 +3380,12 @@ mod tests {
     #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     #[test]
     fn mux_ufrag_expiry_schedules_its_own_wakeup() {
-        use crate::peer_connection::{new_test_peer_connection, transport::udp_mux::UDPMuxDefault};
+        use crate::peer_connection::{new_test_peer_connection, transport::udp_mux::UdpMuxDefault};
         let runtime = crate::runtime::default_runtime().unwrap();
         runtime.block_on(Box::pin(async {
             let (inner, _events) = new_test_peer_connection().await;
             let provider = rtc::crypto::default_provider().unwrap();
-            let mux = UDPMuxDefault::new(
+            let mux = UdpMuxDefault::new(
                 inner.runtime.clone(),
                 std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
                 provider.clone(),

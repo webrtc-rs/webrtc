@@ -222,8 +222,8 @@ pub struct PeerConnectionBuilder<A: ToSocketAddrs> {
     handler: Option<Arc<dyn PeerConnectionEventHandler>>,
     udp_addrs: Vec<A>,
     tcp_addrs: Vec<A>,
-    udp_mux: Option<Arc<dyn udp_mux::UDPMux>>,
-    tcp_mux: Option<Arc<dyn tcp_mux::TCPMux>>,
+    udp_mux: Option<Arc<dyn udp_mux::UdpMux>>,
+    tcp_mux: Option<Arc<dyn tcp_mux::TcpMux>>,
     dedicated_reactor_pool_size: usize,
     data_channel_send_buffer_limit: usize,
     /// Held rather than forwarded immediately, so [`build`](Self::build) can resolve the crypto
@@ -349,7 +349,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Leave both ICE credentials unset to support restarts. When either value is pinned,
     /// the core reuses it, so muxed connections reject local and remote ICE restarts
     /// before changing the active session (RFC 8445 §9).
-    pub fn with_udp_mux(mut self, udp_mux: Arc<dyn udp_mux::UDPMux>) -> Self {
+    pub fn with_udp_mux(mut self, udp_mux: Arc<dyn udp_mux::UdpMux>) -> Self {
         self.udp_mux = Some(udp_mux);
         self
     }
@@ -364,7 +364,7 @@ impl<A: ToSocketAddrs> PeerConnectionBuilder<A> {
     /// Mutually exclusive with [`with_tcp_addrs`](Self::with_tcp_addrs), and combinable with
     /// [`with_udp_mux`](Self::with_udp_mux): one connection may ride both muxes, and the same
     /// credentials (pinned or agent-generated) are registered on both.
-    pub fn with_tcp_mux(mut self, tcp_mux: Arc<dyn tcp_mux::TCPMux>) -> Self {
+    pub fn with_tcp_mux(mut self, tcp_mux: Arc<dyn tcp_mux::TcpMux>) -> Self {
         self.tcp_mux = Some(tcp_mux);
         self
     }
@@ -1169,8 +1169,8 @@ impl PeerConnectionImpl {
         discard_local_candidates_during_ice_restart: bool,
         udp_addrs: Vec<A>,
         tcp_addrs: Vec<A>,
-        udp_mux: Option<Arc<dyn udp_mux::UDPMux>>,
-        tcp_mux: Option<Arc<dyn tcp_mux::TCPMux>>,
+        udp_mux: Option<Arc<dyn udp_mux::UdpMux>>,
+        tcp_mux: Option<Arc<dyn tcp_mux::TcpMux>>,
         mux_pinned_credentials: Option<(String, String)>,
         dedicated_reactor_pool_size: usize,
         data_channel_send_buffer_limit: usize,
