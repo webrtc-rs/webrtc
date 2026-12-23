@@ -328,6 +328,9 @@ impl ControllingSelector for AgentInternal {
             let selected_pair_is_none = self.agent_conn.get_selected_pair().is_none();
 
             if let Some(p) = self.find_pair(local, remote).await {
+                if let Some(pair) = pending_request.pair.upgrade() {
+                    pair.record_response(pending_request.timestamp);
+                }
                 p.state
                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 log::trace!(
@@ -478,6 +481,9 @@ impl ControlledSelector for AgentInternal {
             log::trace!("inbound STUN (SuccessResponse) from {remote} to {local}");
 
             if let Some(p) = self.find_pair(local, remote).await {
+                if let Some(pair) = pending_request.pair.upgrade() {
+                    pair.record_response(pending_request.timestamp);
+                }
                 p.state
                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 log::trace!("Found valid candidate pair: {p}");

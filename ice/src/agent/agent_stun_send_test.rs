@@ -144,3 +144,65 @@ async fn test_never_writable_local_socket_does_not_stop_checks_on_other_pairs() 
     a.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn test_shared_address_pair_stats() -> Result<()> {
+    use crate::candidate::candidate_peer_reflexive::CandidatePeerReflexiveConfig;
+
+    let a = Agent::new(AgentConfig::default()).await?;
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let local = host_candidate(socket.local_addr()?, Some(Arc::new(socket)));
+    let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+    let addr = receiver.local_addr()?;
+    let prflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidatePeerReflexiveConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: addr.ip().to_string(),
+                port: addr.port(),
+                component: 1,
+                ..Default::default()
+            },
+            rel_addr: String::new(),
+            rel_port: 0,
+        }
+        .new_candidate_peer_reflexive()?,
+    );
+    a.internal.add_remote_candidate(&prflx).await;
+    a.internal.add_pair(local.clone(), prflx.clone()).await;
+    let selected = a.internal.find_pair(&local, &prflx).await.unwrap();
+    a.internal.set_selected_pair(Some(selected)).await;
+
+    let request = binding_request();
+    a.internal
+        .send_binding_request(&request, &local, &prflx)
+        .await;
+    let host = host_candidate(addr, None);
+    a.internal.add_remote_candidate(&host).await;
+    a.internal.add_pair(local.clone(), host.clone()).await;
+    let mut response = Message::new();
+    response.build(&[Box::new(request), Box::new(BINDING_SUCCESS)])?;
+    a.internal
+        .handle_success_response(&response, &local, &host, addr)
+        .await;
+    assert!(a.internal.validate_non_stun_traffic(&local, addr, 13).await);
+    a.internal.set_selected_pair(None).await;
+    assert!(a.internal.validate_non_stun_traffic(&local, addr, 7).await);
+
+    let pairs = a.get_candidate_pairs_stats().await;
+    assert_eq!(pairs.len(), 2);
+    let first = pairs
+        .iter()
+        .find(|p| p.remote_candidate_id == prflx.id())
+        .unwrap();
+    let second = pairs
+        .iter()
+        .find(|p| p.remote_candidate_id == host.id())
+        .unwrap();
+    assert_eq!((first.packets_received, first.bytes_received), (1, 13));
+    assert_eq!((second.packets_received, second.bytes_received), (1, 7));
+    assert_eq!((first.requests_sent, first.responses_received), (1, 1));
+    assert_eq!((second.requests_sent, second.responses_received), (0, 0));
+    a.close().await?;
+    Ok(())
+}

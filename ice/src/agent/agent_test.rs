@@ -185,6 +185,25 @@ async fn test_agent_get_stats() -> Result<()> {
     assert_eq!(agent_b.get_bytes_received(), 10);
     assert_eq!(agent_b.get_bytes_sent(), 0);
 
+    let pairs_a = agent_a.get_candidate_pairs_stats().await;
+    let pairs_b = agent_b.get_candidate_pairs_stats().await;
+    let sent = pairs_a.iter().find(|p| p.nominated).unwrap();
+    let received = pairs_b.iter().find(|p| p.nominated).unwrap();
+    assert_eq!((sent.packets_sent, sent.bytes_sent), (1, 10));
+    assert_eq!(
+        (received.packets_received, received.bytes_received),
+        (1, 10)
+    );
+    assert_eq!((sent.packets_received, received.packets_sent), (0, 0));
+    for pair in [sent, received] {
+        assert!(pair.responses_received > 0);
+        assert!(pair.requests_sent >= pair.responses_received);
+        assert!(pair.current_round_trip_time > 0.0);
+        assert!(pair.total_round_trip_time >= pair.current_round_trip_time);
+        assert!(pair.requests_received > 0);
+        assert!(pair.responses_sent > 0);
+    }
+
     Ok(())
 }
 
@@ -436,7 +455,7 @@ async fn test_selected_peer_reflexive_pair_stays_alive_after_signaled_candidate(
         .new_candidate_peer_reflexive()?,
     );
     a.internal.add_remote_candidate(&prflx).await;
-    assert!(a.internal.validate_non_stun_traffic(&local, addr).await);
+    assert!(a.internal.validate_non_stun_traffic(&local, addr, 1).await);
     a.internal
         .set_selected_pair(Some(Arc::new(CandidatePair::new(
             Arc::clone(&local),
@@ -456,7 +475,7 @@ async fn test_selected_peer_reflexive_pair_stays_alive_after_signaled_candidate(
 
     // Traffic keeps arriving for twice the disconnected timeout.
     for _ in 0..20 {
-        assert!(a.internal.validate_non_stun_traffic(&local, addr).await);
+        assert!(a.internal.validate_non_stun_traffic(&local, addr, 1).await);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     a.internal.validate_selected_pair().await;
@@ -494,7 +513,7 @@ async fn test_handle_peer_reflexive_unknown_remote() -> Result<()> {
                 timestamp: Instant::now(),
                 transaction_id: tid,
                 destination: SocketAddr::from_str("0.0.0.0:0")?,
-                is_use_candidate: false,
+                ..Default::default()
             }];
         }
         let ufrag_pwd = a.internal.ufrag_pwd.lock().await;

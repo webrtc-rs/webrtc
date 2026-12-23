@@ -25,6 +25,7 @@ use portable_atomic::{AtomicBool, AtomicU16, AtomicU8};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 
+use crate::agent::agent_stats::CandidatePairStats;
 use crate::error::Result;
 use crate::network_type::*;
 use crate::tcp_type::*;
@@ -232,6 +233,7 @@ pub struct CandidatePair {
     pub(crate) binding_request_count: AtomicU16,
     pub(crate) state: AtomicU8, // convert it to CandidatePairState,
     pub(crate) nominated: AtomicBool,
+    pub(crate) stats: util::sync::Mutex<CandidatePairStats>,
     pub(crate) nominate_on_binding_success: AtomicBool,
 }
 
@@ -244,6 +246,7 @@ impl Default for CandidatePair {
             state: AtomicU8::new(CandidatePairState::Waiting as u8),
             binding_request_count: AtomicU16::new(0),
             nominated: AtomicBool::new(false),
+            stats: util::sync::Mutex::new(CandidatePairStats::default()),
             nominate_on_binding_success: AtomicBool::new(false),
         }
     }
@@ -297,6 +300,7 @@ impl CandidatePair {
             state: AtomicU8::new(CandidatePairState::Waiting as u8),
             binding_request_count: AtomicU16::new(0),
             nominated: AtomicBool::new(false),
+            stats: util::sync::Mutex::new(CandidatePairStats::default()),
             nominate_on_binding_success: AtomicBool::new(false),
         }
     }
@@ -321,6 +325,20 @@ impl CandidatePair {
     }
 
     pub async fn write(&self, b: &[u8]) -> Result<usize> {
-        self.local.write_to(b, &*self.remote).await
+        let n = self.local.write_to(b, &*self.remote).await?;
+        let mut stats = self.stats.lock();
+        stats.packets_sent = stats.packets_sent.saturating_add(1);
+        stats.bytes_sent += n as u64;
+        stats.last_packet_sent_timestamp = tokio::time::Instant::now();
+        Ok(n)
+    }
+
+    pub(crate) fn record_response(&self, sent: tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        let mut stats = self.stats.lock();
+        stats.responses_received += 1;
+        stats.last_response_timestamp = now;
+        stats.current_round_trip_time = (now - sent).as_secs_f64();
+        stats.total_round_trip_time += stats.current_round_trip_time;
     }
 }

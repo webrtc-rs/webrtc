@@ -59,6 +59,7 @@ use crate::url::*;
 
 #[derive(Debug, Clone)]
 pub(crate) struct BindingRequest {
+    pub(crate) pair: std::sync::Weak<CandidatePair>,
     pub(crate) timestamp: Instant,
     pub(crate) transaction_id: TransactionId,
     pub(crate) destination: SocketAddr,
@@ -68,6 +69,7 @@ pub(crate) struct BindingRequest {
 impl Default for BindingRequest {
     fn default() -> Self {
         Self {
+            pair: Default::default(),
             timestamp: Instant::now(),
             transaction_id: TransactionId::default(),
             destination: SocketAddr::new(Ipv4Addr::new(0, 0, 0, 0).into(), 0),
