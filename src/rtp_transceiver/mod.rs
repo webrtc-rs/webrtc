@@ -45,6 +45,7 @@ use crate::media_stream::{track_local::TrackLocal, track_remote::TrackRemote};
 use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::driver::DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY;
 use crate::peer_connection::transport::DtlsTransport;
+use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
 use crate::runtime::Mutex;
 use crate::runtime::channel;
 use rtc::media_stream::MediaStreamId;
@@ -64,17 +65,17 @@ use std::time::Instant;
 
 /// An RTP Receiver that receives media from a remote peer.
 ///
-/// Every `async` method here is a round-trip to the background driver that owns the connection
-/// state, so all of them are fallible: they return an error once this receiver or its peer
-/// connection is gone. That is the only failure mode unless a method documents another, and it
-/// is not repeated on each one. [`id`](RtpReceiver::id) and [`track`](RtpReceiver::track) are
-/// infallible, because the handle caches them.
+/// Every `async` method here but [`track`](RtpReceiver::track) is a round-trip to the background
+/// driver that owns the connection state, so all of them are fallible: they return an error once
+/// this receiver or its peer connection is gone. That is the only failure mode unless a method
+/// documents another, and it is not repeated on each one. [`id`](RtpReceiver::id) and
+/// [`track`](RtpReceiver::track) are infallible, because the handle keeps them itself.
 #[async_trait::async_trait]
 pub trait RtpReceiver: crate::sealed::Sealed + Send + Sync + 'static {
     /// Returns the unique ID of the RTP receiver.
     fn id(&self) -> RTCRtpReceiverId;
     /// Returns the remote track associated with this receiver.
-    fn track(&self) -> &Arc<dyn TrackRemote>;
+    async fn track(&self) -> Arc<dyn TrackRemote>;
     /// Returns the capabilities of the receiver for the given codec kind.
     async fn get_capabilities(&self, kind: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>>;
     /// Returns the current parameters configured for this receiver.
@@ -104,20 +105,22 @@ pub trait RtpReceiver: crate::sealed::Sealed + Send + Sync + 'static {
 
 /// An RTP Sender that sends media to a remote peer.
 ///
-/// Every `async` method here is a round-trip to the background driver that owns the connection
-/// state, so all of them are fallible: they return an error once this sender or its peer
-/// connection is gone. That is the only failure mode unless a method documents another, and it
-/// is not repeated on each one. [`id`](RtpSender::id) and [`track`](RtpSender::track) are
-/// infallible, because the handle caches them.
+/// Every `async` method here but [`track`](RtpSender::track) is a round-trip to the background
+/// driver that owns the connection state, so all of them are fallible: they return an error once
+/// this sender or its peer connection is gone. That is the only failure mode unless a method
+/// documents another, and it is not repeated on each one. [`id`](RtpSender::id) and
+/// [`track`](RtpSender::track) are infallible, because the handle keeps them itself.
 #[async_trait::async_trait]
 pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     /// Returns the unique ID of the RTP sender.
     fn id(&self) -> RTCRtpSenderId;
-    /// Returns the local track this sender was created with.
+    /// Returns the local track this sender sends: the one it was created with, or the one
+    /// [`replace_track`](RtpSender::replace_track) last put in its place.
     ///
-    /// It stays the same after [`replace_track`](RtpSender::replace_track): keep the track you
-    /// pass there to write to it and read its feedback.
-    fn track(&self) -> &Arc<dyn TrackLocal>;
+    /// A sender that was removed with
+    /// [`remove_track`](crate::peer_connection::PeerConnection::remove_track), or whose connection
+    /// is gone, still returns its last track.
+    async fn track(&self) -> Arc<dyn TrackLocal>;
     /// Returns the capabilities of the sender for the given codec kind.
     async fn get_capabilities(&self, kind: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>>;
     /// Sets the parameters for this sender.
@@ -141,8 +144,7 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     /// track goes out on the RTP streams already negotiated, so it must be of the same kind and
     /// have the sender's RIDs, and each SSRC, RTX SSRC and FEC SSRC it sets must be the sender's;
     /// one it leaves unset takes the sender's. The sender's media streams and `a=msid` do not
-    /// change, and [`track`](RtpSender::track) keeps returning the track the sender was created
-    /// with.
+    /// change. [`track`](RtpSender::track) returns the new track from then on.
     ///
     /// # Replacing with no track
     ///
@@ -185,7 +187,7 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
     /// Also returns `ErrRTPSenderNewTrackHasIncorrectKind` if the new track's kind differs from
     /// the current one, and `ErrRTPSenderNewTrackHasIncorrectEnvelope` if its RIDs differ or it
     /// sets another SSRC, RTX or FEC SSRC: it cannot be sent without renegotiation. The current
-    /// track then stays bound.
+    /// track then stays bound, and [`track`](RtpSender::track) keeps returning it.
     async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()>;
     /// Sets the media streams associated with this sender's track.
     async fn set_streams(&self, streams: Vec<MediaStreamId>) -> Result<()>;
@@ -262,10 +264,11 @@ pub(crate) struct RtpTransceiverImpl {
     /// Inner PeerConnection Reference
     inner: Weak<PeerConnectionRef>,
 
-    sender: Mutex<Option<Arc<dyn RtpSender>>>,
-    /// The local track bound to the driver for the sender: the sender's own track, or the one
-    /// [`RtpSender::replace_track`] last put in its place.
-    bound_track: Mutex<Option<Arc<dyn TrackLocal>>>,
+    /// The current sender. Its track is the one bound to the driver.
+    ///
+    /// Lock order: this one, then the core's or the sender's track. Neither of those is held
+    /// while waiting for this one.
+    sender: Mutex<Option<Arc<RtpSenderImpl>>>,
     receiver: Mutex<Option<Arc<dyn RtpReceiver>>>,
 }
 
@@ -282,7 +285,6 @@ impl RtpTransceiverImpl {
             id,
             inner: Arc::downgrade(&inner),
             sender: Mutex::new(None),
-            bound_track: Mutex::new(None),
             receiver: Mutex::new(None),
         }
     }
@@ -295,24 +297,19 @@ impl RtpTransceiverImpl {
     /// - Whatever the new sender's `get_parameters` fails with. Nothing changes in that case:
     ///   the parameters are resolved before the current sender is unbound, so the transceiver
     ///   keeps the sender it had rather than being left with none.
-    pub(crate) async fn set_sender(&self, rtp_sender: Option<Arc<dyn RtpSender>>) -> Result<()> {
+    pub(crate) async fn set_sender(&self, rtp_sender: Option<Arc<RtpSenderImpl>>) -> Result<()> {
         let pc = self.peer_connection()?;
         if let Some(rtp_sender) = &rtp_sender {
             rtp_sender.get_parameters().await?;
         }
 
         let mut sender = self.sender.lock().await;
-        let mut bound_track = self.bound_track.lock().await;
-
-        sender.take();
-        if let Some(old_track) = bound_track.take() {
-            Self::unbind_track(&pc, &old_track).await;
+        if let Some(old_sender) = sender.take() {
+            Self::unbind_track(&pc, &old_sender.track().await).await;
         }
 
         if let Some(rtp_sender) = rtp_sender {
-            let track = Arc::clone(rtp_sender.track());
-            self.bind_track(&pc, &track).await;
-            *bound_track = Some(track);
+            self.bind_track(&pc, &rtp_sender.track().await).await;
             *sender = Some(rtp_sender);
         }
 
@@ -332,7 +329,8 @@ impl RtpTransceiverImpl {
     pub(crate) async fn replace_track(&self, track: Arc<dyn TrackLocal>) -> Result<()> {
         let pc = self.peer_connection()?;
         let media_stream_track = track.track().await;
-        let mut bound_track = self.bound_track.lock().await;
+        let sender = self.sender.lock().await;
+        let sender = sender.as_ref().ok_or(Error::ErrRTPSenderNotExisted)?;
         {
             let mut core = pc.core.lock().await;
             core.rtp_sender(self.id.into())
@@ -340,11 +338,9 @@ impl RtpTransceiverImpl {
                 .replace_track(media_stream_track)?;
         }
 
-        if let Some(old_track) = bound_track.take() {
-            Self::unbind_track(&pc, &old_track).await;
-        }
+        Self::unbind_track(&pc, &sender.track().await).await;
         self.bind_track(&pc, &track).await;
-        *bound_track = Some(track);
+        sender.set_track(track).await;
         Ok(())
     }
 
@@ -415,7 +411,7 @@ impl RtpTransceiver for RtpTransceiverImpl {
         }
 
         let sender = self.sender.lock().await;
-        Ok(sender.clone())
+        Ok(sender.clone().map(|sender| sender as Arc<dyn RtpSender>))
     }
 
     async fn receiver(&self) -> Result<Option<Arc<dyn RtpReceiver>>> {
@@ -491,7 +487,6 @@ mod tests {
     use super::*;
     use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
     use crate::peer_connection::new_test_peer_connection;
-    use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
     use crate::runtime::default_runtime;
     use rtc::media_stream::MediaStreamTrack;
     use rtc::peer_connection::RTCPeerConnectionBuilder;
@@ -499,49 +494,6 @@ mod tests {
     use rtc::rtp_transceiver::rtp_sender::{
         RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     };
-
-    /// A sender whose `get_parameters` fails, as a sender unknown to the core does. `set_sender`
-    /// reads only its track and parameters.
-    struct FailingSender {
-        track: Arc<dyn TrackLocal>,
-    }
-
-    impl crate::sealed::Sealed for FailingSender {}
-
-    #[async_trait::async_trait]
-    impl RtpSender for FailingSender {
-        fn id(&self) -> RTCRtpSenderId {
-            unreachable!("not used by set_sender")
-        }
-        fn track(&self) -> &Arc<dyn TrackLocal> {
-            &self.track
-        }
-        async fn get_capabilities(&self, _: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>> {
-            unreachable!("not used by set_sender")
-        }
-        async fn set_parameters(
-            &self,
-            _: RTCRtpSendParameters,
-            _: Option<RTCSetParameterOptions>,
-        ) -> Result<()> {
-            unreachable!("not used by set_sender")
-        }
-        async fn get_parameters(&self) -> Result<RTCRtpSendParameters> {
-            Err(Error::ErrRTPSenderNotExisted)
-        }
-        async fn replace_track(&self, _: Arc<dyn TrackLocal>) -> Result<()> {
-            unreachable!("not used by set_sender")
-        }
-        async fn set_streams(&self, _: Vec<MediaStreamId>) -> Result<()> {
-            unreachable!("not used by set_sender")
-        }
-        async fn get_stats(&self, _: Instant) -> Result<RTCStatsReport> {
-            unreachable!("not used by set_sender")
-        }
-        async fn transport(&self) -> Result<Option<Arc<dyn DtlsTransport>>> {
-            unreachable!("not used by set_sender")
-        }
-    }
 
     /// A transceiver with a sender the core knows. The test core has no codecs, so it is rebuilt
     /// with the defaults and given a VP8 track, as `PeerConnectionImpl::add_track` would.
@@ -580,10 +532,6 @@ mod tests {
         (id, track)
     }
 
-    fn same_sender(a: &Arc<dyn RtpSender>, b: &Arc<dyn RtpSender>) -> bool {
-        std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
-    }
-
     // Replacing a sender used to unbind the current one before asking the new one for its
     // parameters, and then dropped the new one silently when that failed: the transceiver was
     // left with no sender, its track's RTCP channel removed, while the caller saw success.
@@ -595,7 +543,7 @@ mod tests {
             let (id, track) = core_transceiver(&inner).await;
             let transceiver = RtpTransceiverImpl::new(id, Arc::clone(&inner));
 
-            let current: Arc<dyn RtpSender> = Arc::new(RtpSenderImpl::new(
+            let current = Arc::new(RtpSenderImpl::new(
                 id.into(),
                 Arc::clone(&inner),
                 Arc::new(TrackLocalStaticRTP::new(track)),
@@ -604,17 +552,21 @@ mod tests {
                 .set_sender(Some(Arc::clone(&current)))
                 .await
                 .expect("attach a sender the core knows");
-            let current_track_id = current.track().track_id().await;
+            let current_track_id = current.track().await.track_id().await;
 
-            let failing: Arc<dyn RtpSender> = Arc::new(FailingSender {
-                track: Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            // The core knows no sender with this id, so its parameters cannot be read.
+            let unknown: RTCRtpTransceiverId = id + 1;
+            let failing = Arc::new(RtpSenderImpl::new(
+                unknown.into(),
+                Arc::clone(&inner),
+                Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
                     "stream".to_owned(),
                     "failing".to_owned(),
                     "failing".to_owned(),
                     RtpCodecKind::Video,
                     vec![],
                 ))),
-            });
+            ));
             let err = transceiver
                 .set_sender(Some(failing))
                 .await
@@ -631,7 +583,7 @@ mod tests {
                 .clone()
                 .expect("the transceiver must keep its current sender");
             assert!(
-                same_sender(&kept, &current),
+                Arc::ptr_eq(&kept, &current),
                 "the current sender was replaced"
             );
             assert!(

@@ -96,6 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`RtpSender::track` and `RtpReceiver::track` are `async` and return an owned `Arc`**
+  ([#1039](https://github.com/webrtc-rs/webrtc/issues/1039)), so that the sender's can change with
+  `replace_track`. Write `sender.track().await` instead of `sender.track()`, and
+  `let track = sender.track().await;` instead of `Arc::clone(sender.track())`.
 - **Every public struct and enum is `#[non_exhaustive]`**, here and in `rtc`
   ([#1028](https://github.com/webrtc-rs/webrtc/issues/1028),
   [rtc#448](https://github.com/webrtc-rs/rtc/issues/448)), so that a field or variant can be added
@@ -221,8 +225,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the sender's RIDs and SSRCs, or leave the SSRCs unset to take the sender's: one that differs is
   refused with `ErrRTPSenderNewTrackHasIncorrectEnvelope`, as it cannot be sent without
   renegotiation.
-  `RtpSender::track` keeps returning the track the sender was created with. There is no
-  `replace_track(None)`; to stop sending, use `PeerConnection::remove_track`.
+  There is no `replace_track(None)`; to stop sending, use `PeerConnection::remove_track`.
+- `RtpSender::track` returns the track that is sent now
+  ([#1039](https://github.com/webrtc-rs/webrtc/issues/1039)). After `replace_track` it kept
+  returning the track the sender was created with.
 - **Each relay candidate has its own local preference (RFC 8445 §5.1.2.1).** Every relay
   candidate took local preference 65535, so two TURN servers, or one reached from two local
   addresses, gave relay candidates of equal priority, which the RFC forbids. Each now takes the

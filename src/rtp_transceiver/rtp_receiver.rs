@@ -54,8 +54,8 @@ impl RtpReceiver for RtpReceiverImpl {
         self.id
     }
 
-    fn track(&self) -> &Arc<dyn TrackRemote> {
-        &self.track
+    async fn track(&self) -> Arc<dyn TrackRemote> {
+        Arc::clone(&self.track)
     }
 
     async fn get_capabilities(&self, kind: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>> {

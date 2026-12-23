@@ -357,9 +357,12 @@ fn replace_track_binds_the_new_track() {
                 .is_none()
         );
 
-        // The sender still reports the track it was created with.
-        let created_with = Arc::clone(&camera) as Arc<dyn TrackLocal>;
-        assert!(Arc::ptr_eq(sender.track(), &created_with));
+        // The sender reports the track it sends now, whichever handle asks (webrtc#1039).
+        let current = Arc::clone(&screen) as Arc<dyn TrackLocal>;
+        assert!(Arc::ptr_eq(&sender.track().await, &current));
+        let senders = offerer.get_senders().await;
+        assert_eq!(senders.len(), 1);
+        assert!(Arc::ptr_eq(&senders[0].track().await, &current));
 
         // A track on another SSRC cannot be sent without renegotiation, and changes nothing.
         let other = video_track("other", VIDEO_SSRC + 1);
@@ -369,6 +372,22 @@ fn replace_track_binds_the_new_track() {
             .expect_err("a track on another SSRC is refused");
         assert_eq!(err, Error::ErrRTPSenderNewTrackHasIncorrectEnvelope);
         assert!(other.write_rtp(packet(0, REPLACEMENT)).await.is_err());
+        assert!(Arc::ptr_eq(&sender.track().await, &current));
+
+        // Nor can a track of another kind.
+        let mic = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+            "stream".to_owned(),
+            "mic".to_owned(),
+            "mic".to_owned(),
+            RtpCodecKind::Audio,
+            vec![],
+        )));
+        let err = sender
+            .replace_track(mic as Arc<dyn TrackLocal>)
+            .await
+            .expect_err("an audio track is refused");
+        assert_eq!(err, Error::ErrRTPSenderNewTrackHasIncorrectKind);
+        assert!(Arc::ptr_eq(&sender.track().await, &current));
         let target = replacement.load(Ordering::SeqCst) + 10;
         send_until(
             &screen,
@@ -387,5 +406,9 @@ fn replace_track_binds_the_new_track() {
 
         offerer.close().await.ok();
         answerer.close().await.ok();
+
+        // The handle keeps its track: it needs no connection to tell it.
+        drop(offerer);
+        assert!(Arc::ptr_eq(&sender.track().await, &current));
     });
 }

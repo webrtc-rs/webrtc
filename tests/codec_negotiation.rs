@@ -176,7 +176,7 @@ fn test_add_transceiver_from_kind_negotiates_non_first_codec() {
             .unwrap();
 
         let sender = sender_from_transceiver(&transceiver).await;
-        let provisional_track = sender.track().track().await;
+        let provisional_track = sender.track().await.track().await;
         assert_eq!(provisional_track.kind(), RtpCodecKind::Video);
         assert_eq!(provisional_track.codings().len(), 1);
         assert_eq!(
@@ -246,7 +246,7 @@ fn test_add_transceiver_from_track_negotiates_non_first_codec() {
             .unwrap();
 
         let sender = sender_from_transceiver(&transceiver).await;
-        let provisional_track = sender.track().track().await;
+        let provisional_track = sender.track().await.track().await;
         assert_eq!(provisional_track.codings().len(), 2);
         assert_eq!(
             provisional_track.codings()[0].rtp_coding_parameters.ssrc,
@@ -307,7 +307,7 @@ fn test_add_track_negotiates_non_first_codec() {
             .await
             .unwrap();
 
-        let provisional_track = sender.track().track().await;
+        let provisional_track = sender.track().await.track().await;
         assert_eq!(provisional_track.codings().len(), 2);
         assert_eq!(
             provisional_track.codings()[0].rtp_coding_parameters.ssrc,
@@ -371,7 +371,7 @@ fn test_add_transceiver_from_kind_preserves_simulcast() {
             .unwrap();
 
         let sender = sender_from_transceiver(&transceiver).await;
-        assert_eq!(sender.track().track().await.codings().len(), 2);
+        assert_eq!(sender.track().await.track().await.codings().len(), 2);
 
         let offer = offerer.create_offer(None).await.unwrap();
         offerer.set_local_description(offer.clone()).await.unwrap();
@@ -424,7 +424,7 @@ fn test_add_transceiver_from_track_preserves_simulcast() {
             .unwrap();
 
         let sender = sender_from_transceiver(&transceiver).await;
-        assert_eq!(sender.track().track().await.codings().len(), 2);
+        assert_eq!(sender.track().await.track().await.codings().len(), 2);
 
         let offer = offerer.create_offer(None).await.unwrap();
         offerer.set_local_description(offer.clone()).await.unwrap();
@@ -470,7 +470,7 @@ fn test_add_track_preserves_simulcast() {
             .await
             .unwrap();
 
-        assert_eq!(sender.track().track().await.codings().len(), 2);
+        assert_eq!(sender.track().await.track().await.codings().len(), 2);
 
         let offer = offerer.create_offer(None).await.unwrap();
         offerer.set_local_description(offer.clone()).await.unwrap();
