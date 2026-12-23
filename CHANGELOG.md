@@ -96,6 +96,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** optional members and nullable attributes of W3C webrtc-pc are `Option`s:
+  `RTCRtpEncodingParameters::codec` and `max_bitrate`, `RTCRtpCodingParameters::rid`, and
+  `RTCRtpContributingSource::audio_level`. An encoding without a codec has `None` instead of an empty
+  `RTCRtpCodec`, which is an error now, like an empty RID (RFC 8851 §10). The `with_` methods take
+  the same values as before.
+- **BREAKING:** `RTCRtpEncodingParameters::active` is `true` by default, as in W3C webrtc-pc.
+- **BREAKING:** `RTCRtpTransceiverDirection::Stopped`: `RtpTransceiver::direction` returns it from `stop` on,
+  and `current_direction` once a negotiation has rejected the media section.
+- **BREAKING:** `RtpTransceiver::current_direction` returns an `Option`, which is `None` if the
+  transceiver was never negotiated. `RtpTransceiver::set_direction` returns an error if the
+  transceiver is stopped, and for `Stopped`: use `stop`.
 - **`RtpSender::track` and `RtpReceiver::track` are `async` and return an owned `Arc`**
   ([#1039](https://github.com/webrtc-rs/webrtc/issues/1039)), so that the sender's can change with
   `replace_track`. Write `sender.track().await` instead of `sender.track()`, and
@@ -194,6 +205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A sender whose encoding names no codec answers NACKs, sends sender reports, and takes part in
+  congestion control and FlexFEC. The interceptors did not know its stream.
+- A sender takes over `active`, `max_bitrate`, `max_framerate` and `scale_resolution_down_by` from the
+  encodings of its track. They were lost.
 - A connection whose DTLS handshake times out, or whose certificate a peer refuses, goes to `Failed`,
   and its data channels get `OnError` and then `OnClose`. The application was not told before, and a
   timeout ended the driver of the connection.

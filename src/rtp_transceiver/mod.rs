@@ -27,8 +27,9 @@
 //! transceiver.set_direction(RTCRtpTransceiverDirection::Recvonly).await?;
 //!
 //! // Check the current negotiated direction
-//! let current = transceiver.current_direction().await?;
-//! println!("Negotiated direction: {:?}", current);
+//! if let Some(current) = transceiver.current_direction().await? {
+//!     println!("Negotiated direction: {current}");
+//! }
 //! # Ok(())
 //! # }
 //! ```
@@ -221,13 +222,15 @@ pub trait RtpSender: crate::sealed::Sealed + Send + Sync + 'static {
 pub trait RtpTransceiver: crate::sealed::Sealed + Send + Sync + 'static {
     /// Returns the unique ID of the transceiver.
     fn id(&self) -> RTCRtpTransceiverId;
-    /// Returns the media ID (MID) assigned to this transceiver.
+    /// Returns the media ID (MID) assigned to this transceiver, or `None` before a description has
+    /// one for it.
     async fn mid(&self) -> Result<Option<String>>;
     /// Returns the sender associated with this transceiver, if any.
     async fn sender(&self) -> Result<Option<Arc<dyn RtpSender>>>;
     /// Returns the receiver associated with this transceiver, if any.
     async fn receiver(&self) -> Result<Option<Arc<dyn RtpReceiver>>>;
-    /// Returns the preferred direction configured for this transceiver.
+    /// Returns the preferred direction configured for this transceiver. It is
+    /// [`RTCRtpTransceiverDirection::Stopped`] from [`stop`](RtpTransceiver::stop) on.
     async fn direction(&self) -> Result<RTCRtpTransceiverDirection>;
     /// Sets the preferred direction for this transceiver.
     ///
@@ -236,10 +239,17 @@ pub trait RtpTransceiver: crate::sealed::Sealed + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Also returns an error if the transceiver has been stopped.
+    /// - [`Error::InvalidStateError`] if the transceiver has been stopped.
+    /// - [`Error::ErrInvalidDirection`] if `direction` is
+    ///   [`RTCRtpTransceiverDirection::Stopped`]: use [`stop`](RtpTransceiver::stop).
     async fn set_direction(&self, direction: RTCRtpTransceiverDirection) -> Result<()>;
-    /// Returns the current direction negotiated for this transceiver.
-    async fn current_direction(&self) -> Result<RTCRtpTransceiverDirection>;
+    /// Returns the current direction negotiated for this transceiver, or `None` if it has never been
+    /// negotiated, also after a rollback.
+    ///
+    /// Once a negotiation has rejected the media section of a stopped transceiver, it is
+    /// [`RTCRtpTransceiverDirection::Stopped`], and between [`stop`](RtpTransceiver::stop) and that
+    /// [`RTCRtpTransceiverDirection::Inactive`].
+    async fn current_direction(&self) -> Result<Option<RTCRtpTransceiverDirection>>;
     /// Permanently stops the transceiver.
     ///
     /// Irreversible: the transceiver sends and receives no further media. Triggers
@@ -398,7 +408,7 @@ impl RtpTransceiver for RtpTransceiverImpl {
             .rtp_transceiver(self.id)
             .ok_or(Error::ErrRTPTransceiverNotExisted)?
             .mid()
-            .clone())
+            .map(str::to_owned))
     }
 
     async fn sender(&self) -> Result<Option<Arc<dyn RtpSender>>> {
@@ -442,15 +452,21 @@ impl RtpTransceiver for RtpTransceiverImpl {
         let pc = self.peer_connection()?;
         let mut peer_connection = pc.core.lock().await;
 
-        peer_connection
+        let mut transceiver = peer_connection
             .rtp_transceiver(self.id)
-            .ok_or(Error::ErrRTPTransceiverNotExisted)?
-            .set_direction(direction);
+            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
+        if transceiver.stopped() {
+            return Err(Error::InvalidStateError);
+        }
+        if direction == RTCRtpTransceiverDirection::Stopped {
+            return Err(Error::ErrInvalidDirection);
+        }
+        transceiver.set_direction(direction);
 
         Ok(())
     }
 
-    async fn current_direction(&self) -> Result<RTCRtpTransceiverDirection> {
+    async fn current_direction(&self) -> Result<Option<RTCRtpTransceiverDirection>> {
         let pc = self.peer_connection()?;
         let mut peer_connection = pc.core.lock().await;
 
