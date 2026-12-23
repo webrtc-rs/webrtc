@@ -48,10 +48,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::peer_connection::turn_tls::rustls::RootCertStore;
-use webrtc::peer_connection::turn_tls::rustls::pki_types::CertificateDer;
-use webrtc::peer_connection::turn_tls::rustls::pki_types::pem::PemObject;
-use webrtc::peer_connection::turn_tls::{TurnTlsConfig, TurnTlsTrust};
+use webrtc::peer_connection::turn_tls::{CertificateDer, PemObject, TurnTlsConfig, TurnTlsTrust};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
     RTCIceCandidateErrorCause, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
@@ -129,11 +126,11 @@ fn relay_only(url: String, username: &str, credential: &str) -> RTCConfiguration
 
 /// Trusts only the CA in the PEM file at `path`.
 fn trusting_ca(path: &str) -> Result<TurnTlsConfig> {
-    let mut roots = RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(path).with_context(|| format!("reading {path}"))? {
-        roots.add(cert.with_context(|| format!("parsing {path}"))?)?;
-    }
-    Ok(TurnTlsConfig::new(TurnTlsTrust::Roots(Arc::new(roots)))?)
+    let roots = CertificateDer::pem_file_iter(path)
+        .with_context(|| format!("reading {path}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| format!("parsing {path}"))?;
+    Ok(TurnTlsConfig::new(TurnTlsTrust::Roots(roots))?)
 }
 
 /// The TURN server under test, as the environment names it.

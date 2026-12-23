@@ -105,7 +105,8 @@ Items defined in `rtc` and re-exported here carry the decision recorded in
 | `TurnTlsConfig` | `peer_connection::turn_tls` (feature `turn-tls`) | Struct with private fields, built with `TurnTlsConfig::new`. |
 | `TurnTlsTrust` | `peer_connection::turn_tls` (feature `turn-tls`) | `#[non_exhaustive]`: trust sources can be added. |
 | `TurnTlsConfigError` | `peer_connection::turn_tls` (feature `turn-tls`) | `#[non_exhaustive]`: an error taxonomy. |
-| `rustls` | `peer_connection::turn_tls::rustls` (feature `turn-tls`) | The rustls crate the TURN client uses; a rustls major bump is a breaking change here. |
+| `rustls` | `peer_connection::turn_tls::rustls` (feature `turn-tls`) | The rustls crate the TURN client uses. **Not covered by semver**, like all that names a type of it, such as `TurnTlsTrust::Verifier`: rustls is at 0.x, and a minor release may move to a new version. |
+| `CertificateDer`, `PemObject` | `peer_connection::turn_tls` (feature `turn-tls`) | Of `rustls-pki-types`, which is at 1.x. `TurnTlsTrust::Roots` takes the first, and the second reads it from PEM. |
 
 The `turn_tls` module re-exports only what `SettingEngineBuilder::with_turn_tls` takes. The
 TLS session, server-name and test-support types of `rtc::turn::tls` are not published through

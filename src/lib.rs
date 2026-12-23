@@ -159,7 +159,7 @@
 //! gathering continues with the other servers.
 //!
 //! Nothing is trusted by default. The application builds a `TurnTlsConfig` from trust anchors
-//! (`TurnTlsTrust::Roots`, an empty store is rejected) or from its own certificate verifier
+//! (`TurnTlsTrust::Roots`, an empty list is rejected) or from its own certificate verifier
 //! (`TurnTlsTrust::Verifier`), and passes it to the setting engine. The server's certificate is
 //! checked against the host in the URL. `TurnTlsConfig::new` uses the built-in rustls backend,
 //! so it exists only with `crypto-ring` or `crypto-aws-lc-rs`;
@@ -175,8 +175,9 @@
 //! `UnsupportedServerUrl`.
 //!
 //! With `turn-tls` on, the TLS types are in `webrtc::peer_connection::turn_tls`, and the rustls
-//! types they take (the root store, the verifier trait) are in
-//! `webrtc::peer_connection::turn_tls::rustls`, the rustls the TURN client itself uses. The
+//! types they take (the verifier trait, the crypto provider) are in
+//! `webrtc::peer_connection::turn_tls::rustls`, the rustls the TURN client itself uses. A minor
+//! release may move to a new version of rustls, so its types are not covered by semver. The
 //! application needs neither an `rtc` nor a `rustls` dependency to configure TURN over TLS:
 //!
 //! ```no_run
@@ -188,10 +189,9 @@
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
-//! use webrtc::peer_connection::turn_tls::rustls::RootCertStore;
-//! use webrtc::peer_connection::turn_tls::rustls::pki_types::CertificateDer;
-//! use webrtc::peer_connection::turn_tls::rustls::pki_types::pem::PemObject;
-//! use webrtc::peer_connection::turn_tls::{TurnTlsConfig, TurnTlsTrust};
+//! use webrtc::peer_connection::turn_tls::{
+//!     CertificateDer, PemObject, TurnTlsConfig, TurnTlsTrust,
+//! };
 //! use webrtc::peer_connection::{
 //!     PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
 //!     RTCIceServer, SettingEngineBuilder,
@@ -202,11 +202,8 @@
 //! #[async_trait::async_trait]
 //! impl PeerConnectionEventHandler for MyHandler {}
 //!
-//! let mut roots = RootCertStore::empty();
-//! for cert in CertificateDer::pem_file_iter("turn-ca.pem")? {
-//!     roots.add(cert?)?;
-//! }
-//! let tls = TurnTlsConfig::new(TurnTlsTrust::Roots(Arc::new(roots)))?;
+//! let roots = CertificateDer::pem_file_iter("turn-ca.pem")?.collect::<Result<Vec<_>, _>>()?;
+//! let tls = TurnTlsConfig::new(TurnTlsTrust::Roots(roots))?;
 //!
 //! let config = RTCConfigurationBuilder::default()
 //!     .with_ice_servers(vec![RTCIceServer::default()

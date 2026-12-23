@@ -149,11 +149,16 @@ pub use rtc::peer_connection::{
         RTCIceProtocol, RTCIceServerTransportProtocol,
     },
 };
-/// The TURN over TLS configuration types `SettingEngineBuilder::with_turn_tls` takes, and the
-/// `rustls` that names a `TurnTlsTrust`'s root store or verifier.
+/// The TURN over TLS configuration types `SettingEngineBuilder::with_turn_tls` takes, the certificates
+/// of `TurnTlsTrust::Roots`, and the `rustls` that names a `TurnTlsTrust`'s verifier.
+///
+/// The types of `rustls` are not covered by the semver promise of this crate: a minor release may move to
+/// a new version of it.
 #[cfg(feature = "turn-tls")]
 pub mod turn_tls {
-    pub use rtc::turn::tls::{TurnTlsConfig, TurnTlsConfigError, TurnTlsTrust, rustls};
+    pub use rtc::turn::tls::{
+        CertificateDer, PemObject, TurnTlsConfig, TurnTlsConfigError, TurnTlsTrust, rustls,
+    };
 }
 
 /// Trait for handling peer connection events asynchronously
