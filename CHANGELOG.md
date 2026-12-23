@@ -96,6 +96,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** the optional members of the statistics are `Option`s, as in W3C webrtc-stats. A value
+  that is not known is `None`, and is missing in the JSON. It was 0 or an empty string.
+  `RTCMediaSourceStats::track_id` is now called `track_identifier`, and the statistics of a remote
+  stream appear with the first report of the remote.
+- **BREAKING:** the timestamps in the JSON of the statistics are in milliseconds, as those of a browser.
+  They were in seconds. The compiler does not tell: check what reads this JSON. JSON that was saved
+  before is read with wrong times.
 - **BREAKING:** optional members and nullable attributes of W3C webrtc-pc are `Option`s:
   `RTCRtpEncodingParameters::codec` and `max_bitrate`, `RTCRtpCodingParameters::rid`, and
   `RTCRtpContributingSource::audio_level`. An encoding without a codec has `None` instead of an empty
@@ -201,10 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
--
+- **BREAKING:** `RTCOutboundRtpStreamStats::total_encoded_bytes_target`, which was always 0.
 
 ### Fixed
 
+- In the statistics, `jitter` is in seconds, `packets_received` of `remote-inbound-rtp` is the number of
+  packets, `round_trip_time` is measured, also with the reports of a peer that sends media itself, and
+  the priority of a candidate is the whole number.
 - A sender whose encoding names no codec answers NACKs, sends sender reports, and takes part in
   congestion control and FlexFEC. The interceptors did not know its stream.
 - A sender takes over `active`, `max_bitrate`, `max_framerate` and `scale_resolution_down_by` from the

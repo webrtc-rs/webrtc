@@ -116,7 +116,7 @@ impl Peer {
     async fn tls_version(&self) -> Option<String> {
         let report = self.pc.get_stats(Instant::now(), StatsSelector::None).await;
         report.iter().find_map(|entry| match entry {
-            RTCStatsReportEntry::Transport(transport) => Some(transport.tls_version.clone()),
+            RTCStatsReportEntry::Transport(transport) => transport.tls_version.clone(),
             _ => None,
         })
     }

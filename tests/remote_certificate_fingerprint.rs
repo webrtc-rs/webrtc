@@ -47,13 +47,10 @@ async fn certificate_fingerprint(
     let report = pc.get_stats(now, StatsSelector::None).await;
 
     let id = report.iter().find_map(|entry| match entry {
-        RTCStatsReportEntry::Transport(transport) => {
-            let id = match side {
-                Side::Local => &transport.local_certificate_id,
-                Side::Remote => &transport.remote_certificate_id,
-            };
-            (!id.is_empty()).then(|| id.clone())
-        }
+        RTCStatsReportEntry::Transport(transport) => match side {
+            Side::Local => transport.local_certificate_id.clone(),
+            Side::Remote => transport.remote_certificate_id.clone(),
+        },
         _ => None,
     })?;
 
