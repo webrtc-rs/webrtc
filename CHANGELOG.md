@@ -96,6 +96,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING:** `Ein` and `Eout` of an `Interceptor` are `TaggedInterceptorEvent` instead of `()`. There
+  are no events yet, so an interceptor only has to name the type. The values of three `Attribute`s are
+  structs, and the parts that rtc's interceptors are made of are private; the changelog of rtc has the
+  details.
 - **BREAKING:** `DataChannelEvent::OnError` has an `RTCError`, which says what went wrong, as in W3C
   webrtc-pc §11. `OnClose` always follows it.
 - **BREAKING:** the optional members of the statistics are `Option`s, as in W3C webrtc-stats. A value
