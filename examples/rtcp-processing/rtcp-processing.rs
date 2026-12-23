@@ -1,24 +1,6 @@
 use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
-use rtc::interceptor::{
-    Attribute, Interceptor, Packet, Slot, StreamInfo, TaggedInterceptorEvent, TaggedPacket,
-};
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
-use rtc::peer_connection::configuration::interceptor_registry::{
-    Registry, register_default_interceptors,
-};
-use rtc::peer_connection::configuration::media_engine::{
-    MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine,
-};
-use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::transport::RTCIceServer;
-use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
-use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
-use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit};
-use rtc::sansio::Protocol;
-use rtc::shared::error::Error;
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -26,10 +8,23 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+use webrtc::error::Error;
+use webrtc::interceptor::{
+    Attribute, Interceptor, Packet, StreamInfo, TaggedInterceptorEvent, TaggedPacket,
+};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, SettingEngineBuilder,
+    MIME_TYPE_OPUS, MIME_TYPE_VP8, MediaEngine, PeerConnection, PeerConnectionBuilder,
+    PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionState, RTCSessionDescription, Registry, SettingEngineBuilder, Slot,
+    register_default_interceptors,
+};
+use webrtc::rtc::sansio::Protocol;
+use webrtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use webrtc::rtp_transceiver::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpTransceiverDirection, RTCRtpTransceiverInit,
+    RtpCodecKind,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -91,7 +86,7 @@ struct RtcpForwarderInterceptor {
 }
 
 /// Whether an RTCP packet is a request for a keyframe.
-fn is_keyframe_request(packet: &Box<dyn rtc::rtcp::Packet>) -> bool {
+fn is_keyframe_request(packet: &Box<dyn webrtc::rtcp::Packet>) -> bool {
     let payload = packet.as_any();
     payload.is::<PictureLossIndication>() || payload.is::<FullIntraRequest>()
 }
@@ -105,7 +100,7 @@ impl Protocol<TaggedPacket, TaggedPacket, TaggedInterceptorEvent> for RtcpForwar
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtcp(packets) = &msg.message.packet {
-            let requests: Vec<Box<dyn rtc::rtcp::Packet>> = packets
+            let requests: Vec<Box<dyn webrtc::rtcp::Packet>> = packets
                 .iter()
                 .filter(|packet| is_keyframe_request(packet))
                 .cloned()

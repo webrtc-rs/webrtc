@@ -3,25 +3,20 @@ use bytes::BytesMut;
 use clap::Parser;
 use env_logger::Target;
 use futures::FutureExt;
-use rtc::interceptor::Registry;
-use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_VP8, MediaEngine};
-use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::transport::RTCIceServer;
-use rtc::rtp;
-use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
-};
-use rtc::shared::marshal::Unmarshal;
 use std::sync::Arc;
 use std::{fs, fs::OpenOptions, io::Write as IoWrite, str::FromStr};
+use webrtc::media_stream::MediaStreamTrack;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, SettingEngineBuilder,
+    MIME_TYPE_VP8, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, SettingEngineBuilder, register_default_interceptors,
+};
+use webrtc::rtc::shared::marshal::Unmarshal;
+use webrtc::rtp;
+use webrtc::rtp_transceiver::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use webrtc::runtime::{AsyncUdpSocket, Sender, channel};
 
@@ -132,7 +127,7 @@ async fn async_main() -> Result<()> {
         .with_channels(0);
 
     media_engine.register_codec(
-        rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters::default()
+        webrtc::rtp_transceiver::RTCRtpCodecParameters::default()
             .with_rtp_codec(video_codec.clone())
             .with_payload_type(96),
         RtpCodecKind::Video,

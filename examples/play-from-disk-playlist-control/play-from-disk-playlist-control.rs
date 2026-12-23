@@ -3,23 +3,6 @@ use clap::Parser;
 use env_logger::Target;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Method, Request, Response, Server, StatusCode};
-use rtc::media::Sample;
-use rtc::media::io::ogg_reader::{
-    OggHeader, OggHeaderType, OggReader, OpusTags, parse_opus_head, parse_opus_tags,
-};
-use rtc::media_stream::MediaStreamTrack;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::{MIME_TYPE_OPUS, MediaEngine};
-use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
-use rtc::peer_connection::sdp::RTCSessionDescription;
-use rtc::peer_connection::state::RTCSignalingState;
-use rtc::peer_connection::transport::RTCDtlsRole;
-use rtc::rtp_transceiver::PayloadType;
-use rtc::rtp_transceiver::rtp_sender::RTCRtpCodecParameters;
-use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
-};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -32,14 +15,21 @@ use std::time::Duration;
 use std::time::Instant;
 use std::{fs::OpenOptions, io::Write};
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
-use webrtc::media_stream::Track;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::{MediaStreamTrack, Sample, Track};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    MIME_TYPE_OPUS, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCDtlsRole, RTCIceGatheringState, RTCPeerConnectionState,
+    RTCSessionDescription, RTCSignalingState, SettingEngineBuilder, register_default_interceptors,
 };
-use webrtc::rtp_transceiver::RtpSender;
+use webrtc::rtc::media::io::ogg_reader::{
+    OggHeader, OggHeaderType, OggReader, OpusTags, parse_opus_head, parse_opus_tags,
+};
+use webrtc::rtp_transceiver::{
+    PayloadType, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+    RTCRtpEncodingParameters, RtpCodecKind, RtpSender,
+};
 use webrtc::runtime::{Notify, Runtime, Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -487,7 +477,7 @@ async fn handle_whep_connection(
         .with_payload_type(111);
     media_engine.register_codec(opus_codec.clone(), RtpCodecKind::Audio)?;
     let registry =
-        register_default_interceptors(rtc::interceptor::Registry::new(), &mut media_engine)?;
+        register_default_interceptors(webrtc::peer_connection::Registry::new(), &mut media_engine)?;
 
     let config = RTCConfigurationBuilder::new().build();
 

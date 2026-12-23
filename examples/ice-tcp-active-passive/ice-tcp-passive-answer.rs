@@ -14,16 +14,11 @@ use clap::Parser;
 use futures::FutureExt;
 use hyper::service::{make_service_fn, service_fn};
 use hyper::{Body, Client, Method, Request, Response, Server, StatusCode};
-use rtc::interceptor::Registry;
-use rtc::peer_connection::configuration::RTCConfigurationBuilder;
-use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
-use rtc::peer_connection::configuration::media_engine::MediaEngine;
-use rtc::peer_connection::state::RTCPeerConnectionState;
-use rtc::peer_connection::transport::RTCDtlsRole;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCPeerConnectionIceEvent,
-    SettingEngineBuilder,
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCDtlsRole, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    Registry, SettingEngineBuilder, register_default_interceptors,
 };
 use webrtc::runtime::channel;
 
@@ -264,8 +259,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
         .with_answering_dtls_role(RTCDtlsRole::Client)
         .with_network_types(vec![
-            rtc::ice::network_type::NetworkType::Tcp4,
-            rtc::ice::network_type::NetworkType::Tcp6,
+            webrtc::peer_connection::NetworkType::Tcp4,
+            webrtc::peer_connection::NetworkType::Tcp6,
         ])
         .build();
 

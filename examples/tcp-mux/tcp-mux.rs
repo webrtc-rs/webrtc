@@ -8,10 +8,9 @@
 
 use anyhow::Result;
 use clap::Parser;
-use rtc::ice::network_type::NetworkType;
 use std::net::TcpListener;
-use webrtc::peer_connection::SettingEngineBuilder;
 use webrtc::peer_connection::transport::tcp_mux::{TcpMux, TcpMuxDefault};
+use webrtc::peer_connection::{NetworkType, SettingEngineBuilder};
 
 #[path = "../common/mod.rs"]
 mod common;

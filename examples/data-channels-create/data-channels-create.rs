@@ -8,11 +8,9 @@ use std::{fs, io::Write, str::FromStr};
 use webrtc::data_channel::DataChannelEvent;
 use webrtc::error::Result;
 use webrtc::peer_connection::{
-    MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer,
-    RTCPeerConnectionState, RTCSessionDescription, Registry, register_default_interceptors,
-};
-use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, SettingEngineBuilder,
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, SettingEngineBuilder, register_default_interceptors,
 };
 use webrtc::runtime::{Sender, channel};
 
@@ -177,7 +175,7 @@ async fn async_main() -> anyhow::Result<()> {
 
                             futures::select! {
                                     _ = timeout.fuse() =>{
-                                        let message = rtc::shared::util::math_rand_alpha(15);
+                                        let message = webrtc::rtc::shared::util::math_rand_alpha(15);
                                         println!("Sending '{message}'");
                                         result = data_channel.send_text(message.as_str()).await;
                                     }
