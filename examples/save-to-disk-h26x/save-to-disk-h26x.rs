@@ -13,6 +13,7 @@ use webrtc::peer_connection::{
     RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
     SettingEngineBuilder, register_default_interceptors,
 };
+use webrtc::rtc::media::io::H26xCodec;
 use webrtc::rtc::media::io::Writer;
 use webrtc::rtc::media::io::h26x_writer::H26xWriter;
 use webrtc::rtc::media::io::ogg_writer::OggWriter;
@@ -224,9 +225,14 @@ async fn async_main() -> Result<()> {
     }
 
     // Create file writers up front
+    let h26x_codec = if is_hevc {
+        H26xCodec::H265
+    } else {
+        H26xCodec::H264
+    };
     let video_writer: Arc<std::sync::Mutex<Option<H26xWriter<File>>>> =
         Arc::new(std::sync::Mutex::new(if let Some(ref path) = cli.video {
-            Some(H26xWriter::new(File::create(path)?, is_hevc))
+            Some(H26xWriter::new(File::create(path)?, h26x_codec))
         } else {
             None
         }));
