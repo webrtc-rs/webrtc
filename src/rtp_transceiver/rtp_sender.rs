@@ -56,8 +56,8 @@ impl RtpSender for RtpSenderImpl {
         self.id
     }
 
-    fn track(&self) -> &Arc<dyn TrackLocal> {
-        &self.track
+    async fn track(&self) -> Arc<dyn TrackLocal> {
+        Arc::clone(&self.track)
     }
 
     async fn get_capabilities(&self, kind: RtpCodecKind) -> Result<Option<RTCRtpCapabilities>> {

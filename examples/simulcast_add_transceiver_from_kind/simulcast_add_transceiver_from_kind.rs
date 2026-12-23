@@ -306,10 +306,7 @@ async fn async_main() -> Result<()> {
         let mut output_tracks = output_tracks.lock().await;
         output_tracks.insert(
             rid.to_owned(),
-            (
-                Arc::clone(&transceiver.sender().await?.unwrap().track()),
-                ssrc,
-            ),
+            (transceiver.sender().await?.unwrap().track().await, ssrc),
         );
     }
 

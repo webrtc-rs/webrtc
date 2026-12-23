@@ -359,7 +359,7 @@ fn replace_track_binds_the_new_track() {
 
         // The sender still reports the track it was created with.
         let created_with = Arc::clone(&camera) as Arc<dyn TrackLocal>;
-        assert!(Arc::ptr_eq(sender.track(), &created_with));
+        assert!(Arc::ptr_eq(&sender.track().await, &created_with));
 
         // A track on another SSRC cannot be sent without renegotiation, and changes nothing.
         let other = video_track("other", VIDEO_SSRC + 1);

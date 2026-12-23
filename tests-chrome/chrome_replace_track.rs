@@ -343,7 +343,7 @@ async fn run(case: &str, mode: Mode) -> Result<()> {
         );
         let created_with = camera.clone() as Arc<dyn TrackLocal>;
         ensure!(
-            Arc::ptr_eq(sender.track(), &created_with),
+            Arc::ptr_eq(&sender.track().await, &created_with),
             "track() no longer returns the track the sender was created with"
         );
 
