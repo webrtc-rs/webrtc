@@ -46,6 +46,23 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Allowing DTLS 1.3
+//!
+//! The default is DTLS 1.2. With this, the connection uses DTLS 1.3 (RFC 9147) if the peer has it
+//! too:
+//!
+//! ```
+//! use webrtc::peer_connection::{DtlsVersion, SettingEngineBuilder};
+//!
+//! let setting_engine = SettingEngineBuilder::new()
+//!     .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_3)
+//!     .build();
+//! ```
+//!
+//! Pass it to [`PeerConnectionBuilder::with_setting_engine`]. See the
+//! [crate documentation](crate#dtls-13) for the key exchange, and for how to tell which version a
+//! connection uses.
 
 pub(crate) mod driver;
 pub mod transport;
@@ -96,11 +113,16 @@ pub use rtc::interceptor::Registry;
 // private dependency of this crate: without these, calling `set_dtls_cipher_suites` or
 // `set_srtp_protection_profiles` would force an application to add a second, version-locked
 // dependency just to name the enum it passes in.
+//
+// `SettingEngineBuilder::with_dtls_version_range` takes a `DtlsVersion`, and
+// `with_dtls_named_curves` takes a `NamedCurve`.
 /// The crypto provider API, re-exported for the same reason: `SettingEngine::set_crypto_provider`
 /// takes an `Arc<dyn RTCCryptoProvider>`, and an application implementing its own provider needs
 /// the traits too.
 pub use rtc::crypto;
 pub use rtc::dtls::cipher_suite::CipherSuiteId;
+pub use rtc::dtls::config::DtlsVersion;
+pub use rtc::dtls::curve::named_curve::NamedCurve;
 pub use rtc::dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use rtc::media_stream::MediaStreamTrackId;
 pub use rtc::peer_connection::{

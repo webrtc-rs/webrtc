@@ -329,6 +329,9 @@ pub trait SctpTransport: crate::sealed::Sealed + Send + Sync + 'static {
 ///
 /// Obtained from [`SctpTransport::transport`], or from a sender's or receiver's `transport()`.
 ///
+/// It uses DTLS 1.2 (RFC 6347), or DTLS 1.3 (RFC 9147) if the application and the peer allow it. See
+/// the [crate documentation](crate#dtls-13).
+///
 /// # Specification
 ///
 /// * [W3C](https://www.w3.org/TR/webrtc/#dom-rtcdtlstransport)
@@ -343,6 +346,10 @@ pub trait DtlsTransport: crate::sealed::Sealed + Send + Sync + 'static {
     fn ice_transport(&self) -> Arc<dyn IceTransport>;
 
     /// The current state of the DTLS connection.
+    ///
+    /// It is `Failed` if the handshake timed out or a peer refused the other, for example because
+    /// they have no DTLS version in common or because of a certificate that does not match its
+    /// fingerprint. The peer connection is then `Failed` as well.
     async fn state(&self) -> Result<RTCDtlsTransportState>;
 
     /// The peer's certificate chain, DER-encoded — the analogue of the browser's
