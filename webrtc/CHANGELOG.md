@@ -9,7 +9,7 @@
 * Deliver data channel messages that were already received when `close()` is called locally; the read loop's close branch raced the read and dropped them about half the time [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Keep data channels working when the peer omits `use_srtp` or no SRTP profile matches. Media I/O fails with `ErrNoSRTPProtectionProfile`. Data-only peers can disable SRTP negotiation with `SettingEngine::disable_srtp` [#1035](https://github.com/webrtc-rs/webrtc/pull/1035)
 * A connection for media only fails again when no SRTP profile is negotiated, instead of being reported as connected. `SettingEngine::disable_srtp` has no effect on a connection that starts with media (RFC 8827 section 6.5), and a media packet that arrives while the SRTP endpoints are closed no longer stops the connection [#1062](https://github.com/webrtc-rs/webrtc/pull/1062)
-* Allow the DTLS client to open its first data channel on stream zero. Report the stream ID in `on_data_channel` and keep accepting channels after rejecting one [#NNNN](https://github.com/webrtc-rs/webrtc/pull/NNNN)
+* Allow the DTLS client to open its first data channel on stream zero. Report the stream ID in `on_data_channel` and keep accepting channels after rejecting one [#1036](https://github.com/webrtc-rs/webrtc/pull/1036)
 
 ## v0.7.0
 
