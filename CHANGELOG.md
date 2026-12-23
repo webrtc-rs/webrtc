@@ -97,6 +97,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and so on, or set the public fields. A `with_` method takes the inner value of an `Option`. In
   this crate, `TokioRuntime` and `SmolRuntime` are built with `default()`, and a `match` on
   `TrySendError`, `TryRecvError` or `BroadcastRecvError` needs a `_` arm.
+- **BREAKING:** an interceptor of an application is placed next to a named `Slot`, with
+  `Slot::app_side(distance)` or `Slot::wire_side(distance)`, and no longer at a number. For example,
+  `Slot::from(14_000)` is now `Slot::App.wire_side(1)`. Building a peer connection fails if
+  two interceptors are the wrong way round for what they do.
+- Lost packets are requested as soon as they are missed, again after about one round-trip time, and at
+  most 100 times ([rtc#444](https://github.com/webrtc-rs/rtc/issues/444)).
 - A received RTP packet with the padding bit set and a padding count of 0 is dropped, as RFC 3550
   section 5.1 does not allow it ([rtc#327](https://github.com/webrtc-rs/rtc/issues/327)).
 - `rtc` is on `sansio` 2.0, whose `Protocol::close` takes the time
@@ -160,6 +166,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Packets that RTX has recovered are no longer requested again
+  ([rtc#436](https://github.com/webrtc-rs/rtc/issues/436)).
+- FlexFEC works together with TWCC: packets are rebuilt with the right payload, repair packets are
+  reported as received, and rebuilt ones as lost ([rtc#437](https://github.com/webrtc-rs/rtc/issues/437),
+  [rtc#438](https://github.com/webrtc-rs/rtc/issues/438)).
+- With congestion control, random loss below 10 % no longer brings the target rate down to the
+  minimum, and audio does not wait behind video
+  ([rtc#439](https://github.com/webrtc-rs/rtc/issues/439),
+  [rtc#440](https://github.com/webrtc-rs/rtc/issues/440)).
 - A transceiver added after a remote offer was applied, and its sender, keep working when that offer
   is rolled back.
 - `PeerConnection::get_transceivers`, `get_senders` and `get_receivers` return what they list in the

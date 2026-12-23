@@ -161,7 +161,7 @@ async fn delivering_peer() -> Result<Peer> {
     let mut media = MediaEngine::default();
     media.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media)?
-        .with(Slot::from(14_000), DeliverAllRtcp::default());
+        .with(Slot::App.wire_side(1), DeliverAllRtcp::default());
     Peer::with(media, registry).await
 }
 
