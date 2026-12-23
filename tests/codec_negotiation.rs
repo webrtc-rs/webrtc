@@ -56,12 +56,10 @@ fn encoding(
     ssrc: u32,
     rid: Option<&str>,
 ) -> RTCRtpEncodingParameters {
+    let mut coding = RTCRtpCodingParameters::default().with_ssrc(ssrc);
+    coding.rid = rid.map(str::to_owned);
     RTCRtpEncodingParameters::default()
-        .with_rtp_coding_parameters(
-            RTCRtpCodingParameters::default()
-                .with_rid(rid.unwrap_or_default().to_string())
-                .with_ssrc(ssrc),
-        )
+        .with_rtp_coding_parameters(coding)
         .with_codec(codec.rtp_codec.clone())
 }
 
