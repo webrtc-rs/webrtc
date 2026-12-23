@@ -345,14 +345,16 @@ fn test_a_wrong_password_is_rejected_inside_the_tls_session() {
 /// local candidate in its report, of which there is at least one, is a relay reached over TLS.
 async fn assert_selected_local_relay_is_tls(offerer: &impl PeerConnection) {
     let report = offerer.get_stats(Instant::now(), StatsSelector::None).await;
-    let pair_id = &report
+    let pair_id = report
         .transport()
         .expect("transport stats")
-        .selected_candidate_pair_id;
+        .selected_candidate_pair_id
+        .as_deref()
+        .expect("selected candidate pair");
     let Some(RTCStatsReportEntry::IceCandidatePair(pair)) = report.get(pair_id) else {
         panic!("no selected candidate pair {pair_id:?}");
     };
-    assert!(pair.nominated, "{pair:?}");
+    assert_eq!(pair.nominated, Some(true), "{pair:?}");
     assert_eq!(pair.state, RTCStatsIceCandidatePairState::Succeeded);
     let locals: Vec<_> = report
         .iter()
@@ -370,7 +372,7 @@ async fn assert_selected_local_relay_is_tls(offerer: &impl PeerConnection) {
         );
         assert_eq!(
             local.relay_protocol,
-            RTCIceServerTransportProtocol::Tls,
+            Some(RTCIceServerTransportProtocol::Tls),
             "{local:?}"
         );
     }

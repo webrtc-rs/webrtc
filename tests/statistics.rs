@@ -183,7 +183,7 @@ fn test_peer_connection_statistics() {
         let pc_stats = offerer_stats
             .peer_connection()
             .expect("PeerConnection stats missing");
-        assert_eq!(pc_stats.data_channels_opened, 1);
+        assert_eq!(pc_stats.data_channels_opened, Some(1));
 
         // Verify DataChannel stats
         let dc_stats_list: Vec<_> = offerer_stats.data_channels().collect();
@@ -193,13 +193,16 @@ fn test_peer_connection_statistics() {
             "Expected 1 data channel stats entry"
         );
         let dc_stats = dc_stats_list[0];
-        assert_eq!(dc_stats.label, "stats-dc");
-        assert!(dc_stats.messages_sent > 0, "Expected messages_sent > 0");
+        assert_eq!(dc_stats.label.as_deref(), Some("stats-dc"));
+        assert!(
+            dc_stats.messages_sent > Some(0),
+            "Expected messages_sent > 0"
+        );
 
         // Verify Transport stats
         let transport_stats = offerer_stats.transport().expect("Transport stats missing");
         assert!(
-            transport_stats.bytes_sent > 0,
+            transport_stats.bytes_sent > Some(0),
             "Expected transport bytes_sent > 0"
         );
 
@@ -218,7 +221,7 @@ fn test_peer_connection_statistics() {
         let ans_pc_stats = answerer_stats
             .peer_connection()
             .expect("Answerer PeerConnection stats missing");
-        assert_eq!(ans_pc_stats.data_channels_opened, 1);
+        assert_eq!(ans_pc_stats.data_channels_opened, Some(1));
 
         // Close peer connections
         offerer.close().await.unwrap();
