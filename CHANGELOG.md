@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **DTLS 1.3 (RFC 9147) with the post-quantum key exchange X25519MLKEM768**
+  ([webrtc#801](https://github.com/webrtc-rs/webrtc/issues/801)), without resumption and 0-RTT. The
+  default is still DTLS 1.2. `SettingEngineBuilder::with_dtls_version_range` allows DTLS 1.3, alone or
+  together with DTLS 1.2, and `with_dtls_named_curves` sets the groups of the key exchange. The types
+  they take are re-exported as `webrtc::peer_connection::DtlsVersion` and `NamedCurve`. `tls_version`
+  of the transport statistics tells the version: `FEFD` is DTLS 1.2, and `FEFC` is DTLS 1.3.
+- Every example has a `--dtls` argument with the versions of DTLS to allow: `dtls12` (the default),
+  `dtls13` or `both`.
 - `TrackLocalStaticSample::write_samples` and `SampleWriter::write_samples` write samples that are
   ready together. If the codec's payload format allows it, a packet carries several of them
   ([rtc#323](https://github.com/webrtc-rs/rtc/issues/323)).
@@ -166,6 +174,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connection whose DTLS handshake times out, or whose certificate a peer refuses, goes to `Failed`,
+  and its data channels get `OnError` and then `OnClose`. The application was not told before, and a
+  timeout ended the driver of the connection.
 - Packets that RTX has recovered are no longer requested again
   ([rtc#436](https://github.com/webrtc-rs/rtc/issues/436)).
 - FlexFEC works together with TWCC: packets are rebuilt with the right payload, repair packets are
