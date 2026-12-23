@@ -52,7 +52,7 @@
 //! | [`runtime`] | The [`Runtime`](crate::runtime::Runtime) trait, for supplying your own executor |
 //! | [`error`] | [`Error`](crate::error::Error) and [`Result`](crate::error::Result), re-exported so you never import from `rtc-shared` directly |
 //!
-//! Beyond the Quick Start below, the repository ships [39 runnable
+//! Beyond the Quick Start below, the repository ships [41 runnable
 //! examples](https://github.com/webrtc-rs/webrtc/tree/master/examples) covering data
 //! channels, media playback and recording, simulcast, ICE restart, and insertable streams.
 //!
@@ -105,6 +105,40 @@
 //! # #[cfg(not(feature = "runtime-tokio"))]
 //! # fn main() {}
 //! ```
+//!
+//! ## DTLS 1.3
+//!
+//! The default is DTLS 1.2 (RFC 6347). An application allows DTLS 1.3 (RFC 9147) with the setting
+//! engine. If both are allowed, a connection uses DTLS 1.3 if the peer has it, as current versions of
+//! Chrome do, and DTLS 1.2 otherwise. It works with each crypto provider and needs no Cargo feature:
+//!
+//! ```
+//! use webrtc::peer_connection::{DtlsVersion, NamedCurve, SettingEngineBuilder};
+//!
+//! let setting_engine = SettingEngineBuilder::new()
+//!     .with_dtls_version_range(DtlsVersion::V1_2, DtlsVersion::V1_3)
+//!     // Optional: prefer the post-quantum key exchange.
+//!     .with_dtls_named_curves(vec![
+//!         NamedCurve::X25519MlKem768,
+//!         NamedCurve::X25519,
+//!         NamedCurve::P256,
+//!     ])
+//!     .build();
+//! ```
+//!
+//! Pass it to
+//! [`PeerConnectionBuilder::with_setting_engine`](crate::peer_connection::PeerConnectionBuilder::with_setting_engine).
+//!
+//! `X25519MlKem768` is a post-quantum key exchange, a hybrid of X25519 and ML-KEM-768. It protects
+//! traffic recorded today from quantum computers of the future, and only DTLS 1.3 has it. Without
+//! `with_dtls_named_curves` it is used if the peer has sent a key for it. Certificates and
+//! signatures are not post-quantum. Resumption and 0-RTT are not supported.
+//!
+//! `tls_version` of the transport in
+//! [`get_stats`](crate::peer_connection::PeerConnection::get_stats) tells which version a connection
+//! uses: `FEFD` is DTLS 1.2, and `FEFC` is DTLS 1.3. Peers without a version in common do not
+//! connect: the connection goes to
+//! [`Failed`](crate::peer_connection::RTCPeerConnectionState::Failed).
 //!
 //! ## TURN over TLS
 //!

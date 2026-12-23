@@ -23,6 +23,9 @@ struct Cli {
     log_level: String,
     #[arg(short, long, default_value_t = format!(""))]
     output_log_file: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 fn main() -> Result<()> {
@@ -35,6 +38,7 @@ async fn async_main() -> Result<()> {
         debug: cli.debug,
         log_level: cli.log_level,
         output_log_file: cli.output_log_file,
+        dtls: cli.dtls,
     };
     init_logging(&shared)?;
     run_example(

@@ -57,6 +57,9 @@ struct Cli {
     port: u16,
     #[arg(short, long)]
     query_only: bool,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 #[derive(Clone)]
@@ -184,6 +187,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
     let builder = SettingEngineBuilder::new()
+        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
         .with_answering_dtls_role(if cli.client {
             RTCDtlsRole::Client
         } else {

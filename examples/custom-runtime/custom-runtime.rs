@@ -23,15 +23,17 @@
 //! connection on the custom runtime, prints its base64 answer, and echoes every data channel
 //! message back until the remote peer closes the connection. The connection needs a crypto
 //! provider, so this mode needs one of the `crypto-*` features (the default build has one).
+//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, DTLS 1.2 by default.
 
 mod my_runtime;
 
+use clap::Parser;
 use std::sync::Arc;
 use std::time::Duration;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, RTCSessionDescription,
+    RTCPeerConnectionState, RTCSessionDescription, SettingEngineBuilder,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -89,10 +91,15 @@ impl PeerConnectionEventHandler for EchoHandler {
 }
 
 /// Answer the offer on stdin with a peer connection on `runtime`, and run until it ends.
-async fn answer(runtime: Arc<dyn Runtime>) -> anyhow::Result<()> {
+async fn answer(runtime: Arc<dyn Runtime>, dtls: signal::DtlsVersions) -> anyhow::Result<()> {
     let (gather_tx, mut gather_rx) = channel::<()>(1);
     let (done_tx, mut done_rx) = channel::<()>(1);
     let pc = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(dtls.min_version(), dtls.max_version())
+                .build(),
+        )
         .with_handler(Arc::new(EchoHandler {
             runtime: runtime.clone(),
             gather_tx,
@@ -123,7 +130,20 @@ async fn answer(runtime: Arc<dyn Runtime>) -> anyhow::Result<()> {
 
 // ── Demonstration ─────────────────────────────────────────────────────────────
 
+#[derive(Parser)]
+#[command(name = "custom-runtime")]
+#[command(about = "A third-party async runtime plugged into webrtc")]
+struct Cli {
+    /// Answer an offer from stdin on the custom runtime.
+    #[arg(long)]
+    answer: bool,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
+}
+
 fn main() {
+    let cli = Cli::parse();
     env_logger::init();
 
     let runtime: Arc<dyn Runtime> = Arc::new(my_runtime::MyRuntime::new());
@@ -199,10 +219,10 @@ fn main() {
          \x20       .await?;\n"
     );
 
-    if std::env::args().any(|arg| arg == "--answer") {
+    if cli.answer {
         let rt = runtime.clone();
         runtime.block_on(Box::pin(async move {
-            if let Err(err) = answer(rt).await {
+            if let Err(err) = answer(rt, cli.dtls).await {
                 eprintln!("answer failed: {err}");
                 std::process::exit(1);
             }

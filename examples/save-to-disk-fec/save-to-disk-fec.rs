@@ -53,7 +53,7 @@ use std::{fs, fs::OpenOptions, io::Write as IoWrite, str::FromStr};
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState,
+    RTCPeerConnectionState, SettingEngineBuilder,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -90,6 +90,9 @@ struct Cli {
     output_log_file: String,
     #[arg(short, long, default_value = "output.ivf")]
     video: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 // ── Recovery counter ──────────────────────────────────────────────────────────
@@ -420,6 +423,11 @@ async fn async_main() -> Result<()> {
     let runtime = runtime();
 
     let peer_connection = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
+                .build(),
+        )
         .with_configuration(config)
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)

@@ -45,6 +45,9 @@ static INDEX_HTML: &str = "examples/ice-tcp/index.html";
 struct Cli {
     #[arg(short, long)]
     debug: bool,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 /// State shared between the HTTP signaling handler and the PeerConnection event handler.
@@ -245,7 +248,7 @@ fn main() -> Result<()> {
     block_on(async_main(cli))
 }
 
-async fn async_main(_cli: Cli) -> Result<()> {
+async fn async_main(cli: Cli) -> Result<()> {
     let (ctrlc_tx, mut ctrlc_rx) = channel::<()>(1);
     ctrlc::set_handler(move || {
         let _ = ctrlc_tx.try_send(());
@@ -260,6 +263,7 @@ async fn async_main(_cli: Cli) -> Result<()> {
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
 
     let setting_engine = SettingEngineBuilder::new()
+        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
         .with_answering_dtls_role(RTCDtlsRole::Client)
         .build();
 

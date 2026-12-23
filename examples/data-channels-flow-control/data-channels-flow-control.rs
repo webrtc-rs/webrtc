@@ -24,7 +24,9 @@ use webrtc::peer_connection::{
     MediaEngine, RTCConfigurationBuilder, RTCIceGatheringState, RTCPeerConnectionState,
     RTCSessionDescription, Registry, register_default_interceptors,
 };
-use webrtc::peer_connection::{PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler};
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, SettingEngineBuilder,
+};
 use webrtc::runtime::{Receiver, Runtime, Sender, channel};
 
 #[path = "../common/mod.rs"]
@@ -194,6 +196,9 @@ struct Cli {
     /// this process by default.
     #[arg(long, value_parser = ["requester", "responder"])]
     role: Option<String>,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -228,7 +233,7 @@ fn main() -> anyhow::Result<()> {
             .init();
     }
 
-    block_on(async_main(cli.role))
+    block_on(async_main(cli.role, cli.dtls))
 }
 
 /// Print a local description as one base64 line.
@@ -243,7 +248,7 @@ fn read_description() -> anyhow::Result<RTCSessionDescription> {
     Ok(serde_json::from_str(&signal::decode(&line)?)?)
 }
 
-async fn async_main(role: Option<String>) -> anyhow::Result<()> {
+async fn async_main(role: Option<String>, dtls: signal::DtlsVersions) -> anyhow::Result<()> {
     let (done_tx, done_rx) = channel::<()>(1);
     let (ctrlc_tx, ctrlc_rx) = channel::<()>(1);
     ctrlc::set_handler(move || {
@@ -275,6 +280,7 @@ async fn async_main(role: Option<String>) -> anyhow::Result<()> {
             done_tx.clone(),
             udp_addrs,
             dedicated_reactor_pool_size,
+            dtls,
         )
         .await?;
         responder
@@ -299,6 +305,11 @@ async fn async_main(role: Option<String>) -> anyhow::Result<()> {
     let req_registry = register_default_interceptors(Registry::new(), &mut req_media)?;
 
     let requester = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(dtls.min_version(), dtls.max_version())
+                .build(),
+        )
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(req_media)
         .with_interceptor_registry(req_registry)
@@ -419,6 +430,7 @@ async fn async_main(role: Option<String>) -> anyhow::Result<()> {
         done_tx.clone(),
         udp_addrs,
         dedicated_reactor_pool_size,
+        dtls,
     )
     .await?;
 
@@ -445,12 +457,18 @@ async fn build_responder(
     done_tx: Sender<()>,
     udp_addrs: Vec<String>,
     dedicated_reactor_pool_size: usize,
+    dtls: signal::DtlsVersions,
 ) -> anyhow::Result<impl PeerConnection> {
     let mut resp_media = MediaEngine::default();
     resp_media.register_default_codecs()?;
     let resp_registry = register_default_interceptors(Registry::new(), &mut resp_media)?;
 
     Ok(PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(dtls.min_version(), dtls.max_version())
+                .build(),
+        )
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(resp_media)
         .with_interceptor_registry(resp_registry)

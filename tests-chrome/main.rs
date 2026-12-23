@@ -8,6 +8,7 @@ mod cdp;
 #[path = "../rtc/tests-chrome/chrome_bin.rs"]
 mod chrome_bin;
 mod peer;
+mod process;
 
 /// Declare a browser-driven case with its own deadline.
 macro_rules! chrome_test {
@@ -25,6 +26,7 @@ macro_rules! chrome_test {
 }
 
 mod chrome_data_channels;
+mod chrome_dtls_versions;
 mod chrome_ice_restart;
 mod chrome_media;
 mod chrome_replace_track;

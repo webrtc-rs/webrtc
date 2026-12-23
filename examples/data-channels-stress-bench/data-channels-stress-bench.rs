@@ -26,6 +26,8 @@
 //!   the responder reads an offer and prints an answer. A requester runs until the
 //!   remote peer closes every channel.
 //!
+//! `--dtls dtls12|dtls13|both` sets the versions of DTLS to allow, DTLS 1.2 by default.
+//!
 //! ## A/B'ing the send-buffer limit
 //! `STRESS_SEND_BUFFER_LIMIT` sets the per-channel send-buffer limit in bytes (`0` or
 //! unset = unbounded, the library default). The SAME binary serves as both arms — only
@@ -41,6 +43,7 @@
 //! it further. See the PR description for the measured numbers.)
 
 use bytes::BytesMut;
+use clap::Parser;
 use futures::FutureExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -52,6 +55,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCSessionDescription,
+    SettingEngineBuilder,
 };
 use webrtc::runtime::{Runtime, Sender, channel};
 
@@ -197,6 +201,7 @@ fn read_description() -> anyhow::Result<RTCSessionDescription> {
 struct Bench {
     runtime: Arc<dyn Runtime>,
     dedicated: bool,
+    dtls: signal::DtlsVersions,
     /// Loopback for in-process pairs; every interface when the other side is remote.
     udp_addr: &'static str,
     target: usize,
@@ -216,6 +221,11 @@ async fn build_pc(
     let dedicated_reactor_pool_size = if bench.dedicated { 1 } else { 0 };
 
     let mut builder = PeerConnectionBuilder::new()
+        .with_setting_engine(
+            SettingEngineBuilder::new()
+                .with_dtls_version_range(bench.dtls.min_version(), bench.dtls.max_version())
+                .build(),
+        )
         .with_configuration(RTCConfigurationBuilder::new().build())
         .with_media_engine(media)
         .with_interceptor_registry(registry)
@@ -405,11 +415,22 @@ async fn run_pair(
     })
 }
 
-fn main() -> anyhow::Result<()> {
-    block_on(async_main())
+#[derive(Parser)]
+#[command(name = "data-channels-stress-bench")]
+#[command(
+    about = "A multi-pair data channel stress bench, configured by STRESS_* environment variables"
+)]
+struct Cli {
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
-async fn async_main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    block_on(async_main(Cli::parse()))
+}
+
+async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let pairs = env_usize("STRESS_PAIRS", 10);
     let mb_per_pair = env_usize("STRESS_MB_PER_PAIR", 64);
     let dedicated = std::env::var("STRESS_DEDICATED_REACTOR")
@@ -425,6 +446,7 @@ async fn async_main() -> anyhow::Result<()> {
     let bench = Bench {
         runtime: runtime(),
         dedicated,
+        dtls: cli.dtls,
         udp_addr: if role == Role::Both {
             "127.0.0.1:0"
         } else {

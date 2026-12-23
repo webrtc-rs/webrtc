@@ -55,6 +55,9 @@ struct Cli {
     port: u16,
     #[arg(short, long, default_value_t = format!("output.ivf"))]
     video: String,
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
 }
 
 #[derive(Clone)]
@@ -199,6 +202,7 @@ async fn async_main() -> Result<()> {
     )?)));
 
     let setting_engine = SettingEngineBuilder::new()
+        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
         .with_answering_dtls_role(if cli.client {
             RTCDtlsRole::Client
         } else {

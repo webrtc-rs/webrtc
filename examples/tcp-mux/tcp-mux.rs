@@ -7,6 +7,7 @@
 //! use outbound connections. ICE candidates are restricted to IPv4 TCP.
 
 use anyhow::Result;
+use clap::Parser;
 use rtc::ice::network_type::NetworkType;
 use std::net::TcpListener;
 use webrtc::peer_connection::SettingEngineBuilder;
@@ -21,7 +22,17 @@ const DEMO_HTML: &str = include_str!("demo.html");
 const GREETING: &str = "Hello from the shared TCP port!";
 const MUX_TCP_PORT: u16 = 9002;
 
+#[derive(Parser)]
+#[command(name = "tcp-mux")]
+#[command(about = "Many data channel sessions over one TCP port")]
+struct Cli {
+    /// The versions of DTLS to allow.
+    #[arg(long, value_enum, default_value_t)]
+    dtls: signal::DtlsVersions,
+}
+
 fn main() -> Result<()> {
+    let cli = Cli::parse();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     common::block_on(async {
         // Bind once, outside the per-offer builder.
@@ -34,6 +45,7 @@ fn main() -> Result<()> {
                 .with_setting_engine(
                     SettingEngineBuilder::new()
                         .with_network_types(vec![NetworkType::Tcp4])
+                        .with_dtls_version_range(cli.dtls.min_version(), cli.dtls.max_version())
                         .build(),
                 )
                 .with_tcp_mux(mux.clone())

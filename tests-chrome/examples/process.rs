@@ -15,6 +15,22 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+/// The value of `--dtls` for the examples in this run, or `None` for their default.
+pub fn dtls_mode() -> Option<String> {
+    std::env::var("CHROME_EXAMPLES_DTLS")
+        .ok()
+        .filter(|mode| !mode.is_empty())
+}
+
+/// What Chrome has to report as `tlsVersion` in this run. It supports DTLS 1.3, so an example that
+/// allows both versions gets that one. The Chrome driver of rtc calls this.
+pub fn expected_tls_version() -> &'static str {
+    match dtls_mode().as_deref() {
+        None | Some("dtls12") => "FEFD",
+        Some(_) => "FEFC",
+    }
+}
+
 static BUILT: OnceLock<tokio::sync::Mutex<HashMap<String, PathBuf>>> = OnceLock::new();
 
 /// Build the named example target once per test process and return the path
@@ -113,6 +129,12 @@ impl Example {
 
     async fn start(name: &str, args: &[&str], env: &[(&str, &str)], dir: PathBuf) -> Result<Self> {
         let exe = build(name).await?;
+        let mode = dtls_mode();
+        let mut args = args.to_vec();
+        // An example of another package, such as the TURN server, has no DTLS.
+        if let Some(mode) = mode.as_deref().filter(|_| !name.contains('/')) {
+            args.extend(["--dtls", mode]);
+        }
         let shown: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         eprintln!("running {} {name} {}", shown.join(" "), args.join(" "));
         let mut child = Command::new(&exe)
