@@ -30,7 +30,10 @@ From the repository root, use Python 3.11 or newer for the inventory helper. It 
 python3 tests-chrome/examples/inventory.py
 python3 tests-chrome/examples/inventory.py --run E F
 python3 tests-chrome/examples/inventory.py --run A B C D E F
+python3 tests-chrome/examples/inventory.py --run A B C D E F --dtls planned
 ```
+
+`--dtls` takes `dtls12`, `dtls13` and `both`. It runs every selected case once per value, and gives that value to the `--dtls` argument of the examples. `planned` is what CI uses: every case with `dtls12`, and the few that are marked `all_dtls = true` in [coverage.toml](../coverage.toml) with all three values. Without `--dtls`, the cases run with `dtls12`. Chrome supports both versions, so `both` has to give DTLS 1.3. Whenever a peer connection of a page is connected, the suite reads `tlsVersion` from its statistics. A case fails if that is another version, or if a browser case shows none.
 
 Cargo can also run the suite directly. Prebuild on a cold checkout to avoid spending a case's deadline on compilation.
 
@@ -40,6 +43,8 @@ cargo build --manifest-path rtc/Cargo.toml -p rtc-turn --example turn_server_udp
 cargo test -p webrtc --test chrome_examples -- --ignored --nocapture --test-threads=1
 cargo test -p webrtc --test chrome_examples -- --ignored --exact recovery::e01_play_fec_loss --nocapture
 ```
+
+With Cargo, set `CHROME_EXAMPLES_DTLS` to one of the three values, or leave it out for the default of the examples.
 
 Ordinary Cargo runs leave these cases ignored.
 
@@ -99,7 +104,7 @@ Each exact test runs in a separate process. The JSON records both revisions, bro
 
 ### CI
 
-**Integration Tests with Headless Chrome** runs the API cases. Six example jobs run groups A through F with at most four concurrent workers, one serial test stream per runner. Each uploads its report and log even on failure. **Chrome coverage** checks all seven reports at the expected revision and requires every upstream job to succeed. Use this status for branch protection. To audit downloaded reports locally, place `api.json` and `A.json` through `F.json` in one directory and pass it to `--aggregate` at the matching commit.
+**Integration Tests with Headless Chrome** runs the API cases. Six example jobs run groups A through F with `--dtls planned` and at most four concurrent workers, one serial test stream per runner. Each uploads its report and log even on failure. **Chrome coverage** checks all seven reports at the expected revision and requires every upstream job to succeed. Use this status for branch protection. To audit downloaded reports locally, place `api.json` and `A.json` through `F.json` in one directory and pass it to `--aggregate` at the matching commit.
 
 **Extended Chrome coverage** runs on Mondays, version tags and manual dispatch. Run it manually on the release candidate before tagging. Stable and Beta repeat high-risk cases. Network jobs use isolated Ubuntu runners by default. Set the repository variable `CHROME_NETWORK_RUNNER` to a dedicated runner label if needed. Set `CHROME_HEVC_RUNNER` to a trusted runner label with working Chrome H.265 send and receive. Without that assignment the workflow reports missing hardware. Dedicated runners need Python 3.11+, Rust, FFmpeg, Chrome and the network access described above.
 

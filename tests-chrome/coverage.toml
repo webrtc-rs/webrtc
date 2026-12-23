@@ -136,7 +136,7 @@ role = "answerer"
 fixture = "SCTP"
 evidence = "remotely created channel and bidirectional messages"
 cases = [
-    { id = "A02/data_channels_create", test = "data_channels::a02_data_channels_create", capabilities = [] },
+    { id = "A02/data_channels_create", test = "data_channels::a02_data_channels_create", capabilities = [], all_dtls = true },
 ]
 
 [examples.A03]
@@ -478,7 +478,7 @@ fixture = "audio and video markers"
 evidence = "returned media and stream identity"
 cases = [
     { id = "D01/reflect_audio", test = "media_routing::d01_reflect_audio", capabilities = [] },
-    { id = "D01/reflect_av", test = "media_routing::d01_reflect_av", capabilities = [] },
+    { id = "D01/reflect_av", test = "media_routing::d01_reflect_av", capabilities = [], all_dtls = true },
     { id = "D01/reflect_fiddle", test = "media_routing::d01_reflect_fiddle", capabilities = [] },
     { id = "D01/reflect_nothing", test = "media_routing::d01_reflect_nothing", capabilities = [], proof = "negative", evidence = "Reject incompatible input or prevent media delivery" },
     { id = "D01/reflect_video", test = "media_routing::d01_reflect_video", capabilities = [] },
