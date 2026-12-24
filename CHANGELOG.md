@@ -143,6 +143,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RTCRtpContributingSource::audio_level`. An encoding without a codec has `None` instead of an empty
   `RTCRtpCodec`, which is an error now, like an empty RID (RFC 8851 §10). The `with_` methods take
   the same values as before.
+- With the default interceptors, a media section that only sends has no `a=extmap` line for TWCC any more:
+  `configure_twcc_receiver_only` and `configure_twcc_sender_only` register it for one direction.
+- A packet that is forwarded from another connection is sent without the header extensions that are not
+  negotiated for sending, instead of not at all.
 - **BREAKING:** `RTCRtpEncodingParameters::active` is `true` by default, as in W3C webrtc-pc.
 - **BREAKING:** `RTCRtpTransceiverDirection::Stopped`: `RtpTransceiver::direction` returns it from `stop` on,
   and `current_direction` once a negotiation has rejected the media section.
@@ -257,8 +261,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([rtc#436](https://github.com/webrtc-rs/rtc/issues/436)).
 - FlexFEC works together with TWCC: packets are rebuilt with the right payload, repair packets are
   reported as received, and rebuilt ones as lost ([rtc#437](https://github.com/webrtc-rs/rtc/issues/437),
-  [rtc#438](https://github.com/webrtc-rs/rtc/issues/438)). With a TWCC sender in the
-  chain, this needs `FlexFec03SendBuilder::with_twcc_sender`.
+  [rtc#438](https://github.com/webrtc-rs/rtc/issues/438)). An interceptor of your own that adds a
+  header extension belongs on the application side of `Slot::FecEncoder`.
 - With congestion control, random loss below 10 % no longer brings the target rate down to the
   minimum, and audio does not wait behind video
   ([rtc#439](https://github.com/webrtc-rs/rtc/issues/439),
