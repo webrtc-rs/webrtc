@@ -61,8 +61,9 @@ smol = { version = "2.0.2", optional = true }
 
 [dev-dependencies]
 signal = { version = "0.22.0-alpha.2", path = "rtc/examples/signal", package = "rtc-signal" }
-# A certificate authority and a TLS server for the tests of `turns:` URLs. Not published, so without a version.
-tls-test-support = { path = "rtc/rtc-turn/test-support", package = "rtc-turn-test-support" }
+# For the TLS server in the tests of `turns:` URLs, `rtc/rtc-turn/tests/support/tls.rs`.
+rcgen = { version = "0.14.8", default-features = false, features = ["pem", "aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 
 env_logger = "0.11.11"
 chrono = "0.4.45"

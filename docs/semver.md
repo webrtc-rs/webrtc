@@ -114,7 +114,7 @@ new item of `rtc` would become part of this API unseen.
 | `CertificateDer`, `PemObject` | `peer_connection::turn_tls` | Of `rustls-pki-types`, which is at 1.x. `TurnTlsTrust::Roots` takes the first, and the second reads it from PEM. |
 
 The `turn_tls` module re-exports only what `SettingEngineBuilder::with_turn_tls` takes, and what builds it. The
-TLS session, server-name and test-support types of `rtc::turn::tls` are not published through
+TLS session and server-name types of `rtc::turn::tls` are not published through
 `webrtc`, because no `webrtc` API accepts or returns them.
 
 ## Features and the oldest supported Rust

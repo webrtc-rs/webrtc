@@ -1073,14 +1073,14 @@ mod stream_framing_tests {
 #[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 mod tls_stream_tests {
     use super::*;
+    use crate::peer_connection::transport::tls_test_support::{
+        CORRUPT_APPLICATION_DATA_RECORD, TestCa, TestTlsClientState, TestTlsServer,
+    };
     use crate::peer_connection::transport::turn_stream::test_support::{
         MemoryStream, SERVER_NAME, established, trusting,
     };
     use rtc::turn::tls::rustls::AlertDescription;
     use rtc::turn::tls::{HandshakeProgress, TurnTlsHandshake, TurnTlsServerName};
-    use tls_test_support::{
-        CORRUPT_APPLICATION_DATA_RECORD, TestCa, TestTlsClientState, TestTlsServer,
-    };
 
     /// A STUN header with no attributes.
     const STUN: [u8; 20] = [

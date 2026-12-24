@@ -348,12 +348,14 @@ async fn run_handshake(
 #[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 pub(crate) mod test_support {
     use super::*;
+    use crate::peer_connection::transport::tls_test_support::{
+        TestCa, TestTlsClientState, TestTlsServer,
+    };
     use rtc::turn::tls::TurnTlsTrust;
     use std::fmt;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
-    use tls_test_support::{TestCa, TestTlsClientState, TestTlsServer};
 
     /// A client configuration that trusts only `ca`.
     pub(crate) fn trusting(ca: &TestCa) -> TurnTlsConfig {
@@ -564,10 +566,10 @@ mod connect_deadline_tests {
 mod tests {
     use super::test_support::{MemoryStream, SERVER_NAME, trusting};
     use super::*;
+    use crate::peer_connection::transport::tls_test_support::{TestCa, TestTlsClientState};
     use rtc::turn::tls::rustls;
     #[cfg(feature = "runtime-mock")]
     use std::future::Future;
-    use tls_test_support::TestCa;
 
     fn server_name() -> TurnTlsServerName {
         TurnTlsServerName::parse(SERVER_NAME).unwrap()
@@ -648,10 +650,7 @@ mod tests {
             "got {outcome:?}"
         );
         assert!(
-            matches!(
-                stream.client_ended(),
-                Some(tls_test_support::TestTlsClientState::Alerted(_))
-            ),
+            matches!(stream.client_ended(), Some(TestTlsClientState::Alerted(_))),
             "the server must hear why the client gave up: {:?}",
             stream.client_ended()
         );
@@ -673,10 +672,7 @@ mod tests {
             "got {outcome:?}"
         );
         assert!(
-            matches!(
-                stream.client_ended(),
-                Some(tls_test_support::TestTlsClientState::Alerted(_))
-            ),
+            matches!(stream.client_ended(), Some(TestTlsClientState::Alerted(_))),
             "the server must hear why the client gave up: {:?}",
             stream.client_ended()
         );

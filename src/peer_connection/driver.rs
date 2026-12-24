@@ -3475,6 +3475,7 @@ mod tests {
     #[test]
     fn closing_releases_the_allocation_then_closes_its_tls_stream() {
         use crate::peer_connection::new_test_peer_connection;
+        use crate::peer_connection::transport::tls_test_support::{TestCa, TestTlsClientState};
         use crate::peer_connection::transport::turn_relayer::tests::tcp_relayer_with_allocation;
         use crate::peer_connection::transport::turn_stream::TurnStreamSecurity;
         use crate::peer_connection::transport::turn_stream::test_support::{
@@ -3482,7 +3483,6 @@ mod tests {
         };
         use rtc::stun::message::{Getter, METHOD_REFRESH, Message as StunMessage};
         use rtc::turn::proto::lifetime::Lifetime;
-        use tls_test_support::{TestCa, TestTlsClientState};
 
         let runtime = crate::runtime::default_runtime().unwrap();
         runtime.block_on(Box::pin(async {

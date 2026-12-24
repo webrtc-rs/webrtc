@@ -273,8 +273,8 @@ fn test_a_certificate_from_another_ca_is_rejected() {
         return;
     };
     let url = format!("turns:{}?transport=tcp", server.server);
-    let other_ca = tls_test_support::TestCa::generate().certificate();
-    let other_ca = TurnTlsConfig::new(TurnTlsTrust::Roots(vec![other_ca])).unwrap();
+    let other_ca = rcgen::generate_simple_self_signed(vec![]).unwrap().cert;
+    let other_ca = TurnTlsConfig::new(TurnTlsTrust::Roots(vec![other_ca.der().clone()])).unwrap();
     let gathered = block_on(gather_only(
         url.clone(),
         other_ca,

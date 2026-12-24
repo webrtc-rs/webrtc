@@ -53,6 +53,11 @@ use std::net::SocketAddr;
 
 pub(crate) mod stun_gatherer;
 pub(crate) mod tcp_transport;
+/// The certificate authority and the TLS server for the tests of `turns:` URLs.
+#[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
+#[allow(dead_code)]
+#[path = "../../../rtc/rtc-turn/tests/support/tls.rs"]
+pub(crate) mod tls_test_support;
 pub(crate) mod turn_relayer;
 pub(crate) mod turn_stream;
 

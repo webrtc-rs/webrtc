@@ -2635,8 +2635,8 @@ pub(crate) mod tests {
 
     /// A TLS configuration trusting a freshly generated test CA.
     fn test_turn_tls() -> Option<TurnTlsConfig> {
+        use crate::peer_connection::transport::tls_test_support::TestCa;
         use crate::peer_connection::transport::turn_stream::test_support::trusting;
-        use tls_test_support::TestCa;
         Some(trusting(&TestCa::generate()))
     }
 

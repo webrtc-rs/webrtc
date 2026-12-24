@@ -6,6 +6,8 @@
 crypto implementation directly — that is `rtc-crypto`'s job, and duplicating it here would let the
 two layers disagree about which backend is in use.
 
+`rcgen` and `rustls` are allowed as `[dev-dependencies]`: the tests of `turns:` URLs run a TLS server.
+
 Only `[dependencies]`-style sections are inspected. `[features]` entries such as
 `ring = ["rtc/ring"]` are provider-feature *forwarding*, which is exactly the supported pattern,
 so matching on the bare word would report a false failure.
@@ -45,6 +47,9 @@ CRYPTO_IMPLEMENTATIONS = {
     "rustls",
 }
 
+# Allowed for tests only.
+TEST_ONLY = {"rcgen", "rustls"}
+
 DEPENDENCY_SECTION = re.compile(
     r"^\[(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies\]$"
 )
@@ -55,15 +60,17 @@ DEPENDENCY_NAME = re.compile(r"^([A-Za-z0-9_-]+)\s*[.=]")
 def dependencies_of(manifest: Path) -> set[str]:
     names: set[str] = set()
     in_dependencies = False
+    for_tests = False
     for line in manifest.read_text().splitlines():
         stripped = line.strip()
         if SECTION.match(stripped):
             in_dependencies = bool(DEPENDENCY_SECTION.match(stripped))
+            for_tests = stripped.endswith("dev-dependencies]")
             continue
         if not in_dependencies:
             continue
         match = DEPENDENCY_NAME.match(stripped)
-        if match:
+        if match and not (for_tests and match.group(1) in TEST_ONLY):
             names.add(match.group(1))
     return names
 
