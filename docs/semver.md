@@ -116,6 +116,18 @@ The `turn_tls` module re-exports only what `SettingEngineBuilder::with_turn_tls`
 TLS session, server-name and test-support types of `rtc::turn::tls` are not published through
 `webrtc`, because no `webrtc` API accepts or returns them.
 
+## Features and the oldest supported Rust
+
+The Cargo features `runtime-tokio` and `crypto-ring` (both default), `runtime-smol`, `crypto-aws-lc-rs` and
+`turn-tls` are part of the API. A new feature is a minor change. Removing one, or taking one out of the default
+features, is a breaking change. `semver.yml` checks the API with these features, so a new one has to be added there
+by name.
+
+**Not covered** are the features for tests, and all that they add: `runtime-mock` and `turn-tls-test-support`.
+
+`rust-version` in `Cargo.toml` is the oldest Rust that builds the library. The MSRV job in CI builds with it. Tests,
+examples and benchmarks may need a newer one. Raising it is a minor change, never a patch.
+
 ## When adding a new public item
 
 - **New public struct or enum**: mark it `#[non_exhaustive]`. If applications build it, give it a

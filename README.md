@@ -108,12 +108,17 @@ webrtc = "0.22.0-alpha.1"
 | `runtime-mock`     |         | `MockRuntime`, a deterministic virtual-clock runtime for tests (no I/O) |
 | `crypto-ring`      | ✅       | The `ring`-based crypto provider                                        |
 | `crypto-aws-lc-rs` |         | The `aws-lc-rs`-based crypto provider                                   |
+| `turn-tls`         |         | TURN over TLS (`turns:` URLs)                                           |
+
+`runtime-mock` is for tests, and the [stability policy](docs/semver.md) does not cover it. The oldest supported Rust
+version is 1.89.
 
 The runtime features are **additive**: each one only makes a built-in runtime *available*, so enabling several is safe
 and a single process can drive different connections on different runtimes.
 
 The crypto features work the same way. Enabling both compiles both providers, and `ring` stays the default selection —
-so a dependency that turns on `crypto-aws-lc-rs` cannot silently change which one your application runs. Building with
+so a dependency that turns on `crypto-aws-lc-rs` cannot silently change which one your application runs. This holds for
+TURN over TLS too. Building with
 neither compiles no provider, and you supply your own.
 
 **Bringing your own runtime.** The built-ins are not privileged — implement `webrtc::runtime::Runtime` and pass it per

@@ -3,6 +3,8 @@ name = "webrtc"
 version = "0.22.0-alpha.1"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 edition = "2024"
+# The oldest Rust that builds the library, see docs/semver.md. The MSRV job in CI uses this value.
+rust-version = "1.89"
 license = "MIT/Apache-2.0"
 homepage = "https://webrtc.rs"
 documentation = "https://docs.rs/webrtc"
@@ -20,7 +22,7 @@ runtime-tokio = ["dep:tokio"]
 runtime-smol = ["dep:smol"]
 # Deterministic virtual-clock runtime (`MockRuntime`). Test-only: it implements the same
 # `Runtime` trait as the two above, but drives timers from a manually advanced clock and
-# does not perform I/O.
+# does not perform I/O. Not covered by the stability policy in docs/semver.md.
 runtime-mock = []
 # Crypto provider features forward to `rtc` and are additive, matching the core semantics:
 # enabling both compiles both built-in providers and `ring` remains the default selection.
@@ -31,6 +33,7 @@ crypto-aws-lc-rs = ["rtc/crypto-aws-lc-rs"]
 # TURN over TLS (`turns:` URLs). Off by default: without it a `turns:` URL is not gathered.
 turn-tls = ["rtc/turn-tls"]
 # An in-memory certificate authority and TLS server, for tests of `turns:` support.
+# Not covered by the stability policy in docs/semver.md.
 turn-tls-test-support = ["turn-tls", "rtc/turn-tls-test-support"]
 
 # Every public struct and enum is `#[non_exhaustive]`, see docs/semver.md.

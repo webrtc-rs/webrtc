@@ -19,5 +19,6 @@ jobs:
       - name: Run cargo-semver-checks
         uses: obi1kenobi/cargo-semver-checks-action@v2
         with:
-          # Overrides the default heuristic to ONLY use default features
+          # The features of the stability policy, see docs/semver.md. Those for tests are left out.
           feature-group: default-features
+          features: runtime-smol,crypto-aws-lc-rs,turn-tls

@@ -2634,10 +2634,12 @@ mod relayed_close_tests {
                 };
                 match event {
                     Event::AllocateRelay { allocation_id, .. } => self.bind_relay(allocation_id),
-                    Event::ReleaseRelay { allocation_id } => {
+                    Event::ReleaseRelay { allocation_id, .. } => {
                         self.relays.lock().unwrap().remove(&allocation_id);
                     }
-                    Event::SendToClient { transport, data } => {
+                    Event::SendToClient {
+                        transport, data, ..
+                    } => {
                         let _ = futures::FutureExt::now_or_never(
                             self.control.send_to(&data, transport.peer_addr),
                         );
@@ -2646,6 +2648,7 @@ mod relayed_close_tests {
                         allocation_id,
                         peer,
                         data,
+                        ..
                     } => {
                         let relay = self.relays.lock().unwrap().get(&allocation_id).cloned();
                         if let Some(relay) = relay {

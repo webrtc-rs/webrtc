@@ -150,7 +150,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! webrtc = { version = "0.21", features = ["turn-tls"] }
+//! webrtc = { version = "0.22.0-alpha.1", features = ["turn-tls"] }
 //! ```
 //!
 //! Without the feature no TURN TLS client is compiled in (rustls stays, for DTLS), and each
