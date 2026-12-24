@@ -145,6 +145,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same values as before.
 - With the default interceptors, a media section that only sends has no `a=extmap` line for TWCC any more:
   `configure_twcc_receiver_only` and `configure_twcc_sender_only` register it for one direction.
+- A packet that is forwarded from another connection is sent without the header extensions that are not
+  negotiated for sending, instead of not at all.
 - **BREAKING:** `RTCRtpEncodingParameters::active` is `true` by default, as in W3C webrtc-pc.
 - **BREAKING:** `RTCRtpTransceiverDirection::Stopped`: `RtpTransceiver::direction` returns it from `stop` on,
   and `current_direction` once a negotiation has rejected the media section.
