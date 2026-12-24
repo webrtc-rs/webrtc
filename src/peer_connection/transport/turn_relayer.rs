@@ -406,16 +406,15 @@ impl RTCTurnRelayer {
         // already gone: an early `?` would leave gathering waiting for a candidate that is
         // never coming. Each failure settles it first.
         let mut config = TurnClientConfig::default()
-            .with_stun_serv_addr(four_tuple.peer_addr.to_string())
-            .with_turn_serv_addr(four_tuple.peer_addr.to_string())
+            .with_stun_serv_addr(four_tuple.peer_addr)
+            .with_turn_serv_addr(four_tuple.peer_addr)
             .with_local_addr(four_tuple.local_addr)
             // The connection is TCP; rtc-turn still asks for a UDP relay (RFC 8656 §7.1).
             .with_transport_protocol(TransportProtocol::TCP)
             .with_username(pending.username)
             .with_password(pending.password)
             .with_realm(String::new())
-            .with_software(String::new())
-            .with_rto_in_ms(0);
+            .with_software(String::new());
         config.allocation_refresh_interval_cap = self.allocation_refresh_interval_cap;
         let mut client = match TurnClient::new(config, Arc::clone(&self.crypto_provider)) {
             Ok(client) => client,
@@ -823,15 +822,14 @@ impl RTCTurnRelayer {
                 }
 
                 let mut config = TurnClientConfig::default()
-                    .with_stun_serv_addr(peer_addr.to_string())
-                    .with_turn_serv_addr(peer_addr.to_string())
+                    .with_stun_serv_addr(peer_addr)
+                    .with_turn_serv_addr(peer_addr)
                     .with_local_addr(local_addr)
                     .with_transport_protocol(TransportProtocol::UDP)
                     .with_username(url.username.clone())
                     .with_password(url.password.clone())
                     .with_realm(String::new())
-                    .with_software(String::new())
-                    .with_rto_in_ms(0);
+                    .with_software(String::new());
                 config.allocation_refresh_interval_cap = self.allocation_refresh_interval_cap;
                 let client = TurnClient::new(config, Arc::clone(&self.crypto_provider)).and_then(
                     |mut client| {

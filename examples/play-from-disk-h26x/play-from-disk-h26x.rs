@@ -21,6 +21,7 @@ use webrtc::peer_connection::{
     RTCIceGatheringState, RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
     SettingEngineBuilder, register_default_interceptors,
 };
+use webrtc::rtc::media::io::H26xCodec;
 use webrtc::rtc::media::io::h26x_reader::H26xSampleReader;
 use webrtc::rtc::media::io::ogg_reader::OggReader;
 use webrtc::rtp_transceiver::{
@@ -389,7 +390,12 @@ async fn stream_video(
 ) -> Result<()> {
     let file = File::open(&video_file_name)?;
     let reader = BufReader::new(file);
-    let mut video_reader = H26xSampleReader::new(reader, 1_048_576, is_hevc);
+    let h26x_codec = if is_hevc {
+        H26xCodec::H265
+    } else {
+        H26xCodec::H264
+    };
+    let mut video_reader = H26xSampleReader::new(reader, 1_048_576, h26x_codec);
 
     println!("play video from disk file {video_file_name}");
     let ssrc = *video_track
