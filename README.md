@@ -96,7 +96,7 @@ Add the crate:
 
 ```toml
 [dependencies]
-webrtc = "0.22.0-alpha.1"
+webrtc = "0.22.0-alpha.2"
 ```
 
 **Feature flags:**
@@ -261,7 +261,7 @@ simulcast, ICE restart, insertable streams, and more.
 
 ### Release lines
 
-- **`v0.22.x`** — currently `v0.22.0-alpha.1`, and the recommended choice today. The pre-1.0 line, working towards a
+- **`v0.22.x`** — currently `v0.22.0-alpha.2`, and the recommended choice today. The pre-1.0 line, working towards a
   stable public API; see [what's in 0.22](#whats-in-022) below.
 - **`v0.21.x`** — the previous line.
 
