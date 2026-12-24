@@ -35,7 +35,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! webrtc = { version = "0.22.0-alpha.1", default-features = false, features = ["runtime-smol"] }
+//! webrtc = { version = "0.22.0-alpha.2", default-features = false, features = ["runtime-smol"] }
 //! ```
 //!
 //! Additional runtimes (async-std, embassy) are on the roadmap behind the same
@@ -150,7 +150,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! webrtc = { version = "0.22.0-alpha.1", features = ["turn-tls"] }
+//! webrtc = { version = "0.22.0-alpha.2", features = ["turn-tls"] }
 //! ```
 //!
 //! Without the feature no TURN TLS client is compiled in (rustls stays, for DTLS), and each
