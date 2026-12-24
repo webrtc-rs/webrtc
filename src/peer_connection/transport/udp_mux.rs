@@ -400,7 +400,7 @@ impl UdpMuxDefault {
     ///
     /// `crypto_provider` verifies the `MESSAGE-INTEGRITY` of inbound STUN checks before their
     /// ufrag is trusted. Pass the provider the muxed connections use (the one given to
-    /// `SettingEngine::set_crypto_provider`), so the application runs one provider throughout.
+    /// `SettingEngineBuilder::with_crypto_provider`), so the application runs one provider throughout.
     pub fn new(
         runtime: Arc<dyn Runtime>,
         socket: std::net::UdpSocket,

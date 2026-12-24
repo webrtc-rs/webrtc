@@ -77,7 +77,7 @@ pub trait Track: crate::sealed::Sealed + Send + Sync + 'static {
     async fn get_constraints(&self) -> MediaTrackConstraints;
     /// Returns the settings applied to this media track.
     async fn get_settings(&self) -> MediaTrackSettings;
-    /// Applies constraints to this media track.
+    /// Applies constraints to this media track, or removes them if `None`.
     async fn apply_constraints(&self, constraints: Option<MediaTrackConstraints>);
     /// Returns the RTP encoding parameters (codings) configured for this track.
     async fn codings(&self) -> Vec<RTCRtpEncodingParameters>;

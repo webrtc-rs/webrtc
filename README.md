@@ -284,9 +284,20 @@ goes to `Failed`, and its data channels get `OnError` and then `OnClose`.
 Packets read from a remote track say how much padding they carried, and packets written to a local track are sent
 with the padding the application chooses, up to 255 octets, as a bandwidth prober needs.
 
-⚠️ **Breaking changes** — a `Header` struct literal that names every field needs `padding_size: 0`, or
-`..Default::default()`. A received packet with the padding bit set and a padding count of 0, which RFC 3550 does
-not allow, is dropped.
+⚠️ **Breaking changes** — those that most applications meet:
+
+- Every public struct and enum is `#[non_exhaustive]`. A configuration type is not built with a struct literal any
+  more, not even with `..Default::default()`: write `RTCIceServer::default().with_urls(urls)`. A `match` on an enum
+  needs a `_` arm.
+- `PeerConnectionBuilder` has no type parameter: `PeerConnectionBuilder::new()`.
+- `RtpSender::track` and `RtpReceiver::track` are `async` and return an `Arc`.
+- `Track`, `TrackLocal` and `TrackRemote` are sealed. Keep a track of the library in your type instead.
+- Optional members of W3C webrtc-pc and webrtc-stats are `Option`s. The timestamps in the JSON of the statistics are
+  in milliseconds, not in seconds, which the compiler does not tell.
+- `RTCDataChannelId` and `RTCRtpTransceiverId` are types of their own instead of `usize`.
+- A received packet with the padding bit set and a padding count of 0, which RFC 3550 does not allow, is dropped.
+
+See the [changelog](CHANGELOG.md) for all of them.
 
 Track the remaining work in [The path to webrtc 1.0](https://github.com/webrtc-rs/webrtc/issues/836).
 

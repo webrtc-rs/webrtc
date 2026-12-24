@@ -48,19 +48,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment variables name one. CI compiles it but runs no TURN server, so there it skips.
 - **TCP multiplexing: many peer connections over one shared ICE-TCP listener** — the TCP
   sibling of the UDP mux: new `webrtc::peer_connection::transport::tcp_mux` module with a
-  `TCPMux` trait, the built-in `TCPMuxDefault`, and `PeerConnectionBuilder::with_tcp_mux`.
+  `TcpMux` trait, the built-in `TcpMuxDefault`, and `PeerConnectionBuilder::with_tcp_mux`.
   The mux accepts on one listener and dispatches each stream to its connection by the ufrag in
   the first framed STUN message (replaying the peeked frame), so a whole deployment can share
   one passive ICE-TCP port. Only the passive side is multiplexed; active dials need no mux.
   A connection may use both muxes; one credential pair is registered on each and rotates on
   both at an ICE restart. Streams awaiting their first frame are bounded, and a failing
-  `accept` backs off. Custom muxes build their handles with `TCPMuxConnHandle::new` and
+  `accept` backs off. Custom muxes build their handles with `TcpMuxConnHandle::new` and
   `TcpMuxedConn::channel`. `tests/tcp_mux.rs` runs two connections on one fixed TCP port end
   to end (ICE-TCP-only peers, data-channel echo), an ICE restart, and one connection on both
   muxes.
 - **UDP multiplexing: many peer connections over one shared UDP socket** — new
-  `webrtc::peer_connection::transport::udp_mux` module with a `UDPMux` trait and the built-in
-  `UDPMuxDefault`. Handing one mux to every `PeerConnectionBuilder::with_udp_mux` serves any
+  `webrtc::peer_connection::transport::udp_mux` module with a `UdpMux` trait and the built-in
+  `UdpMuxDefault`. Handing one mux to every `PeerConnectionBuilder::with_udp_mux` serves any
   number of connections from a single fixed UDP port (the SRS/mediamtx deployment shape),
   where a pinned `with_udp_addrs` port fails the second connection's bind with `EADDRINUSE`.
   The mux's reader demultiplexes inbound datagrams by the local ICE ufrag in each STUN check,
@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default). A fully pinned pair is registered at `build`, so a duplicate pinned ufrag
   fails `build`. An ICE restart replaces pinned credentials as well.
   The mux verifies STUN checks with the crypto provider the application passes to
-  `UDPMuxDefault::new`. Socket readiness wakes all waiting senders. `tests/udp_mux.rs` runs two connections on one
+  `UdpMuxDefault::new`. Socket readiness wakes all waiting senders. `tests/udp_mux.rs` runs two connections on one
   fixed port end to end, including an ICE restart.
 - **Crypto provider selection** ([webrtc#839](https://github.com/webrtc-rs/webrtc/issues/839),
   [rtc#128](https://github.com/webrtc-rs/rtc/issues/128)). New `crypto-ring` (default) and `crypto-aws-lc-rs`
@@ -83,9 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ring` remains the resolved default, so a dependency enabling `crypto-aws-lc-rs` cannot silently change
   what an application runs. Building with neither compiles no provider, and the application
   supplies its own.
-- `webrtc::peer_connection::crypto` re-exports the provider API. Without it
-  `SettingEngine::set_crypto_provider` was uncallable from this crate — its signature names
-  `Arc<dyn RTCCryptoProvider>`, which a user had no way to spell.
+- `webrtc::peer_connection::crypto` re-exports the provider API, such as the `RTCCryptoProvider` that
+  `SettingEngineBuilder::with_crypto_provider` takes, so an application needs no `rtc-crypto` dependency.
 - Provider selection is per peer connection, so two connections in one process can use different
   providers. `tests/crypto_provider_integration.rs` covers same-provider, cross-provider, and
   application-supplied pairings end to end — ICE/STUN integrity, the DTLS handshake, and SRTP
@@ -94,8 +93,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `rtp::Header::padding_size`, from `rtc` ([rtc#327](https://github.com/webrtc-rs/rtc/issues/327)).
   Packets read from a `TrackRemote` say how much padding they carried, and packets written to a
   `TrackLocal` are sent with the padding size the application chooses, for example 255 octets in a
-  bandwidth probe. **This breaks struct literals** of `Header` that name every field instead of
-  using `..Default::default()`.
+  bandwidth probe. Set it with `Header::with_padding_size`.
 
 ### Changed
 
@@ -207,8 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   re-exported as `webrtc::peer_connection::RTCIceCandidateErrorCause`), read from the W3C
   fields: `error_code` is the server's STUN error code for a rejected allocation
   (`AllocationRejected`) and 701 otherwise, and `error_text` is the server's reason phrase for a
-  rejected allocation and a fixed description otherwise. The event's fields, `Default` and
-  struct literal are unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code,
+  rejected allocation and a fixed description otherwise. The event's fields and `Default`
+  are unchanged. `webrtc::error::Error` gains `ErrTurnAllocateRejected { code,
   reason }` for a TURN server that answers an Allocate with an error; no webrtc call returns it,
   and it reaches the application as the candidate error's `AllocationRejected` cause.
 - **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
@@ -228,7 +226,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address (skipping loopback and link-local), which is what makes its host candidates usable, and
   what lets an ICE restart after a Wi-Fi/cellular handover pick up the interfaces the device has
   now. On a host with no usable interface the wildcard is bound as before. Because the configured
-  addresses now outlive `build()`, `PeerConnectionBuilder::build` requires `A: Send + 'static` —
+  addresses now outlive `build()`, `with_udp_addrs` and `with_tcp_addrs` take a type that is `Send + 'static` —
   owned addresses (`String`, `SocketAddr`, `&'static str`) are unaffected.
 - **An address that cannot be bound is skipped rather than fatal**
   ([webrtc#874](https://github.com/webrtc-rs/webrtc/issues/874)). The failure is logged — `warn`
@@ -237,12 +235,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by a network handover (`EADDRNOTAVAIL`) therefore no longer costs the connection the interfaces
   that are still there.
 
--
-
-### Deprecated
-
--
-
 ### Removed
 
 - **BREAKING:** `TrackRemoteEvent::OnError` and `OnEnding`, which were never raised.
@@ -250,6 +242,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The H.265 payloader skips a NAL unit that is shorter than its two-byte header. It panicked.
+- `apply_constraints(None)` of a track removes the constraints. It did nothing.
 - In the statistics, `jitter` is in seconds, `packets_received` of `remote-inbound-rtp` is the number of
   packets, `round_trip_time` is measured, also with the reports of a peer that sends media itself, and
   the priority of a candidate is the whole number.
