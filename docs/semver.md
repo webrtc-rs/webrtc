@@ -106,24 +106,25 @@ new item of `rtc` would become part of this API unseen.
 | Item | Path in `webrtc` | Decision |
 |---|---|---|
 | `RTCIceCandidateErrorCause` | `peer_connection` | `#[non_exhaustive]`: an error taxonomy that grows as transports and server types are added. |
-| `TurnTlsConfig` | `peer_connection::turn_tls` (feature `turn-tls`) | Struct with private fields, built with `TurnTlsConfig::new`. |
-| `TurnTlsTrust` | `peer_connection::turn_tls` (feature `turn-tls`) | `#[non_exhaustive]`: trust sources can be added. |
-| `TurnTlsConfigError` | `peer_connection::turn_tls` (feature `turn-tls`) | `#[non_exhaustive]`: an error taxonomy. |
-| `rustls` | `peer_connection::turn_tls::rustls` (feature `turn-tls`) | The rustls crate the TURN client uses. **Not covered by semver**, like all that names a type of it, such as `TurnTlsTrust::Verifier`: rustls is at 0.x, and a minor release may move to a new version. |
-| `CertificateDer`, `PemObject` | `peer_connection::turn_tls` (feature `turn-tls`) | Of `rustls-pki-types`, which is at 1.x. `TurnTlsTrust::Roots` takes the first, and the second reads it from PEM. |
+| `TurnTlsConfig` | `peer_connection::turn_tls` | Struct with private fields, built with `TurnTlsConfig::new`. |
+| `TurnTlsTrust` | `peer_connection::turn_tls` | `#[non_exhaustive]`: trust sources can be added. |
+| `TurnTlsConfigError` | `peer_connection::turn_tls` | `#[non_exhaustive]`: an error taxonomy. |
+| `rustls` | `peer_connection::turn_tls::rustls` | The rustls crate the TURN client uses. **Not covered by semver**, like all that names a type of it, such as `TurnTlsTrust::Verifier`: rustls is at 0.x, and a minor release may move to a new version. |
+| `default_provider` | `peer_connection::turn_tls` | The crypto provider of `TurnTlsConfig::new`, for a verifier of rustls. Its type is of `rustls`, so it is **not covered by semver** either. |
+| `CertificateDer`, `PemObject` | `peer_connection::turn_tls` | Of `rustls-pki-types`, which is at 1.x. `TurnTlsTrust::Roots` takes the first, and the second reads it from PEM. |
 
-The `turn_tls` module re-exports only what `SettingEngineBuilder::with_turn_tls` takes. The
+The `turn_tls` module re-exports only what `SettingEngineBuilder::with_turn_tls` takes, and what builds it. The
 TLS session, server-name and test-support types of `rtc::turn::tls` are not published through
 `webrtc`, because no `webrtc` API accepts or returns them.
 
 ## Features and the oldest supported Rust
 
-The Cargo features `runtime-tokio` and `crypto-ring` (both default), `runtime-smol`, `crypto-aws-lc-rs` and
-`turn-tls` are part of the API. A new feature is a minor change. Removing one, or taking one out of the default
+The Cargo features `runtime-tokio` and `crypto-ring` (both default), `runtime-smol` and
+`crypto-aws-lc-rs` are part of the API. A new feature is a minor change. Removing one, or taking one out of the default
 features, is a breaking change. `semver.yml` checks the API with these features, so a new one has to be added there
 by name.
 
-**Not covered** are the features for tests, and all that they add: `runtime-mock` and `turn-tls-test-support`.
+**Not covered** is `runtime-mock`, a feature for tests, and all that it adds.
 
 `rust-version` in `Cargo.toml` is the oldest Rust that builds the library. The MSRV job in CI builds with it. Tests,
 examples and benchmarks may need a newer one. Raising it is a minor change, never a patch.

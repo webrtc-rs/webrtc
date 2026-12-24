@@ -1,17 +1,14 @@
 //! Streams to TURN servers: how the relayer reaches a server, and how the bytes on a stream to
 //! it are protected.
 
-#[cfg(feature = "turn-tls")]
 use super::tcp_transport::TCP_READ_BUF_LEN;
 use crate::runtime::{AsyncTcpStream, Elapsed, Runtime};
-#[cfg(feature = "turn-tls")]
 use log::info;
 use rtc::ice::url::Url as IceUrl;
 use rtc::peer_connection::configuration::setting_engine::SettingEngine;
 use rtc::peer_connection::event::RTCIceCandidateErrorCause;
 use rtc::shared::FourTuple;
 use rtc::shared::turn_framing::TurnStreamDecoder;
-#[cfg(feature = "turn-tls")]
 use rtc::turn::tls::{
     HandshakeProgress, TurnTlsClosed, TurnTlsConfig, TurnTlsHandshake, TurnTlsServerName,
     TurnTlsStartError, TurnTlsStream,
@@ -20,11 +17,9 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(feature = "turn-tls")]
 use std::time::Duration;
 
 /// How long the TLS handshake with a `turns:` server may take once its TCP connection is up.
-#[cfg(feature = "turn-tls")]
 pub(crate) const TURN_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How the relayer reaches a TURN server, derived once from the server's URL.
@@ -60,7 +55,6 @@ pub(crate) struct PendingServer {
 #[derive(Debug)]
 pub(crate) enum TurnStreamSecurity {
     Plain,
-    #[cfg(feature = "turn-tls")]
     Secured(Box<TurnTlsStream>),
 }
 
@@ -69,7 +63,6 @@ impl TurnStreamSecurity {
     pub(crate) fn seal(&mut self, plaintext: &[u8]) -> io::Result<Vec<u8>> {
         match self {
             Self::Plain => Ok(plaintext.to_vec()),
-            #[cfg(feature = "turn-tls")]
             Self::Secured(session) => {
                 session.encrypt(plaintext).map_err(io::Error::other)?;
                 Ok(session.take_outgoing())
@@ -82,7 +75,6 @@ impl TurnStreamSecurity {
     pub(crate) fn close(&mut self) -> Vec<u8> {
         match self {
             Self::Plain => Vec::new(),
-            #[cfg(feature = "turn-tls")]
             Self::Secured(session) => {
                 session.close();
                 session.take_outgoing()
@@ -95,7 +87,6 @@ impl TurnStreamSecurity {
     pub(crate) fn take_outgoing(&mut self) -> Vec<u8> {
         match self {
             Self::Plain => Vec::new(),
-            #[cfg(feature = "turn-tls")]
             Self::Secured(session) => session.take_outgoing(),
         }
     }
@@ -115,7 +106,6 @@ impl TurnStreamSecurity {
                 decoder.extend_from_slice(received);
                 Ok(Vec::new())
             }
-            #[cfg(feature = "turn-tls")]
             Self::Secured(session) => {
                 for input in [received, &[]] {
                     let plaintext = session.decrypt(input).map_err(io::Error::other)?;
@@ -143,7 +133,6 @@ pub(crate) enum TurnStreamConnectError {
     /// The TCP connection was not established before the connect deadline.
     ConnectTimedOut,
     /// The TCP connection from `local` was made, and its TLS handshake failed.
-    #[cfg(feature = "turn-tls")]
     Tls {
         local: SocketAddr,
         error: TurnTlsHandshakeError,
@@ -151,7 +140,6 @@ pub(crate) enum TurnStreamConnectError {
 }
 
 /// Why the TLS handshake on a connected stream to a TURN server failed.
-#[cfg(feature = "turn-tls")]
 #[derive(Debug)]
 pub(crate) enum TurnTlsHandshakeError {
     /// rustls refused to start the handshake.
@@ -181,7 +169,6 @@ impl TurnStreamConnectError {
         match self {
             Self::Connect(_) => RTCIceCandidateErrorCause::ConnectFailed,
             Self::ConnectTimedOut => RTCIceCandidateErrorCause::ConnectTimedOut,
-            #[cfg(feature = "turn-tls")]
             Self::Tls { error, .. } => error.cause(),
         }
     }
@@ -191,13 +178,11 @@ impl TurnStreamConnectError {
     pub(crate) fn local(&self) -> Option<SocketAddr> {
         match self {
             Self::Connect(_) | Self::ConnectTimedOut => None,
-            #[cfg(feature = "turn-tls")]
             Self::Tls { local, .. } => Some(*local),
         }
     }
 }
 
-#[cfg(feature = "turn-tls")]
 impl TurnTlsHandshakeError {
     /// Returns the candidate error cause this failure reports.
     fn cause(&self) -> RTCIceCandidateErrorCause {
@@ -222,13 +207,11 @@ impl std::fmt::Display for TurnStreamConnectError {
         match self {
             Self::Connect(err) => err.fmt(f),
             Self::ConnectTimedOut => f.write_str("connect deadline passed"),
-            #[cfg(feature = "turn-tls")]
             Self::Tls { local, error } => write!(f, "TLS handshake from {local} failed: {error}"),
         }
     }
 }
 
-#[cfg(feature = "turn-tls")]
 impl std::fmt::Display for TurnTlsHandshakeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -245,24 +228,11 @@ impl std::fmt::Display for TurnTlsHandshakeError {
 
 /// The TLS configuration for `turns:` servers that the driver gives the relayer and its connect
 /// tasks.
-#[cfg(feature = "turn-tls")]
 pub(crate) type TurnTlsSetting = Option<TurnTlsConfig>;
 
-/// A build without the `turn-tls` feature has no TLS configuration to carry.
-#[cfg(not(feature = "turn-tls"))]
-#[derive(Clone, Debug)]
-pub(crate) struct TurnTlsSetting;
-
 /// Reads the TLS configuration for `turns:` servers from the setting engine.
-#[cfg(feature = "turn-tls")]
 pub(crate) fn turn_tls_setting(setting_engine: &SettingEngine) -> TurnTlsSetting {
     setting_engine.turn_tls().cloned()
-}
-
-/// Reads the TLS configuration for `turns:` servers from the setting engine.
-#[cfg(not(feature = "turn-tls"))]
-pub(crate) fn turn_tls_setting(_setting_engine: &SettingEngine) -> TurnTlsSetting {
-    TurnTlsSetting
 }
 
 /// How a stream to a TURN server is secured once connected, settled where the server is
@@ -271,7 +241,6 @@ pub(crate) fn turn_tls_setting(_setting_engine: &SettingEngine) -> TurnTlsSettin
 pub(crate) enum TurnStreamProtection {
     Plain,
     /// TLS, authenticating the server as `server_name` under `config`.
-    #[cfg(feature = "turn-tls")]
     Tls {
         server_name: TurnTlsServerName,
         config: TurnTlsConfig,
@@ -280,7 +249,6 @@ pub(crate) enum TurnStreamProtection {
 
 impl TurnStreamProtection {
     /// Secures `stream`, connected from `local`: for TLS, runs the handshake.
-    #[cfg_attr(not(feature = "turn-tls"), allow(unused_variables))]
     pub(crate) async fn secure(
         self,
         runtime: &dyn Runtime,
@@ -289,7 +257,6 @@ impl TurnStreamProtection {
     ) -> Result<TurnStreamSecurity, TurnStreamConnectError> {
         match self {
             Self::Plain => Ok(TurnStreamSecurity::Plain),
-            #[cfg(feature = "turn-tls")]
             Self::Tls {
                 server_name,
                 config,
@@ -303,7 +270,6 @@ impl TurnStreamProtection {
 
 /// Runs the TLS handshake with a TURN server over `stream`, within
 /// [`TURN_TLS_HANDSHAKE_TIMEOUT`].
-#[cfg(feature = "turn-tls")]
 pub(crate) async fn secure_turn_stream(
     runtime: &dyn Runtime,
     stream: &Arc<dyn AsyncTcpStream>,
@@ -329,7 +295,6 @@ pub(crate) async fn secure_turn_stream(
 }
 
 /// Writes what the handshake produces and feeds it what the server sends until it completes.
-#[cfg(feature = "turn-tls")]
 async fn run_handshake(
     stream: &Arc<dyn AsyncTcpStream>,
     mut handshake: TurnTlsHandshake,
@@ -380,18 +345,20 @@ async fn run_handshake(
         }
     }
 }
-#[cfg(all(
-    test,
-    feature = "turn-tls-test-support",
-    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
-))]
+#[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 pub(crate) mod test_support {
     use super::*;
-    use rtc::turn::tls::test_support::{TestCa, TestTlsClientState, TestTlsServer};
+    use rtc::turn::tls::TurnTlsTrust;
     use std::fmt;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
+    use tls_test_support::{TestCa, TestTlsClientState, TestTlsServer};
+
+    /// A client configuration that trusts only `ca`.
+    pub(crate) fn trusting(ca: &TestCa) -> TurnTlsConfig {
+        TurnTlsConfig::new(TurnTlsTrust::Roots(vec![ca.certificate()])).unwrap()
+    }
 
     /// The server name the test certificates are issued for.
     pub(crate) const SERVER_NAME: &str = "turn.test";
@@ -538,7 +505,7 @@ pub(crate) mod test_support {
     pub(crate) fn established(ca: &TestCa) -> (TurnTlsStream, TestTlsServer) {
         let mut server = ca.server(&[SERVER_NAME]);
         let name = TurnTlsServerName::parse(SERVER_NAME).unwrap();
-        let mut handshake = TurnTlsHandshake::start(&ca.config(), &name).unwrap();
+        let mut handshake = TurnTlsHandshake::start(&trusting(ca), &name).unwrap();
         loop {
             server.receive(&handshake.take_outgoing());
             match handshake.advance(&server.take_outgoing()).unwrap() {
@@ -593,18 +560,14 @@ mod connect_deadline_tests {
     }
 }
 
-#[cfg(all(
-    test,
-    feature = "turn-tls-test-support",
-    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
-))]
+#[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 mod tests {
-    use super::test_support::{MemoryStream, SERVER_NAME};
+    use super::test_support::{MemoryStream, SERVER_NAME, trusting};
     use super::*;
     use rtc::turn::tls::rustls;
-    use rtc::turn::tls::test_support::TestCa;
     #[cfg(feature = "runtime-mock")]
     use std::future::Future;
+    use tls_test_support::TestCa;
 
     fn server_name() -> TurnTlsServerName {
         TurnTlsServerName::parse(SERVER_NAME).unwrap()
@@ -630,7 +593,7 @@ mod tests {
         let ca = TestCa::generate();
         let stream = MemoryStream::serving(ca.server(&[SERVER_NAME]));
         let secured =
-            handshake(stream, &server_name(), &ca.config()).expect("the handshake completes");
+            handshake(stream, &server_name(), &trusting(&ca)).expect("the handshake completes");
         assert!(secured.protocol_version().is_some());
     }
 
@@ -642,7 +605,7 @@ mod tests {
         let stream: Arc<dyn AsyncTcpStream> = silent.clone();
         let runtime = crate::runtime::MockRuntime::new();
         let clock = runtime.clock();
-        let config = ca.config();
+        let config = trusting(&ca);
         let name = server_name();
         let mut handshake = Box::pin(secure_turn_stream(&runtime, &stream, &name, &config));
         let mut poll = || {
@@ -670,7 +633,11 @@ mod tests {
     fn an_untrusted_certificate_fails_the_connect() {
         let issuer = TestCa::generate();
         let stream = MemoryStream::serving(issuer.server(&[SERVER_NAME]));
-        let outcome = handshake(stream.clone(), &server_name(), &TestCa::generate().config());
+        let outcome = handshake(
+            stream.clone(),
+            &server_name(),
+            &trusting(&TestCa::generate()),
+        );
         assert!(
             matches!(
                 outcome,
@@ -683,7 +650,7 @@ mod tests {
         assert!(
             matches!(
                 stream.client_ended(),
-                Some(rtc::turn::tls::test_support::TestTlsClientState::Alerted(_))
+                Some(tls_test_support::TestTlsClientState::Alerted(_))
             ),
             "the server must hear why the client gave up: {:?}",
             stream.client_ended()
@@ -695,7 +662,7 @@ mod tests {
     fn a_certificate_for_another_name_fails_the_connect() {
         let ca = TestCa::generate();
         let stream = MemoryStream::serving(ca.server(&["other.test"]));
-        let outcome = handshake(stream.clone(), &server_name(), &ca.config());
+        let outcome = handshake(stream.clone(), &server_name(), &trusting(&ca));
         assert!(
             matches!(
                 outcome,
@@ -708,7 +675,7 @@ mod tests {
         assert!(
             matches!(
                 stream.client_ended(),
-                Some(rtc::turn::tls::test_support::TestTlsClientState::Alerted(_))
+                Some(tls_test_support::TestTlsClientState::Alerted(_))
             ),
             "the server must hear why the client gave up: {:?}",
             stream.client_ended()
@@ -721,7 +688,7 @@ mod tests {
         let outcome = handshake(
             MemoryStream::closed_by_peer(),
             &server_name(),
-            &TestCa::generate().config(),
+            &trusting(&TestCa::generate()),
         );
         match outcome {
             Err(TurnTlsHandshakeError::Stream(err)) => {
@@ -737,7 +704,7 @@ mod tests {
         let outcome = handshake(
             MemoryStream::refusing_writes(),
             &server_name(),
-            &TestCa::generate().config(),
+            &trusting(&TestCa::generate()),
         );
         match outcome {
             Err(TurnTlsHandshakeError::Stream(err)) => {

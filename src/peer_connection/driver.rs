@@ -1185,7 +1185,6 @@ impl PeerConnectionDriver {
             runtime,
             Arc::clone(&self.crypto_provider),
         );
-        #[cfg(feature = "turn-tls")]
         let turn_relayer = turn_relayer.with_turn_tls(self.turn_tls.clone());
         self.turn_relayer = turn_relayer;
     }
@@ -3472,10 +3471,7 @@ mod tests {
 
     /// Closing ends each TLS stream to a TURN server with its allocation's release and then a
     /// clean TLS close, both written before the driver returns.
-    #[cfg(all(
-        feature = "turn-tls-test-support",
-        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
-    ))]
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
     #[test]
     fn closing_releases_the_allocation_then_closes_its_tls_stream() {
         use crate::peer_connection::new_test_peer_connection;
@@ -3486,7 +3482,7 @@ mod tests {
         };
         use rtc::stun::message::{Getter, METHOD_REFRESH, Message as StunMessage};
         use rtc::turn::proto::lifetime::Lifetime;
-        use rtc::turn::tls::test_support::{TestCa, TestTlsClientState};
+        use tls_test_support::{TestCa, TestTlsClientState};
 
         let runtime = crate::runtime::default_runtime().unwrap();
         runtime.block_on(Box::pin(async {

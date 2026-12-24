@@ -30,11 +30,6 @@ runtime-mock = []
 # supply one through `SettingEngine::set_crypto_provider`.
 crypto-ring = ["rtc/crypto-ring"]
 crypto-aws-lc-rs = ["rtc/crypto-aws-lc-rs"]
-# TURN over TLS (`turns:` URLs). Off by default: without it a `turns:` URL is not gathered.
-turn-tls = ["rtc/turn-tls"]
-# An in-memory certificate authority and TLS server, for tests of `turns:` support.
-# Not covered by the stability policy in docs/semver.md.
-turn-tls-test-support = ["turn-tls", "rtc/turn-tls-test-support"]
 
 # Every public struct and enum is `#[non_exhaustive]`, see docs/semver.md.
 [lints.clippy]
@@ -66,6 +61,8 @@ smol = { version = "2.0.2", optional = true }
 
 [dev-dependencies]
 signal = { version = "0.22.0-alpha.2", path = "rtc/examples/signal", package = "rtc-signal" }
+# A certificate authority and a TLS server for the tests of `turns:` URLs. Not published, so without a version.
+tls-test-support = { path = "rtc/rtc-turn/test-support", package = "rtc-turn-test-support" }
 
 env_logger = "0.11.11"
 chrono = "0.4.45"

@@ -27,7 +27,6 @@ use rtc::turn::client::{
     Client as TurnClient, ClientConfig as TurnClientConfig, Event as TurnEvent,
 };
 use rtc::turn::proto::chandata::ChannelData;
-#[cfg(feature = "turn-tls")]
 use rtc::turn::tls::{TurnTlsConfig, TurnTlsServerName};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -50,7 +49,6 @@ enum ServerLink {
     /// Over plain TCP.
     Tcp,
     /// Over TLS on TCP.
-    #[cfg(feature = "turn-tls")]
     Tls,
 }
 
@@ -59,7 +57,6 @@ impl ServerLink {
     fn of(protection: &TurnStreamProtection) -> Self {
         match protection {
             TurnStreamProtection::Plain => Self::Tcp,
-            #[cfg(feature = "turn-tls")]
             TurnStreamProtection::Tls { .. } => Self::Tls,
         }
     }
@@ -70,7 +67,6 @@ impl ServerLink {
         match self {
             Self::Udp => 0,
             Self::Tcp => 1,
-            #[cfg(feature = "turn-tls")]
             Self::Tls => 2,
         }
     }
@@ -202,7 +198,6 @@ pub(crate) struct RTCTurnRelayer {
     crypto_provider: Arc<dyn RTCCryptoProvider>,
     allocation_refresh_interval_cap: Option<Duration>,
     /// The TLS configuration for `turns:` servers; without one they are not gathered.
-    #[cfg(feature = "turn-tls")]
     turn_tls: Option<TurnTlsConfig>,
     // RFC 8656 §3.2: TCP and UDP can share both endpoints.
     clients: HashMap<FiveTuple, ManagedTurnClient>,
@@ -252,7 +247,6 @@ impl RTCTurnRelayer {
             runtime,
             crypto_provider,
             allocation_refresh_interval_cap,
-            #[cfg(feature = "turn-tls")]
             turn_tls: None,
             clients: HashMap::new(),
             relay_ranks: RelayRanks::default(),
@@ -274,7 +268,6 @@ impl RTCTurnRelayer {
     }
 
     /// Sets the TLS configuration used to reach `turns:` servers.
-    #[cfg(feature = "turn-tls")]
     pub(crate) fn with_turn_tls(mut self, config: Option<TurnTlsConfig>) -> Self {
         self.turn_tls = config;
         self
@@ -519,21 +512,10 @@ impl RTCTurnRelayer {
         }
     }
 
-    /// Returns `UnsupportedServerUrl` (logged): this build has no TURN over TLS.
-    #[cfg(not(feature = "turn-tls"))]
-    fn secure_relay_server_transport(
-        &self,
-        url: &IceUrl,
-    ) -> std::result::Result<RelayServerTransport, RTCIceCandidateErrorCause> {
-        warn!("Skipping unsupported secure TURN url {}", url);
-        Err(RTCIceCandidateErrorCause::UnsupportedServerUrl)
-    }
-
     /// Returns a TLS transport verified against the URL's host under this relayer's TLS
     /// configuration, or (logged) `TlsNotConfigured`
     /// when no TLS configuration was given and `UnsupportedServerUrl` when the URL is not over
     /// TCP or the host is not a valid server name.
-    #[cfg(feature = "turn-tls")]
     fn secure_relay_server_transport(
         &self,
         url: &IceUrl,
@@ -2652,14 +2634,14 @@ pub(crate) mod tests {
     }
 
     /// A TLS configuration trusting a freshly generated test CA.
-    #[cfg(feature = "turn-tls-test-support")]
     fn test_turn_tls() -> Option<TurnTlsConfig> {
-        Some(rtc::turn::tls::test_support::TestCa::generate().config())
+        use crate::peer_connection::transport::turn_stream::test_support::trusting;
+        use tls_test_support::TestCa;
+        Some(trusting(&TestCa::generate()))
     }
 
     /// The certificate is checked against the URL's host, so the name must not become the
     /// address the host resolved to.
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn the_server_name_is_the_url_host_not_the_resolved_address() {
         let resolved: SocketAddr = "192.0.2.7:5349".parse().unwrap();
@@ -2689,7 +2671,6 @@ pub(crate) mod tests {
     }
 
     /// An IPv6 literal host is checked as an IP address, not refused as a malformed name.
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn an_ipv6_literal_host_is_an_ip_server_name() {
         let url = "turns:[2001:db8::1]:443?transport=tcp";
@@ -2713,7 +2694,6 @@ pub(crate) mod tests {
     }
 
     /// A relayer whose one `turns:` connect has succeeded and whose Allocate is in flight.
-    #[cfg(feature = "turn-tls-test-support")]
     fn connected_tls_relayer() -> RTCTurnRelayer {
         let mut relayer =
             tcp_relayer("turns:turn.example.com:3478?transport=tcp").with_turn_tls(test_turn_tls());
@@ -2726,7 +2706,6 @@ pub(crate) mod tests {
     }
 
     /// TLS only protects the stream: the Allocate on it asks for a UDP relay, as over TCP.
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn a_connected_tls_server_is_asked_for_a_udp_relay() {
         let mut relayer = connected_tls_relayer();
@@ -2747,7 +2726,6 @@ pub(crate) mod tests {
 
     /// The priority of the relay candidate that `relayer` reports once its Allocate over
     /// `transport` succeeds.
-    #[cfg(feature = "turn-tls-test-support")]
     fn allocated_relay_priority(relayer: &mut RTCTurnRelayer, transport: TransportContext) -> u32 {
         let retry = pass_the_challenge(relayer, transport);
         let relayed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 49999);
@@ -2769,7 +2747,6 @@ pub(crate) mod tests {
 
     /// RFC 8445 §5.1.2.1 leaves local preference to the agent: a relay reached over UDP ranks
     /// first, one over TCP below it, and one over TLS, the last resort, below both.
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn relay_candidates_rank_by_link_udp_then_tcp_then_tls() {
         let mut udp = turn_relayer_with(vec![local_udp_addr()], &[&udp_url()]);
@@ -2871,7 +2848,6 @@ pub(crate) mod tests {
 
     /// A reconfiguration forgets the connects in flight; an outcome for one of them, success
     /// or failure, must neither build a client nor report anything.
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn an_outcome_after_reconfiguration_is_discarded() {
         use crate::peer_connection::transport::turn_stream::TurnTlsHandshakeError;
@@ -2906,7 +2882,6 @@ pub(crate) mod tests {
     }
 
     /// `turn:` over UDP and TCP and `turns:` gather side by side: each gets its own client.
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn turn_and_turns_servers_gather_together() {
         let tls_url = "turns:turn.example.com:3478?transport=tcp";
@@ -3932,32 +3907,6 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(not(feature = "turn-tls"))]
-    #[test]
-    fn a_turns_url_without_the_feature_reports_unsupported_server_url() {
-        let url = format!("turns:{}?transport=tcp", turn_server());
-        let mut relayer = tcp_relayer(&url);
-        gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
-        let events = events(&mut relayer);
-        assert!(
-            !events
-                .iter()
-                .any(|event| matches!(event, RTCTurnRelayEventOut::ConnectTcp { .. })),
-            "{events:?}"
-        );
-        let error = only_candidate_error(&events);
-        assert_eq!(
-            error.cause(),
-            Some(RTCIceCandidateErrorCause::UnsupportedServerUrl)
-        );
-        assert_eq!(error.url, url);
-        assert!(matches!(
-            events.last(),
-            Some(RTCTurnRelayEventOut::TurnGatheringComplete)
-        ));
-    }
-
-    #[cfg(feature = "turn-tls")]
     #[test]
     fn a_turns_url_without_a_tls_config_reports_tls_not_configured() {
         let url = format!("turns:{}?transport=tcp", turn_server());
@@ -3983,7 +3932,6 @@ pub(crate) mod tests {
         ));
     }
 
-    #[cfg(feature = "turn-tls")]
     #[test]
     fn a_turns_url_over_udp_reports_unsupported_server_url() {
         let url = format!("turns:{}?transport=udp", turn_server());
@@ -3997,13 +3945,10 @@ pub(crate) mod tests {
         assert_eq!(error.url, url);
     }
 
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn a_turns_host_that_is_not_a_server_name_reports_unsupported_server_url() {
         let url = "turns:-bad.example:5349?transport=tcp";
-        let mut relayer = tcp_relayer(url).with_turn_tls(Some(
-            rtc::turn::tls::test_support::TestCa::generate().config(),
-        ));
+        let mut relayer = tcp_relayer(url).with_turn_tls(test_turn_tls());
         gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
         let events = events(&mut relayer);
         let error = only_candidate_error(&events);
@@ -4020,7 +3965,6 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(feature = "turn-tls-test-support")]
     #[test]
     fn each_tls_connect_failure_reports_its_cause_and_completes_gathering() {
         use crate::peer_connection::transport::turn_stream::TurnTlsHandshakeError;
@@ -4056,9 +4000,7 @@ pub(crate) mod tests {
         let url = format!("turns:{}?transport=tcp", turn_server());
         let local = tcp_tuple().local_addr;
         for (error, cause) in failures {
-            let mut relayer = tcp_relayer(&url).with_turn_tls(Some(
-                rtc::turn::tls::test_support::TestCa::generate().config(),
-            ));
+            let mut relayer = tcp_relayer(&url).with_turn_tls(test_turn_tls());
             gather_resolving_to(&mut relayer, || Resolution::Resolved(vec![turn_server()]));
             let id = connect_id(&mut relayer);
             let failed = Err(TurnStreamConnectError::Tls { local, error });

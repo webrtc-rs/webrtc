@@ -25,7 +25,7 @@
 //!     --lt-cred-mech --user=user:pass --realm=webrtc.rs --allow-loopback-peers \
 //!     --min-port=49160 --max-port=49200 --no-cli
 //! WEBRTC_TURN_TLS_SERVER=localhost:5349 WEBRTC_TURN_TLS_CA="$PWD/ca.pem" \
-//!     cargo test --features turn-tls-test-support --test turn_over_tls -- --nocapture
+//!     cargo test --test turn_over_tls -- --nocapture
 //! ```
 //!
 //! The host in `WEBRTC_TURN_TLS_SERVER` is the name the certificate is checked against, and
@@ -36,10 +36,7 @@
 //! `WEBRTC_TURN_TLS_UNCERTIFIED_HOST` optionally names another host that reaches the same
 //! server but is not on its certificate (`localhost.localdomain` for the one above, where it
 //! resolves to 127.0.0.1); without it the name-mismatch test skips.
-#![cfg(all(
-    feature = "turn-tls-test-support",
-    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
-))]
+#![cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
 
 use anyhow::{Context, Result};
 use rtc::statistics::stats::ice_candidate_pair::RTCStatsIceCandidatePairState;
@@ -276,7 +273,8 @@ fn test_a_certificate_from_another_ca_is_rejected() {
         return;
     };
     let url = format!("turns:{}?transport=tcp", server.server);
-    let other_ca = rtc::turn::tls::test_support::TestCa::generate().config();
+    let other_ca = tls_test_support::TestCa::generate().certificate();
+    let other_ca = TurnTlsConfig::new(TurnTlsTrust::Roots(vec![other_ca])).unwrap();
     let gathered = block_on(gather_only(
         url.clone(),
         other_ca,
