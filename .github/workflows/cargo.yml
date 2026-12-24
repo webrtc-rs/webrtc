@@ -47,14 +47,9 @@ jobs:
           # A crypto provider is paired with each runtime: this job varies the *runtime*, and a
           # peer connection cannot be constructed without a provider. The no-provider
           # configuration is covered separately by `crypto-provider-features`.
+          - 'runtime-tokio,crypto-ring'
           - 'runtime-smol,crypto-ring'
           - 'runtime-mock,crypto-ring'
-          # TURN over TLS on each runtime. Its unit tests need the in-memory certificate
-          # authority and TLS server of `turn-tls-test-support`. These are extra entries, so the
-          # two above, and the default `test` job on tokio, keep running with the feature off.
-          - 'runtime-tokio,crypto-ring,turn-tls-test-support'
-          - 'runtime-smol,crypto-ring,turn-tls-test-support'
-          - 'runtime-mock,crypto-ring,turn-tls-test-support'
     steps:
       - uses: actions/checkout@v3
         with:
@@ -81,30 +76,10 @@ jobs:
           - name: ring + aws-lc-rs
             args: --features crypto-ring,crypto-aws-lc-rs
           # No built-in provider: an application must supply its own through
-          # `SettingEngine::set_crypto_provider`.
+          # `SettingEngine::set_crypto_provider`, and for `turns:` URLs through
+          # `TurnTlsConfig::with_crypto_provider`.
           - name: no built-in provider
             args: --no-default-features --features runtime-tokio
-          # TURN over TLS runs its TLS sessions on the built-in backend, so the feature is built
-          # and tested with each one. Without one it must still compile: `TurnTlsConfig::new` is
-          # then absent, and an application configures a `turns:` URL with its own provider
-          # through `TurnTlsConfig::with_crypto_provider`.
-          - name: turn-tls, ring
-            args: --no-default-features --features runtime-tokio,crypto-ring,turn-tls
-          - name: turn-tls, aws-lc-rs
-            args: --no-default-features --features runtime-tokio,crypto-aws-lc-rs,turn-tls
-          - name: turn-tls, no built-in provider
-            args: --no-default-features --features runtime-tokio,turn-tls
-          # With a built-in provider, `--all-targets` compiles the TLS tests, including
-          # `tests/turn_over_tls.rs`, which skips at run time without a TURN server.
-          - name: turn-tls test support, ring
-            args: --no-default-features --features runtime-tokio,crypto-ring,turn-tls-test-support
-          # With both, TLS runs on `ring`, as the rest does.
-          - name: turn-tls test support, ring + aws-lc-rs
-            args: --features crypto-aws-lc-rs,turn-tls-test-support
-          # The TLS test support needs a built-in provider, so the tests that use it are
-          # `#[cfg]`-ed out here; this guards that gating, so `--all-targets` still compiles.
-          - name: turn-tls test support, no built-in provider
-            args: --no-default-features --features runtime-tokio,turn-tls-test-support
     steps:
       - uses: actions/checkout@v3
         with:
@@ -138,19 +113,14 @@ jobs:
       # webrtc#858 got in. See docs/internal-channel-overflow-policy.md.
       - name: Bounded channels declare an overflow policy
         run: python3 scripts/check-channel-overflow-policy.py
-      # TURN over TLS is opt-in: with `turn-tls` off, `rtc-turn` must not bring rustls into the
-      # build. rustls may still be in the graph through other crates (`rtc` and `rtc-dtls` today),
-      # so the check is that the inverse tree does not run through `rtc-turn`. A graph with no
-      # rustls at all also passes; any other cargo error fails.
-      - name: A default build reaches no rustls through rtc-turn
+      # An application that uses rustls with one crypto backend panics if a dependency adds another,
+      # because rustls then can't choose. So neither feature may turn one on.
+      - name: No crypto backend of rustls
         run: |
-          if tree=$(cargo tree -e normal -i rustls 2>&1); then
-            echo "$tree"
-            ! grep -q 'rtc-turn' <<<"$tree"
-          else
-            echo "$tree"
-            grep -q 'did not match any packages' <<<"$tree"
-          fi
+          features=$(cargo tree --all-features -e normal,features -i rustls --depth 1 --prefix none)
+          echo "$features"
+          grep -q 'rustls feature "std"' <<<"$features"
+          ! grep -E 'rustls feature "(ring|aws[-_]lc[-_]rs|fips|default)"' <<<"$features"
       # No packaging check here: `webrtc` cannot be packaged until the core crates are
       # published — cargo resolves against the registry and the path dependency is stripped
       # from the published manifest, so `cargo package` builds against whatever `rtc` is on
@@ -170,10 +140,6 @@ jobs:
           submodules: recursive
       - name: Run tests
         run: cargo test --verbose
-      # The crate docs' TURN over TLS example compiles only with `turn-tls`, which the run above
-      # leaves off.
-      - name: Run doc tests with TURN over TLS
-        run: cargo test --doc --verbose --features turn-tls
 
   # The async API against headless Chrome as the remote peer. Default runtime and crypto provider.
   headless_chrome_integration:

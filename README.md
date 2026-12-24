@@ -108,7 +108,6 @@ webrtc = "0.22.0-alpha.2"
 | `runtime-mock`     |         | `MockRuntime`, a deterministic virtual-clock runtime for tests (no I/O) |
 | `crypto-ring`      | ✅       | The `ring`-based crypto provider                                        |
 | `crypto-aws-lc-rs` |         | The `aws-lc-rs`-based crypto provider                                   |
-| `turn-tls`         |         | TURN over TLS (`turns:` URLs)                                           |
 
 `runtime-mock` is for tests, and the [stability policy](docs/semver.md) does not cover it. The oldest supported Rust
 version is 1.89.

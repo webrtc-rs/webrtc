@@ -1070,20 +1070,16 @@ mod stream_framing_tests {
     }
 }
 
-#[cfg(all(
-    test,
-    feature = "turn-tls-test-support",
-    any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
-))]
+#[cfg(all(test, any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 mod tls_stream_tests {
     use super::*;
-    use crate::peer_connection::transport::turn_stream::test_support::{
-        MemoryStream, SERVER_NAME, established,
-    };
-    use rtc::turn::tls::rustls::AlertDescription;
-    use rtc::turn::tls::test_support::{
+    use crate::peer_connection::transport::tls_test_support::{
         CORRUPT_APPLICATION_DATA_RECORD, TestCa, TestTlsClientState, TestTlsServer,
     };
+    use crate::peer_connection::transport::turn_stream::test_support::{
+        MemoryStream, SERVER_NAME, established, trusting,
+    };
+    use rtc::turn::tls::rustls::AlertDescription;
     use rtc::turn::tls::{HandshakeProgress, TurnTlsHandshake, TurnTlsServerName};
 
     /// A STUN header with no attributes.
@@ -1251,7 +1247,7 @@ mod tls_stream_tests {
         let ca = TestCa::generate();
         let mut server = ca.server(&[SERVER_NAME]);
         let name = TurnTlsServerName::parse(SERVER_NAME).unwrap();
-        let mut handshake = TurnTlsHandshake::start(&ca.config(), &name).unwrap();
+        let mut handshake = TurnTlsHandshake::start(&trusting(&ca), &name).unwrap();
         server.receive(&handshake.take_outgoing());
         server.close();
         let HandshakeProgress::Established(mut session) =

@@ -145,36 +145,30 @@
 //! ## TURN over TLS
 //!
 //! A `turns:` URL (RFC 7065) reaches a TURN server over TLS on TCP, usually port 5349 or 443,
-//! which gets a relay through networks that pass only TLS. Support is behind the `turn-tls`
-//! Cargo feature, off by default:
-//!
-//! ```toml
-//! [dependencies]
-//! webrtc = { version = "0.22.0-alpha.2", features = ["turn-tls"] }
-//! ```
-//!
-//! Without the feature no TURN TLS client is compiled in (rustls stays, for DTLS), and each
-//! `turns:` URL is reported as a candidate error whose cause is
-//! [`UnsupportedServerUrl`](crate::peer_connection::RTCIceCandidateErrorCause::UnsupportedServerUrl);
-//! gathering continues with the other servers.
+//! which gets a relay through networks that pass only TLS.
 //!
 //! Nothing is trusted by default. The application builds a `TurnTlsConfig` from trust anchors
 //! (`TurnTlsTrust::Roots`, an empty list is rejected) or from its own certificate verifier
 //! (`TurnTlsTrust::Verifier`), and passes it to the setting engine. The server's certificate is
-//! checked against the host in the URL. `TurnTlsConfig::new` uses the built-in rustls backend,
+//! checked against the host in the URL. `TurnTlsConfig::new` uses the built-in crypto provider,
 //! so it exists only with `crypto-ring` or `crypto-aws-lc-rs`;
 //! `TurnTlsConfig::with_crypto_provider` takes the application's own rustls `CryptoProvider`
-//! and works without either. `TurnTlsConfig::with_stun_turn_alpn` offers the `stun.turn` ALPN
-//! label (RFC 7443), for a server that shares its port, such as 443, with other protocols; it
-//! is not offered by default, as a server that knows ALPN but not that label refuses the
-//! handshake. With `turn-tls` on, a `turns:` URL over a transport other than TCP is reported
-//! with cause `UnsupportedServerUrl`. With no configuration given, one over TCP is reported
-//! with cause
+//! and works without either. This crate turns on no crypto backend of rustls itself, so it does
+//! not affect an application that uses rustls for something else.
+//!
+//! `TurnTlsConfig::with_stun_turn_alpn` offers the `stun.turn` ALPN label (RFC 7443), for a
+//! server that shares its port, such as 443, with other protocols; it is not offered by default,
+//! as a server that knows ALPN but not that label refuses the handshake.
+//!
+//! A `turns:` URL that can't be used is reported as a candidate error, and gathering continues
+//! with the other servers. Over a transport other than TCP, its cause is
+//! [`UnsupportedServerUrl`](crate::peer_connection::RTCIceCandidateErrorCause::UnsupportedServerUrl).
+//! With no configuration given, the cause of one over TCP is
 //! [`TlsNotConfigured`](crate::peer_connection::RTCIceCandidateErrorCause::TlsNotConfigured),
 //! whatever its host; with one given, a host that is not a valid server name gets
 //! `UnsupportedServerUrl`.
 //!
-//! With `turn-tls` on, the TLS types are in `webrtc::peer_connection::turn_tls`, and the rustls
+//! The TLS types are in `webrtc::peer_connection::turn_tls`, and the rustls
 //! types they take (the verifier trait, the crypto provider) are in
 //! `webrtc::peer_connection::turn_tls::rustls`, the rustls the TURN client itself uses. A minor
 //! release may move to a new version of rustls, so its types are not covered by semver. The
@@ -182,7 +176,6 @@
 //!
 //! ```no_run
 //! # #[cfg(all(
-//! #     feature = "turn-tls",
 //! #     feature = "runtime-tokio",
 //! #     any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
 //! # ))]
@@ -223,7 +216,6 @@
 //! # Ok(())
 //! # }
 //! # #[cfg(not(all(
-//! #     feature = "turn-tls",
 //! #     feature = "runtime-tokio",
 //! #     any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")
 //! # )))]
@@ -286,7 +278,7 @@
 //! ```
 //!
 //! Tests that run against a real TURN server (`tests/turn_over_tcp.rs` and
-//! `tests/turn_over_tls.rs`, the latter with `turn-tls-test-support`) skip unless environment
+//! `tests/turn_over_tls.rs`) skip unless environment
 //! variables name the server; their module docs give a coturn setup. CI does not run a TURN
 //! server, so they are run by hand.
 

@@ -160,8 +160,12 @@ pub use rtc::peer_connection::{
 ///
 /// The types of `rustls` are not covered by the semver promise of this crate: a minor release may move to
 /// a new version of it.
-#[cfg(feature = "turn-tls")]
+///
+/// `default_provider` is the crypto provider of `TurnTlsConfig::new`, for a verifier that needs one. The
+/// features `crypto-ring` and `crypto-aws-lc-rs` bring it.
 pub mod turn_tls {
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    pub use rtc::turn::tls::default_provider;
     pub use rtc::turn::tls::{
         CertificateDer, PemObject, TurnTlsConfig, TurnTlsConfigError, TurnTlsTrust, rustls,
     };

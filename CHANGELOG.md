@@ -25,10 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([rtc#323](https://github.com/webrtc-rs/rtc/issues/323)).
 - **TURN over TLS (`turns:` URLs, RFC 7065)**
   ([webrtc#1005](https://github.com/webrtc-rs/webrtc/issues/1005),
-  [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). Behind the new `turn-tls` Cargo
-  feature, off by default. A `turns:` server is reached over TLS on TCP and gathered alongside
-  `turn:` servers. The new `webrtc::peer_connection::turn_tls` module, present only with the
-  feature, re-exports the TURN TLS configuration types (`TurnTlsConfig`, `TurnTlsTrust` and
+  [webrtc#848](https://github.com/webrtc-rs/webrtc/issues/848)). A `turns:` server is reached over TLS on TCP and gathered alongside
+  `turn:` servers. The new `webrtc::peer_connection::turn_tls` module
+  re-exports the TURN TLS configuration types (`TurnTlsConfig`, `TurnTlsTrust` and
   `TurnTlsConfigError`) and, as `turn_tls::rustls`, the rustls they take, so an application
   needs neither an `rtc` nor a `rustls` dependency to configure TURN over TLS. Nothing is
   trusted by default: the application builds `TurnTlsConfig::new` from trust anchors
@@ -38,13 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TurnTlsConfig::with_crypto_provider` takes the application's own rustls provider. A relay
   reached over TLS reports relay protocol `Tls` in its local candidate stats and ranks below UDP
   and TCP relays (see Fixed for how relays rank); the protocol's type is newly re-exported as
-  `webrtc::peer_connection::RTCIceServerTransportProtocol`. With the feature off no TURN TLS
-  client is compiled in (rustls stays, for DTLS) and a `turns:` URL is reported as a candidate
-  error with cause `UnsupportedServerUrl` while gathering continues. With it on, a `turns:` URL
+  `webrtc::peer_connection::RTCIceServerTransportProtocol`. A `turns:` URL
   over a transport other than TCP gets `UnsupportedServerUrl`; with no configuration given, one
   over TCP gets `TlsNotConfigured`, whatever its host; with one given, a host that is not a
-  valid server name gets `UnsupportedServerUrl`. `turn-tls-test-support` adds an in-memory CA
-  and TLS server for tests; `tests/turn_over_tls.rs` runs against a real TURN server when
+  valid server name gets `UnsupportedServerUrl`. `tests/turn_over_tls.rs` runs against a real TURN server when
   environment variables name one. CI compiles it but runs no TURN server, so there it skips.
 - **TCP multiplexing: many peer connections over one shared ICE-TCP listener** — the TCP
   sibling of the UDP mux: new `webrtc::peer_connection::transport::tcp_mux` module with a
@@ -97,6 +93,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- TURN over TLS runs on the crypto provider features of this crate, as the rest of the library does, and no longer on a
+  backend of rustls. An application that uses rustls itself, with another backend, doesn't panic any more with "Could
+  not automatically determine the process-level CryptoProvider". Certificates with a P-521 or an ML-DSA key are no
+  longer accepted with `crypto-aws-lc-rs`; they never were with `crypto-ring`.
+- `turn_tls::default_provider` returns the provider as rustls takes it, for a certificate verifier of rustls.
 - `turns:` servers are reached with the post-quantum key exchange X25519MLKEM768 with `crypto-ring` too, if the server
   has it. With both crypto features on, `TurnTlsConfig::new` uses `ring` and no longer `aws-lc-rs`.
 - The crate states the oldest Rust it supports, which is 1.89. `docs/semver.md` says which Cargo features the
@@ -213,9 +214,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reason }` for a TURN server that answers an Allocate with an error; no webrtc call returns it,
   and it reaches the application as the candidate error's `AllocationRejected` cause.
 - **Relay candidates report their relay protocol, and `turns:` URLs are no longer skipped
-  silently, in every build.** A relay candidate reached over UDP or TCP now reports relay
-  protocol `Udp` or `Tcp` in its local candidate stats. With `turn-tls` off, a `turns:` URL
-  raises a candidate error with cause `UnsupportedServerUrl` where it was skipped without one.
+  silently.** A relay candidate reached over UDP or TCP now reports relay
+  protocol `Udp` or `Tcp` in its local candidate stats. A `turns:` URL
+  without a TLS configuration raises a candidate error where it was skipped without one.
 - No cryptography happens in this crate. The TURN client now takes its provider from the peer
   connection (`RTCPeerConnection::crypto_provider()`) rather than constructing one, so a
   connection uses exactly one provider throughout. A CI check asserts `webrtc` depends on no
@@ -240,6 +241,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- **BREAKING:** The Cargo features `turn-tls` and `turn-tls-test-support`. TURN over TLS is always there. Remove them
+  from `features`.
 - **BREAKING:** `TrackRemoteEvent::OnError` and `OnEnding`, which were never raised.
 - **BREAKING:** `RTCOutboundRtpStreamStats::total_encoded_bytes_target`, which was always 0.
 
