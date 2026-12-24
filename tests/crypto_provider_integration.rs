@@ -1,7 +1,7 @@
 //! End-to-end validation of crypto-provider selection through the public async API.
 //!
 //! Every combination below is driven entirely through `PeerConnectionBuilder` and
-//! `SettingEngine::set_crypto_provider` — no reaching into `rtc` internals — and each run
+//! `SettingEngineBuilder::with_crypto_provider` — no reaching into `rtc` internals — and each run
 //! exercises the whole crypto surface of a connection:
 //!
 //! * **ICE / STUN** — connectivity checks are authenticated with MESSAGE-INTEGRITY (HMAC-SHA1),

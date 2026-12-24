@@ -58,7 +58,7 @@ fn both_built_ins_are_available_together() {
 
 /// With no built-in compiled, resolution fails with a diagnosable error rather than panicking.
 /// An application in this configuration supplies its own provider through
-/// `SettingEngine::set_crypto_provider`.
+/// `SettingEngineBuilder::with_crypto_provider`.
 #[cfg(not(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs")))]
 #[test]
 fn no_built_in_reports_an_actionable_error() {
