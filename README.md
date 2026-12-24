@@ -117,7 +117,8 @@ The runtime features are **additive**: each one only makes a built-in runtime *a
 and a single process can drive different connections on different runtimes.
 
 The crypto features work the same way. Enabling both compiles both providers, and `ring` stays the default selection —
-so a dependency that turns on `crypto-aws-lc-rs` cannot silently change which one your application runs. Building with
+so a dependency that turns on `crypto-aws-lc-rs` cannot silently change which one your application runs. This holds for
+TURN over TLS too. Building with
 neither compiles no provider, and you supply your own.
 
 **Bringing your own runtime.** The built-ins are not privileged — implement `webrtc::runtime::Runtime` and pass it per

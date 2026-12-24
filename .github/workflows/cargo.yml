@@ -98,6 +98,9 @@ jobs:
           # `tests/turn_over_tls.rs`, which skips at run time without a TURN server.
           - name: turn-tls test support, ring
             args: --no-default-features --features runtime-tokio,crypto-ring,turn-tls-test-support
+          # With both, TLS runs on `ring`, as the rest does.
+          - name: turn-tls test support, ring + aws-lc-rs
+            args: --features crypto-aws-lc-rs,turn-tls-test-support
           # The TLS test support needs a built-in provider, so the tests that use it are
           # `#[cfg]`-ed out here; this guards that gating, so `--all-targets` still compiles.
           - name: turn-tls test support, no built-in provider

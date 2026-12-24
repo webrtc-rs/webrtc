@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `turns:` servers are reached with the post-quantum key exchange X25519MLKEM768 with `crypto-ring` too, if the server
+  has it. With both crypto features on, `TurnTlsConfig::new` uses `ring` and no longer `aws-lc-rs`.
 - The crate states the oldest Rust it supports, which is 1.89. `docs/semver.md` says which Cargo features the
   stability policy covers.
 - **BREAKING:** `webrtc::error::Error` has 286 variants less. Nothing in rtc or this crate used them; the
