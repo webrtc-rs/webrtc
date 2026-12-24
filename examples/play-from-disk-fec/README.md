@@ -73,7 +73,7 @@ Two interceptors do the work, and their order is the whole point:
 | Slot | Interceptor | Role |
 |---|---|---|
 | `Slot::FecEncoder` | `FlexFec03Send` | builds the repair block |
-| … | everything `register_default_interceptors` adds, plus congestion control | |
+| … | everything `register_default_interceptors` adds | |
 | `Slot::Wire.app_side(1)` | `DropFilter` (in this example) | the "network", discarding media packets |
 
 The write walk runs from the application down to the wire, so what is closer to the application is reached first. The
