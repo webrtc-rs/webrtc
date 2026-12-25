@@ -139,7 +139,11 @@ impl SettingEngine {
         self.detach.data_channels = true;
     }
 
-    /// Disable SRTP negotiation for data-only peers. RTP and RTCP remain unavailable.
+    /// Disable SRTP negotiation for data-only peers. RTP and RTCP remain unavailable, also for media
+    /// that is added after the connection is established.
+    ///
+    /// This has no effect on a connection that starts with an audio or video section, because
+    /// DTLS-SRTP must be offered for media (RFC 8827 section 6.5).
     pub fn disable_srtp(&mut self, disable: bool) {
         self.disable_srtp = disable;
     }

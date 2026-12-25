@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use dtls::extension::extension_use_srtp::SrtpProtectionProfile;
 use interceptor::registry::Registry;
 use media::Sample;
 use portable_atomic::AtomicU32;
@@ -1363,10 +1364,16 @@ async fn test_set_configuration_that_fails_changes_nothing() -> Result<()> {
 
 #[tokio::test]
 async fn test_data_channel_optional_srtp() -> Result<()> {
-    for (audio, disable_srtp) in [(false, true), (true, true), (true, false)] {
+    for (audio, disable_srtp, shared_profile) in [
+        (false, true, true),
+        (true, false, false),
+        // SRTP stays on for a connection with media.
+        (true, true, true),
+        (true, false, true),
+    ] {
         tokio::time::timeout(
             Duration::from_secs(15),
-            check_optional_srtp(audio, disable_srtp),
+            check_optional_srtp(audio, disable_srtp, shared_profile),
         )
         .await
         .expect("data channel or media timed out")?;
@@ -1374,7 +1381,7 @@ async fn test_data_channel_optional_srtp() -> Result<()> {
     Ok(())
 }
 
-async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
+async fn check_optional_srtp(audio: bool, disable_srtp: bool, shared_profile: bool) -> Result<()> {
     use crate::api::media_engine::MIME_TYPE_OPUS;
     use crate::track::track_local::TrackLocalWriter;
     use rtcp::receiver_report::ReceiverReport;
@@ -1392,7 +1399,14 @@ async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
     let mut settings = SettingEngine::default();
     settings.set_answering_dtls_role(DTLSRole::Server)?;
     settings.disable_srtp(disable_srtp);
-    let mut client = peer(SettingEngine::default())?
+    let mut client_settings = SettingEngine::default();
+    if !shared_profile {
+        let [a, b] = mismatched_srtp_profiles();
+        client_settings.set_srtp_protection_profiles(a);
+        settings.set_srtp_protection_profiles(b);
+    }
+    let no_srtp = !shared_profile || (disable_srtp && !audio);
+    let mut client = peer(client_settings)?
         .new_peer_connection(Default::default())
         .await?;
     let mut server = peer(settings)?
@@ -1434,7 +1448,7 @@ async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
             })
         }));
     }
-    if audio && disable_srtp {
+    if audio && no_srtp {
         let sender = &client.get_senders().await[0];
         let receiver = &client.get_receivers().await[0];
         let (sent, received, signaled) = tokio::join!(
@@ -1453,9 +1467,9 @@ async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
     for pc in [&client, &server] {
         let dtls = pc.dtls_transport();
         assert_eq!(dtls.state(), RTCDtlsTransportState::Connected);
-        assert_eq!(dtls.get_srtp_session().await.is_none(), disable_srtp);
-        assert_eq!(dtls.get_srtcp_session().await.is_none(), disable_srtp);
-        if disable_srtp {
+        assert_eq!(dtls.get_srtp_session().await.is_none(), no_srtp);
+        assert_eq!(dtls.get_srtcp_session().await.is_none(), no_srtp);
+        if no_srtp {
             assert_eq!(
                 pc.write_rtcp(&[Box::new(ReceiverReport::default())]).await,
                 Err(Error::ErrNoSRTPProtectionProfile)
@@ -1467,7 +1481,7 @@ async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
         packet.header.version = 2;
         packet.payload = Bytes::from_static(b"audio");
         let written = track.write_rtp(&packet).await;
-        if disable_srtp {
+        if no_srtp {
             assert_eq!(written, Err(Error::ErrNoSRTPProtectionProfile));
             assert!(matches!(
                 client.get_senders().await[0].read_rtcp().await,
@@ -1506,5 +1520,92 @@ async fn check_optional_srtp(audio: bool, disable_srtp: bool) -> Result<()> {
     assert_eq!(rx.recv().await.unwrap(), "pong");
     assert!(audio_rx.try_recv().is_err());
     close_pair_now(&client, &server).await;
+    Ok(())
+}
+
+fn mismatched_srtp_profiles() -> [Vec<SrtpProtectionProfile>; 2] {
+    [
+        vec![SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm],
+        vec![SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80],
+    ]
+}
+
+/// A connection for media only fails without SRTP, whichever side finds out: the one that rejects
+/// the peer's profiles, or a DTLS server whose client does not offer `use_srtp`.
+#[tokio::test]
+async fn test_media_only_requires_srtp() -> Result<()> {
+    for client_offers_srtp in [true, false] {
+        let peer = |profiles, disable_srtp| {
+            let mut media = MediaEngine::default();
+            media.register_default_codecs()?;
+            let mut settings = SettingEngine::default();
+            settings.set_srtp_protection_profiles(profiles);
+            settings.disable_srtp(disable_srtp);
+            Ok::<_, Error>(
+                APIBuilder::new()
+                    .with_media_engine(media)
+                    .with_setting_engine(settings)
+                    .build(),
+            )
+        };
+        let [a, b] = mismatched_srtp_profiles();
+        let offerer = peer(a, false)?
+            .new_peer_connection(Default::default())
+            .await?;
+        // The answerer is the DTLS client.
+        let answerer = peer(b, !client_offers_srtp)?
+            .new_peer_connection(Default::default())
+            .await?;
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel();
+        offerer.on_peer_connection_state_change(Box::new(move |state| {
+            let _ = state_tx.send(state);
+            Box::pin(async {})
+        }));
+
+        offerer
+            .add_transceiver_from_kind(RTPCodecType::Audio, None)
+            .await?;
+        let offer = offerer.create_offer(None).await?;
+        let mut gathered = offerer.gathering_complete_promise().await;
+        offerer.set_local_description(offer).await?;
+        let _ = gathered.recv().await;
+        answerer
+            .set_remote_description(offerer.local_description().await.unwrap())
+            .await?;
+        if !client_offers_srtp {
+            // As a peer that leaves out use_srtp although there is media.
+            answerer
+                .dtls_transport()
+                .set_negotiated_sections(false, false);
+        }
+        let answer = answerer.create_answer(None).await?;
+        let mut gathered = answerer.gathering_complete_promise().await;
+        answerer.set_local_description(answer).await?;
+        let _ = gathered.recv().await;
+        offerer
+            .set_remote_description(answerer.local_description().await.unwrap())
+            .await?;
+
+        let state = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let state = state_rx.recv().await.unwrap();
+                if matches!(
+                    state,
+                    RTCPeerConnectionState::Connected | RTCPeerConnectionState::Failed
+                ) {
+                    break state;
+                }
+            }
+        })
+        .await
+        .expect("the connection did not settle");
+        assert_eq!(state, RTCPeerConnectionState::Failed);
+        assert_eq!(
+            offerer.dtls_transport().state(),
+            RTCDtlsTransportState::Failed
+        );
+        let _ = offerer.close().await;
+        let _ = answerer.close().await;
+    }
     Ok(())
 }

@@ -200,13 +200,21 @@ impl Flight for Flight3 {
                         ) {
                             Ok(profile) => profile,
                             Err(_) => {
+                                // RFC 5246 section 7.4.1.4: an extension that the client did not
+                                // offer has its own alert.
+                                let alert_description =
+                                    if cfg.local_srtp_protection_profiles.is_empty() {
+                                        AlertDescription::UnsupportedExtension
+                                    } else {
+                                        AlertDescription::IllegalParameter
+                                    };
                                 return Err((
                                     Some(Alert {
                                         alert_level: AlertLevel::Fatal,
-                                        alert_description: AlertDescription::IllegalParameter,
+                                        alert_description,
                                     }),
                                     Some(Error::ErrClientNoMatchingSrtpProfile),
-                                ))
+                                ));
                             }
                         };
                         state.srtp_protection_profile = profile;

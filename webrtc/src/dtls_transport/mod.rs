@@ -69,6 +69,10 @@ pub struct RTCDtlsTransport {
     pub(crate) remote_parameters: Mutex<DTLSParameters>,
     pub(crate) remote_certificate: Mutex<Bytes>,
     pub(crate) state: AtomicU8, //DTLSTransportState,
+    /// The connection starts with an audio or video section, so it offers SRTP.
+    has_media: AtomicBool,
+    /// The connection is for media only, so it is of no use without SRTP.
+    srtp_required: AtomicBool,
     srtp_missing: AtomicBool,
     pub(crate) on_state_change_handler: ArcSwapOption<Mutex<OnDTLSTransportStateChangeHdlrFn>>,
     pub(crate) conn: Mutex<Option<Arc<DTLSConn>>>,
@@ -174,6 +178,13 @@ impl RTCDtlsTransport {
     pub async fn get_remote_certificate(&self) -> Bytes {
         let remote_certificate = self.remote_certificate.lock().await;
         remote_certificate.clone()
+    }
+
+    /// Tells what the connection is for, before it starts.
+    pub(crate) fn set_negotiated_sections(&self, has_media: bool, has_data: bool) {
+        self.has_media.store(has_media, Ordering::SeqCst);
+        self.srtp_required
+            .store(has_media && !has_data, Ordering::SeqCst);
     }
 
     pub(crate) fn check_srtp_profile(&self) -> Result<()> {
@@ -368,7 +379,10 @@ impl RTCDtlsTransport {
             self.role().await,
             dtls::config::Config {
                 certificates: vec![certificate],
-                srtp_protection_profiles: if self.setting_engine.disable_srtp {
+                // RFC 8827 section 6.5: DTLS-SRTP MUST be offered for every media channel.
+                srtp_protection_profiles: if self.setting_engine.disable_srtp
+                    && !self.has_media.load(Ordering::SeqCst)
+                {
                     vec![]
                 } else if self.setting_engine.srtp_protection_profiles.is_empty() {
                     default_srtp_protection_profiles()
@@ -385,6 +399,7 @@ impl RTCDtlsTransport {
 
     /// start DTLS transport negotiation with the parameters of the remote DTLS transport
     pub async fn start(&self, remote_parameters: DTLSParameters) -> Result<()> {
+        let srtp_required = self.srtp_required.load(Ordering::SeqCst);
         let dtls_conn_result = if let Some(dtls_endpoint) =
             self.ice_transport.new_endpoint(Box::new(match_dtls)).await
         {
@@ -395,13 +410,12 @@ impl RTCDtlsTransport {
 
             // Connect as DTLS Client/Server, function is blocking and we
             // must not hold the DTLSTransport lock
-            DTLSConn::new_with_optional_srtp(
-                dtls_endpoint,
-                dtls_config,
-                role == DTLSRole::Client,
-                None,
-            )
-            .await
+            let is_client = role == DTLSRole::Client;
+            if srtp_required {
+                DTLSConn::new(dtls_endpoint, dtls_config, is_client, None).await
+            } else {
+                DTLSConn::new_with_optional_srtp(dtls_endpoint, dtls_config, is_client, None).await
+            }
         } else {
             Err(dtls::Error::Other(
                 "ice_transport.new_endpoint failed".to_owned(),
@@ -457,6 +471,15 @@ impl RTCDtlsTransport {
             }
             SrtpProtectionProfile::Unsupported => None,
         };
+        if profile.is_none() && srtp_required {
+            // The client did not offer use_srtp at all, which `DTLSConn::new` accepts.
+            if let Err(err) = dtls_conn.close().await {
+                log::error!("{err}");
+            }
+
+            self.state_change(RTCDtlsTransportState::Failed).await;
+            return Err(Error::ErrNoSRTPProtectionProfile);
+        }
         *self.conn.lock().await = Some(Arc::new(dtls_conn));
         if profile.is_none() {
             self.srtp_missing.store(true, Ordering::SeqCst);
