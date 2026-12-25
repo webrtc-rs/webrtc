@@ -6,13 +6,19 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use stun::attributes::ATTR_USERNAME;
+use stun::fingerprint::FINGERPRINT;
+use stun::integrity::MessageIntegrity;
 use stun::message::*;
+use stun::textattrs::Username;
 use tokio::net::UdpSocket;
 use util::Conn;
 
 use super::*;
 use crate::candidate::candidate_base::*;
 use crate::candidate::candidate_host::*;
+use crate::control::{AttrControlled, AttrControlling};
+use crate::priority::PriorityAttr;
 
 /// A UDP conn whose writes never complete, like a socket that stopped reporting writable.
 struct NeverWritableConn {
@@ -76,6 +82,37 @@ fn binding_request() -> Message {
     msg.build(&[Box::new(BINDING_REQUEST), Box::new(TransactionId::new())])
         .unwrap();
     msg
+}
+
+/// A connectivity check that `agent` accepts from its peer.
+async fn inbound_check(agent: &Agent) -> Message {
+    let role: Box<dyn Setter> = if agent.internal.is_controlling.load(Ordering::SeqCst) {
+        Box::new(AttrControlled(1))
+    } else {
+        Box::new(AttrControlling(1))
+    };
+    let (username, local_pwd) = {
+        let mut ufrag_pwd = agent.internal.ufrag_pwd.lock().await;
+        ufrag_pwd.remote_ufrag = "remote".to_owned();
+        ufrag_pwd.remote_pwd = "remotepassword".to_owned();
+        (
+            format!("{}:remote", ufrag_pwd.local_ufrag),
+            ufrag_pwd.local_pwd.clone(),
+        )
+    };
+    let mut message = Message::new();
+    message
+        .build(&[
+            Box::new(BINDING_REQUEST),
+            Box::new(TransactionId::new()),
+            Box::new(Username::new(ATTR_USERNAME, username)),
+            role,
+            Box::new(PriorityAttr(1)),
+            Box::new(MessageIntegrity::new_short_term_integrity(local_pwd)),
+            Box::new(FINGERPRINT),
+        ])
+        .unwrap();
+    message
 }
 
 #[tokio::test]
@@ -147,14 +184,7 @@ async fn test_never_writable_local_socket_does_not_stop_checks_on_other_pairs() 
 
 #[tokio::test]
 async fn test_shared_address_pair_stats() -> Result<()> {
-    use stun::attributes::ATTR_USERNAME;
-    use stun::fingerprint::FINGERPRINT;
-    use stun::integrity::MessageIntegrity;
-    use stun::textattrs::Username;
-
     use crate::candidate::candidate_peer_reflexive::CandidatePeerReflexiveConfig;
-    use crate::control::AttrControlling;
-    use crate::priority::PriorityAttr;
 
     let a = Agent::new(AgentConfig::default()).await?;
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
@@ -197,25 +227,7 @@ async fn test_shared_address_pair_stats() -> Result<()> {
         .await;
     assert!(a.internal.validate_non_stun_traffic(&local, addr, 13).await);
 
-    let (username, local_pwd) = {
-        let mut ufrag_pwd = a.internal.ufrag_pwd.lock().await;
-        ufrag_pwd.remote_ufrag = "remote".to_owned();
-        ufrag_pwd.remote_pwd = "remotepassword".to_owned();
-        (
-            format!("{}:remote", ufrag_pwd.local_ufrag),
-            ufrag_pwd.local_pwd.clone(),
-        )
-    };
-    let mut check = Message::new();
-    check.build(&[
-        Box::new(BINDING_REQUEST),
-        Box::new(TransactionId::new()),
-        Box::new(Username::new(ATTR_USERNAME, username)),
-        Box::new(AttrControlling(1)),
-        Box::new(PriorityAttr(1)),
-        Box::new(MessageIntegrity::new_short_term_integrity(local_pwd)),
-        Box::new(FINGERPRINT),
-    ])?;
+    let mut check = inbound_check(&a).await;
     // One check while the peer-reflexive pair is selected, and two once no pair is.
     a.internal.handle_inbound(&mut check, &local, addr).await;
     a.internal.set_selected_pair(None).await;
@@ -276,5 +288,43 @@ async fn test_consent_request_stats() -> Result<()> {
     }
     assert_eq!(counts, [(2, 1), (0, 0)]);
     a.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_first_check_from_an_unknown_address_is_counted_with_its_response() -> Result<()> {
+    for controlling in [true, false] {
+        let a = Agent::new(AgentConfig::default()).await?;
+        a.internal
+            .is_controlling
+            .store(controlling, Ordering::SeqCst);
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let local = host_candidate(socket.local_addr()?, Some(Arc::new(socket)));
+        let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+
+        let mut check = inbound_check(&a).await;
+        a.internal
+            .handle_inbound(&mut check, &local, receiver.local_addr()?)
+            .await;
+
+        let pairs = a.get_candidate_pairs_stats().await;
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(
+            (pairs[0].requests_received, pairs[0].responses_sent),
+            (1, 1)
+        );
+        a.close().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_write_without_a_socket_is_not_counted() -> Result<()> {
+    let local = host_candidate("127.0.0.1:9".parse().unwrap(), None);
+    let remote = host_candidate("127.0.0.1:10".parse().unwrap(), None);
+    let pair = CandidatePair::new(local, remote, true);
+    assert_eq!(pair.write(&[0u8; 10]).await?, 0);
+    let stats = pair.stats.lock();
+    assert_eq!((stats.packets_sent, stats.bytes_sent), (0, 0));
     Ok(())
 }

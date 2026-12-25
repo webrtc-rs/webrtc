@@ -363,6 +363,11 @@ impl ControllingSelector for AgentInternal {
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
     ) {
+        if self.find_pair(local, remote).await.is_none() {
+            log::trace!("controllingSelector: addPair");
+            self.add_pair(local.clone(), remote.clone()).await;
+        }
+
         self.send_binding_success(m, local, remote).await;
         log::trace!("controllingSelector: sendBindingSuccess");
 
@@ -401,9 +406,6 @@ impl ControllingSelector for AgentInternal {
                     log::trace!("No best pair available");
                 }
             }
-        } else {
-            log::trace!("controllingSelector: addPair");
-            self.add_pair(local.clone(), remote.clone()).await;
         }
     }
 }

@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use turn::auth::AuthHandler;
+use util::Conn;
 
 use super::*;
 use crate::agent::agent_config::AgentConfig;
@@ -101,10 +102,30 @@ async fn test_relay_only_connection() -> Result<(), Error> {
     let (b_notifier, mut b_connected) = on_connected();
     b_agent.on_connection_state_change(b_notifier);
 
-    connect_with_vnet(&a_agent, &b_agent).await?;
+    let (a_conn, b_conn) = connect_with_vnet(&a_agent, &b_agent).await?;
 
     let _ = a_connected.recv().await;
     let _ = b_connected.recv().await;
+
+    a_conn.send(&[0u8; 10]).await?;
+    let mut buf = [0u8; 100];
+    assert_eq!(b_conn.recv(&mut buf).await?, 10);
+
+    let a_pairs = a_agent.get_candidate_pairs_stats().await;
+    let b_pairs = b_agent.get_candidate_pairs_stats().await;
+    // The sizes don't include the TURN framing.
+    let sent = a_pairs.iter().find(|p| p.packets_sent > 0).unwrap();
+    assert_eq!((sent.packets_sent, sent.bytes_sent), (1, 10));
+    let received = b_pairs.iter().find(|p| p.packets_received > 0).unwrap();
+    assert_eq!(
+        (received.packets_received, received.bytes_received),
+        (1, 10)
+    );
+    for pair in [sent, received] {
+        assert!(pair.requests_sent > 0);
+        assert!(pair.requests_sent >= pair.responses_received);
+        assert!(pair.responses_sent > 0);
+    }
 
     a_agent.close().await?;
     b_agent.close().await?;

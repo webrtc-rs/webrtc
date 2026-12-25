@@ -326,10 +326,13 @@ impl CandidatePair {
 
     pub async fn write(&self, b: &[u8]) -> Result<usize> {
         let n = self.local.write_to(b, &*self.remote).await?;
-        let mut stats = self.stats.lock();
-        stats.packets_sent = stats.packets_sent.saturating_add(1);
-        stats.bytes_sent += n as u64;
-        stats.last_packet_sent_timestamp = tokio::time::Instant::now();
+        // A relay candidate also counts its TURN framing, and one without a socket returns 0.
+        if n >= b.len() {
+            let mut stats = self.stats.lock();
+            stats.packets_sent = stats.packets_sent.saturating_add(1);
+            stats.bytes_sent += b.len() as u64;
+            stats.last_packet_sent_timestamp = tokio::time::Instant::now();
+        }
         Ok(n)
     }
 

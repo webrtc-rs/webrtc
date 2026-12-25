@@ -1106,7 +1106,8 @@ impl AgentInternal {
             tokio::time::timeout(STUN_SEND_TIMEOUT, write).await
         };
         match result {
-            Ok(Ok(n)) => return n == msg.raw.len(),
+            // A relay candidate also counts its TURN framing, and one without a socket returns 0.
+            Ok(Ok(n)) => return n >= msg.raw.len(),
             Ok(Err(err)) => {
                 log::trace!(
                     "[{}]: failed to send STUN message: {}",
