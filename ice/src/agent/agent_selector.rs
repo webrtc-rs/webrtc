@@ -27,7 +27,7 @@ trait ControllingSelector {
         &self,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    );
+    ) -> bool;
     async fn handle_success_response(
         &self,
         m: &Message,
@@ -53,7 +53,7 @@ trait ControlledSelector {
         &self,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    );
+    ) -> bool;
     async fn handle_success_response(
         &self,
         m: &Message,
@@ -183,11 +183,11 @@ impl AgentInternal {
         &self,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    ) {
+    ) -> bool {
         if self.is_controlling.load(Ordering::SeqCst) {
-            ControllingSelector::ping_candidate(self, local, remote).await;
+            ControllingSelector::ping_candidate(self, local, remote).await
         } else {
-            ControlledSelector::ping_candidate(self, local, remote).await;
+            ControlledSelector::ping_candidate(self, local, remote).await
         }
     }
 
@@ -281,7 +281,7 @@ impl ControllingSelector for AgentInternal {
         &self,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    ) {
+    ) -> bool {
         let (msg, result) = {
             let ufrag_pwd = self.ufrag_pwd.lock().await;
             let username = ufrag_pwd.remote_ufrag.clone() + ":" + ufrag_pwd.local_ufrag.as_str();
@@ -302,8 +302,9 @@ impl ControllingSelector for AgentInternal {
 
         if let Err(err) = result {
             log::error!("{err}");
+            false
         } else {
-            self.send_binding_request(&msg, local, remote).await;
+            self.send_binding_request(&msg, local, remote).await
         }
     }
 
@@ -429,7 +430,7 @@ impl ControlledSelector for AgentInternal {
         &self,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    ) {
+    ) -> bool {
         let (msg, result) = {
             let ufrag_pwd = self.ufrag_pwd.lock().await;
             let username = ufrag_pwd.remote_ufrag.clone() + ":" + ufrag_pwd.local_ufrag.as_str();
@@ -450,8 +451,9 @@ impl ControlledSelector for AgentInternal {
 
         if let Err(err) = result {
             log::error!("{err}");
+            false
         } else {
-            self.send_binding_request(&msg, local, remote).await;
+            self.send_binding_request(&msg, local, remote).await
         }
     }
 

@@ -486,19 +486,7 @@ impl AgentInternal {
     /// ICE consent freshness per RFC 7675. Unlike the previous implementation, this fires
     /// regardless of media traffic — SRTP/SRTCP packets do NOT satisfy consent.
     pub(crate) async fn check_keepalive(&self) {
-        let (local, remote) = {
-            let selected_pair = self.agent_conn.selected_pair.load();
-            (*selected_pair)
-                .as_ref()
-                .map_or((None, None), |selected_pair| {
-                    (
-                        Some(selected_pair.local.clone()),
-                        Some(selected_pair.remote.clone()),
-                    )
-                })
-        };
-
-        if let (Some(local), Some(remote)) = (local, remote) {
+        if let Some(pair) = self.agent_conn.get_selected_pair() {
             if self.keepalive_interval != Duration::from_secs(0) {
                 let now_nanos = SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -512,7 +500,9 @@ impl AgentInternal {
                     self.last_consent_ping.store(now_nanos, Ordering::SeqCst);
                     // Use binding request (not indication) to maintain consent freshness.
                     // See https://tools.ietf.org/html/rfc7675
-                    self.ping_candidate(&local, &remote).await;
+                    if self.ping_candidate(&pair.local, &pair.remote).await {
+                        pair.stats.lock().consent_requests_sent += 1;
+                    }
                 }
             }
         }
@@ -728,12 +718,13 @@ impl AgentInternal {
         peer_reflexive
     }
 
+    /// Sends a connectivity check, and returns whether it was sent.
     pub(crate) async fn send_binding_request(
         &self,
         m: &Message,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    ) {
+    ) -> bool {
         log::trace!(
             "[{}]: ping STUN from {} to {}",
             self.get_name(),
@@ -756,16 +747,18 @@ impl AgentInternal {
             });
         }
 
-        if self.send_stun(m, local, remote).await {
-            if let Some(pair) = pair {
-                let mut stats = pair.stats.lock();
-                stats.requests_sent += 1;
-                stats.last_request_timestamp = timestamp;
-                if stats.requests_sent == 1 {
-                    stats.first_request_timestamp = timestamp;
-                }
+        if !self.send_stun(m, local, remote).await {
+            return false;
+        }
+        if let Some(pair) = pair {
+            let mut stats = pair.stats.lock();
+            stats.requests_sent += 1;
+            stats.last_request_timestamp = timestamp;
+            if stats.requests_sent == 1 {
+                stats.first_request_timestamp = timestamp;
             }
         }
+        true
     }
 
     pub(crate) async fn send_binding_success(
@@ -802,7 +795,7 @@ impl AgentInternal {
                 err
             );
         } else if self.send_stun(&out, local, remote).await {
-            if let Some(pair) = self.find_pair(local, remote).await {
+            if let Some(pair) = self.find_pair_for_inbound(local, addr).await {
                 pair.stats.lock().responses_sent += 1;
             }
         }
@@ -1003,7 +996,7 @@ impl AgentInternal {
 
             if let Some(rc) = &remote_candidate {
                 self.handle_binding_request(m, local, rc).await;
-                if let Some(pair) = self.find_pair(local, rc).await {
+                if let Some(pair) = self.find_pair_for_inbound(local, remote).await {
                     pair.stats.lock().requests_received += 1;
                 }
             }
@@ -1035,6 +1028,30 @@ impl AgentInternal {
         found
     }
 
+    /// Finds the pair whose stats count what arrives on `local` from `remote`. Several remote
+    /// candidates can share an address, so this is the selected pair if it matches, and otherwise
+    /// a pair with a signaled candidate over one with a peer-reflexive candidate.
+    async fn find_pair_for_inbound(
+        &self,
+        local: &Arc<dyn Candidate + Send + Sync>,
+        remote: SocketAddr,
+    ) -> Option<Arc<CandidatePair>> {
+        let matches = |p: &CandidatePair| Arc::ptr_eq(&p.local, local) && p.remote.addr() == remote;
+
+        if let Some(pair) = self.agent_conn.get_selected_pair() {
+            if matches(&pair) {
+                return Some(pair);
+            }
+        }
+
+        let checklist = self.agent_conn.checklist.lock().await;
+        checklist
+            .iter()
+            .filter(|p| matches(p))
+            .min_by_key(|p| p.remote.candidate_type() == CandidateType::PeerReflexive)
+            .cloned()
+    }
+
     /// Processes non STUN traffic from a remote candidate, and returns true if it is an actual
     /// remote candidate.
     pub(crate) async fn validate_non_stun_traffic(
@@ -1047,19 +1064,7 @@ impl AgentInternal {
             return false;
         }
 
-        let pair = match self.agent_conn.get_selected_pair() {
-            Some(pair) if Arc::ptr_eq(&pair.local, local) && pair.remote.addr() == remote => {
-                Some(pair)
-            }
-            _ => {
-                let checklist = self.agent_conn.checklist.lock().await;
-                checklist
-                    .iter()
-                    .filter(|p| Arc::ptr_eq(&p.local, local) && p.remote.addr() == remote)
-                    .min_by_key(|p| p.remote.candidate_type() == CandidateType::PeerReflexive)
-                    .cloned()
-            }
-        };
+        let pair = self.find_pair_for_inbound(local, remote).await;
         if let Some(pair) = pair {
             let mut stats = pair.stats.lock();
             stats.packets_received = stats.packets_received.saturating_add(1);

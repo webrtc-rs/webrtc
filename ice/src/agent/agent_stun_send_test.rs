@@ -147,7 +147,14 @@ async fn test_never_writable_local_socket_does_not_stop_checks_on_other_pairs() 
 
 #[tokio::test]
 async fn test_shared_address_pair_stats() -> Result<()> {
+    use stun::attributes::ATTR_USERNAME;
+    use stun::fingerprint::FINGERPRINT;
+    use stun::integrity::MessageIntegrity;
+    use stun::textattrs::Username;
+
     use crate::candidate::candidate_peer_reflexive::CandidatePeerReflexiveConfig;
+    use crate::control::AttrControlling;
+    use crate::priority::PriorityAttr;
 
     let a = Agent::new(AgentConfig::default()).await?;
     let socket = UdpSocket::bind("127.0.0.1:0").await?;
@@ -172,6 +179,9 @@ async fn test_shared_address_pair_stats() -> Result<()> {
     a.internal.add_pair(local.clone(), prflx.clone()).await;
     let selected = a.internal.find_pair(&local, &prflx).await.unwrap();
     a.internal.set_selected_pair(Some(selected)).await;
+    // Everything below happens after the timestamps the pairs were created with.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let started = tokio::time::Instant::now();
 
     let request = binding_request();
     a.internal
@@ -186,8 +196,33 @@ async fn test_shared_address_pair_stats() -> Result<()> {
         .handle_success_response(&response, &local, &host, addr)
         .await;
     assert!(a.internal.validate_non_stun_traffic(&local, addr, 13).await);
+
+    let (username, local_pwd) = {
+        let mut ufrag_pwd = a.internal.ufrag_pwd.lock().await;
+        ufrag_pwd.remote_ufrag = "remote".to_owned();
+        ufrag_pwd.remote_pwd = "remotepassword".to_owned();
+        (
+            format!("{}:remote", ufrag_pwd.local_ufrag),
+            ufrag_pwd.local_pwd.clone(),
+        )
+    };
+    let mut check = Message::new();
+    check.build(&[
+        Box::new(BINDING_REQUEST),
+        Box::new(TransactionId::new()),
+        Box::new(Username::new(ATTR_USERNAME, username)),
+        Box::new(AttrControlling(1)),
+        Box::new(PriorityAttr(1)),
+        Box::new(MessageIntegrity::new_short_term_integrity(local_pwd)),
+        Box::new(FINGERPRINT),
+    ])?;
+    // One check while the peer-reflexive pair is selected, and two once no pair is.
+    a.internal.handle_inbound(&mut check, &local, addr).await;
     a.internal.set_selected_pair(None).await;
     assert!(a.internal.validate_non_stun_traffic(&local, addr, 7).await);
+    for _ in 0..2 {
+        a.internal.handle_inbound(&mut check, &local, addr).await;
+    }
 
     let pairs = a.get_candidate_pairs_stats().await;
     assert_eq!(pairs.len(), 2);
@@ -202,7 +237,44 @@ async fn test_shared_address_pair_stats() -> Result<()> {
     assert_eq!((first.packets_received, first.bytes_received), (1, 13));
     assert_eq!((second.packets_received, second.bytes_received), (1, 7));
     assert_eq!((first.requests_sent, first.responses_received), (1, 1));
-    assert_eq!((second.requests_sent, second.responses_received), (0, 0));
+    assert_eq!(second.responses_received, 0);
+    assert_eq!((first.requests_received, first.responses_sent), (1, 1));
+    assert_eq!((second.requests_received, second.responses_sent), (2, 2));
+    assert!(first.first_request_timestamp >= started);
+    assert!(first.last_request_timestamp >= first.first_request_timestamp);
+    assert!(first.last_response_timestamp >= first.last_request_timestamp);
+    assert!(first.last_packet_received_timestamp >= started);
+    assert!(second.last_packet_received_timestamp >= first.last_packet_received_timestamp);
+    assert!(first.last_packet_sent_timestamp < started);
+    a.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_consent_request_stats() -> Result<()> {
+    let a = Agent::new(AgentConfig::default()).await?;
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let local = host_candidate(socket.local_addr()?, Some(Arc::new(socket)));
+    let receiver = UdpSocket::bind("127.0.0.1:0").await?;
+    let remote = host_candidate(receiver.local_addr()?, None);
+    // A local candidate without a socket sends nothing.
+    let unsent_local = host_candidate("127.0.0.1:9".parse().unwrap(), None);
+
+    let mut counts = vec![];
+    for local in [local, unsent_local] {
+        a.internal.add_pair(local.clone(), remote.clone()).await;
+        // An ordinary check is not a consent request.
+        a.internal.ping_candidate(&local, &remote).await;
+        let pair = a.internal.find_pair(&local, &remote).await.unwrap();
+        a.internal.set_selected_pair(Some(pair.clone())).await;
+        a.internal.last_consent_ping.store(0, Ordering::SeqCst);
+        a.internal.check_keepalive().await;
+        // The keepalive interval has not passed, so this sends nothing.
+        a.internal.check_keepalive().await;
+        let stats = pair.stats.lock();
+        counts.push((stats.requests_sent, stats.consent_requests_sent));
+    }
+    assert_eq!(counts, [(2, 1), (0, 0)]);
     a.close().await?;
     Ok(())
 }
