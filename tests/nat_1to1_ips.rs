@@ -316,6 +316,12 @@ fn mdns_and_srflx_do_not_expose_the_local_ip() -> Result<()> {
         assert_eq!(mapped.related_port, 9);
         assert!(!sdp.contains("127.0.0.1"), "{sdp}");
         assert!(sdp.contains("typ srflx raddr 0.0.0.0 rport 9"), "{sdp}");
+        // Chrome rejects a description with a `tcptype` in a candidate that is not for TCP.
+        let active = sdp.lines().find(|l| l.contains("tcptype active")).unwrap();
+        assert!(
+            active.contains(" tcp ") && active.contains(".local 9 "),
+            "{active}"
+        );
         Ok(())
     })
 }
