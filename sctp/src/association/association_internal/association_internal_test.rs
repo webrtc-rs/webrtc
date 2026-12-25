@@ -883,6 +883,7 @@ async fn test_reset_requests_are_bounded() {
     assert_eq!(a.reconfig_requests.len(), MAX_EARLY_RESETS - 1);
 
     // Streams opened and reset by a peer that never answers our own resets.
+    a.gather_outbound().await;
     let first = a.my_next_rsn;
     for i in 0..1500 {
         // The application takes the stream and drops it.
@@ -1049,4 +1050,22 @@ async fn test_reset_releases_incomplete_messages() {
         let s = channels.1.try_recv().unwrap();
         assert_eq!(s.read(&mut [0; 8]).await.unwrap(), 0);
     }
+}
+
+/// The peer's reset overtook the last message of the stream. This side's reset must follow all
+/// the same, or the peer's data channel never finishes closing (RFC 8831 6.7).
+#[tokio::test]
+async fn test_held_reset_is_followed_by_own_reset() {
+    let (mut a, _channels) = established_association();
+    a.handle_data(&data_chunk(1001, 7)).await.unwrap();
+    let rsn = a.my_next_rsn;
+    a.handle_reconfig(&reset_request(1, 1002, vec![7]))
+        .await
+        .unwrap();
+    a.gather_outbound().await;
+    assert_eq!(a.my_next_rsn, rsn, "reset before the data was in");
+    a.handle_data(&data_chunk(1002, 7)).await.unwrap();
+    a.gather_outbound().await;
+    assert_eq!(a.my_next_rsn, rsn + 1);
+    assert_eq!(a.reconfigs.len(), 1);
 }
