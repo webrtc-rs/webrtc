@@ -854,6 +854,90 @@ async fn test_client_timeout() -> Result<()> {
 //use std::io::Write;
 
 #[tokio::test]
+async fn test_optional_srtp() -> Result<()> {
+    use SrtpProtectionProfile::*;
+
+    for (allow_missing_srtp, profiles) in [
+        (true, vec![]),
+        (true, vec![Srtp_Aes128_Cm_Hmac_Sha1_80]),
+        (false, vec![]),
+    ] {
+        let (a, b) = pipe();
+        let client = Config {
+            insecure_skip_verify: true,
+            srtp_protection_profiles: vec![Srtp_Aead_Aes_128_Gcm],
+            ..Default::default()
+        };
+        let server = Config {
+            certificates: vec![Certificate::generate_self_signed(vec![
+                "localhost".to_owned()
+            ])?],
+            srtp_protection_profiles: profiles,
+            ..Default::default()
+        };
+        let (client, server) = tokio::join!(
+            async {
+                if allow_missing_srtp {
+                    DTLSConn::new_with_optional_srtp(Arc::new(a), client, true, None).await
+                } else {
+                    DTLSConn::new(Arc::new(a), client, true, None).await
+                }
+            },
+            DTLSConn::new_with_optional_srtp(Arc::new(b), server, false, None)
+        );
+        if allow_missing_srtp {
+            assert_eq!(client?.selected_srtpprotection_profile(), Unsupported);
+            assert_eq!(server?.selected_srtpprotection_profile(), Unsupported);
+        } else {
+            assert!(matches!(client, Err(Error::ErrRequestedButNoSrtpExtension)));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_optional_srtp_rejects_unoffered_profile() -> Result<()> {
+    use crate::flight::flight3::Flight3;
+
+    let config = HandshakeConfig {
+        allow_missing_srtp: true,
+        local_srtp_protection_profiles: vec![SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm],
+        local_psk_callback: Some(Arc::new(psk_callback_client)),
+        ..Default::default()
+    };
+    let hello = HandshakeMessageServerHello {
+        version: PROTOCOL_VERSION1_2,
+        random: HandshakeRandom::default(),
+        cipher_suite: CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+        compression_method: default_compression_methods().ids[0],
+        extensions: vec![Extension::UseSrtp(ExtensionUseSrtp {
+            protection_profiles: vec![SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm],
+        })],
+    };
+    let mut cache = HandshakeCache::new();
+    let messages = [
+        HandshakeMessage::ServerHello(hello),
+        HandshakeMessage::ServerHelloDone(HandshakeMessageServerHelloDone {}),
+    ];
+    for (seq, message) in messages.into_iter().enumerate() {
+        let typ = message.handshake_type();
+        let mut handshake = Handshake::new(message);
+        handshake.handshake_header.message_sequence = seq as u16;
+        let mut buf = vec![];
+        handshake.marshal(&mut buf)?;
+        cache.push(buf, 0, seq as u16, typ, false).await;
+    }
+    let (mut tx, _) = mpsc::channel(1);
+    assert!(matches!(
+        Flight3
+            .parse(&mut tx, &mut State::default(), &cache, &config)
+            .await,
+        Err((_, Some(Error::ErrClientNoMatchingSrtpProfile)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_srtp_configuration() -> Result<()> {
     /*env_logger::Builder::new()
     .format(|buf, record| {

@@ -593,7 +593,8 @@ impl RTCRtpSender {
         b: &mut [u8],
     ) -> Result<(Vec<Box<dyn rtcp::packet::Packet + Send + Sync>>, Attributes)> {
         tokio::select! {
-            _ = self.wait_for_send() => {
+            result = self.transport.wait_for_media(self.wait_for_send()) => {
+                result?;
                 let rtcp_interceptor = {
                     let track_encodings = self.track_encodings.lock().await;
                     track_encodings.first().map(|e|e.rtcp_interceptor.clone())
@@ -601,7 +602,7 @@ impl RTCRtpSender {
                 let a = Attributes::new();
                 tokio::select! {
                     _ = self.internal.stop_called_rx.notified() => Err(Error::ErrClosedPipe),
-                    result = rtcp_interceptor.read(b, &a) => Ok(result?),
+                    result = rtcp_interceptor.read(b, &a) => result.map_err(Error::from_media_error),
                 }
             }
             _ = self.internal.stop_called_rx.notified() => Err(Error::ErrClosedPipe),
@@ -625,7 +626,8 @@ impl RTCRtpSender {
         rid: &str,
     ) -> Result<(Vec<Box<dyn rtcp::packet::Packet + Send + Sync>>, Attributes)> {
         tokio::select! {
-            _ = self.wait_for_send() => {
+            result = self.transport.wait_for_media(self.wait_for_send()) => {
+                result?;
                 let rtcp_interceptor = {
                     let track_encodings = self.track_encodings.lock().await;
                     track_encodings.iter().find(|e| e.track.rid() == Some(rid)).map(|e| e.rtcp_interceptor.clone())
@@ -633,7 +635,7 @@ impl RTCRtpSender {
                 let a = Attributes::new();
                 tokio::select! {
                     _ = self.internal.stop_called_rx.notified() => Err(Error::ErrClosedPipe),
-                    result = rtcp_interceptor.read(b, &a) => Ok(result?),
+                    result = rtcp_interceptor.read(b, &a) => result.map_err(Error::from_media_error),
                 }
             }
             _ = self.internal.stop_called_rx.notified() => Err(Error::ErrClosedPipe),

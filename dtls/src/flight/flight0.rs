@@ -144,7 +144,7 @@ impl Flight for Flight0 {
                             &cfg.local_srtp_protection_profiles,
                         ) {
                             state.srtp_protection_profile = profile;
-                        } else {
+                        } else if !cfg.allow_missing_srtp {
                             return Err((
                                 Some(Alert {
                                     alert_level: AlertLevel::Fatal,

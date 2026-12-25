@@ -69,7 +69,7 @@ pub struct RTCDtlsTransport {
     pub(crate) remote_parameters: Mutex<DTLSParameters>,
     pub(crate) remote_certificate: Mutex<Bytes>,
     pub(crate) state: AtomicU8, //DTLSTransportState,
-    pub(crate) srtp_protection_profile: Mutex<ProtectionProfile>,
+    srtp_missing: AtomicBool,
     pub(crate) on_state_change_handler: ArcSwapOption<Mutex<OnDTLSTransportStateChangeHdlrFn>>,
     pub(crate) conn: Mutex<Option<Arc<DTLSConn>>>,
 
@@ -81,8 +81,8 @@ pub struct RTCDtlsTransport {
     pub(crate) simulcast_streams: Mutex<HashMap<SSRC, Arc<Stream>>>,
 
     pub(crate) srtp_ready_signal: Arc<AtomicBool>,
-    pub(crate) srtp_ready_tx: Mutex<Option<mpsc::Sender<()>>>,
-    pub(crate) srtp_ready_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    srtp_ready_tx: Mutex<Option<mpsc::Sender<()>>>,
+    srtp_ready_rx: Mutex<Option<mpsc::Receiver<()>>>,
 
     pub(crate) dtls_matcher: Option<MatchFunc>,
 }
@@ -150,6 +150,7 @@ impl RTCDtlsTransport {
             let raw = rtcp::packet::marshal(pkts)?;
             Ok(srtcp_session.write(&raw, false).await?)
         } else {
+            self.check_srtp_profile()?;
             Ok(0)
         }
     }
@@ -175,12 +176,38 @@ impl RTCDtlsTransport {
         remote_certificate.clone()
     }
 
-    pub(crate) async fn start_srtp(&self) -> Result<()> {
-        let profile = {
-            let srtp_protection_profile = self.srtp_protection_profile.lock().await;
-            *srtp_protection_profile
-        };
+    pub(crate) fn check_srtp_profile(&self) -> Result<()> {
+        if self.srtp_missing.load(Ordering::SeqCst) {
+            return Err(Error::ErrNoSRTPProtectionProfile);
+        }
+        Ok(())
+    }
 
+    pub(crate) async fn wait_for_srtp(&self) {
+        let mut rx = self.srtp_ready_rx.lock().await;
+        if let Some(rx) = rx.as_mut() {
+            rx.recv().await;
+        }
+    }
+
+    pub(crate) async fn wait_for_media<F: Future>(&self, ready: F) -> Result<F::Output> {
+        tokio::pin!(ready);
+        if !self.srtp_ready_signal.load(Ordering::SeqCst) {
+            tokio::select! {
+                result = &mut ready => return Ok(result),
+                _ = self.wait_for_srtp() => {}
+            }
+        }
+        self.check_srtp_profile()?;
+        Ok(ready.await)
+    }
+
+    async fn signal_srtp_ready(&self) {
+        self.srtp_ready_signal.store(true, Ordering::SeqCst);
+        self.srtp_ready_tx.lock().await.take();
+    }
+
+    async fn start_srtp(&self, profile: ProtectionProfile) -> Result<()> {
         let mut srtp_config = srtp::config::Config {
             profile,
             ..Default::default()
@@ -262,14 +289,6 @@ impl RTCDtlsTransport {
             };
         }
 
-        {
-            let mut srtp_ready_tx = self.srtp_ready_tx.lock().await;
-            srtp_ready_tx.take();
-            if srtp_ready_tx.is_none() {
-                self.srtp_ready_signal.store(true, Ordering::SeqCst);
-            }
-        }
-
         Ok(())
     }
 
@@ -349,14 +368,12 @@ impl RTCDtlsTransport {
             self.role().await,
             dtls::config::Config {
                 certificates: vec![certificate],
-                srtp_protection_profiles: if !self
-                    .setting_engine
-                    .srtp_protection_profiles
-                    .is_empty()
-                {
-                    self.setting_engine.srtp_protection_profiles.clone()
-                } else {
+                srtp_protection_profiles: if self.setting_engine.disable_srtp {
+                    vec![]
+                } else if self.setting_engine.srtp_protection_profiles.is_empty() {
                     default_srtp_protection_profiles()
+                } else {
+                    self.setting_engine.srtp_protection_profiles.clone()
                 },
                 client_auth: ClientAuthType::RequireAnyClientCert,
                 insecure_skip_verify: true,
@@ -378,23 +395,13 @@ impl RTCDtlsTransport {
 
             // Connect as DTLS Client/Server, function is blocking and we
             // must not hold the DTLSTransport lock
-            if role == DTLSRole::Client {
-                dtls::conn::DTLSConn::new(
-                    dtls_endpoint as Arc<dyn Conn + Send + Sync>,
-                    dtls_config,
-                    true,
-                    None,
-                )
-                .await
-            } else {
-                dtls::conn::DTLSConn::new(
-                    dtls_endpoint as Arc<dyn Conn + Send + Sync>,
-                    dtls_config,
-                    false,
-                    None,
-                )
-                .await
-            }
+            DTLSConn::new_with_optional_srtp(
+                dtls_endpoint,
+                dtls_config,
+                role == DTLSRole::Client,
+                None,
+            )
+            .await
         } else {
             Err(dtls::Error::Other(
                 "ice_transport.new_endpoint failed".to_owned(),
@@ -408,33 +415,6 @@ impl RTCDtlsTransport {
                 return Err(err.into());
             }
         };
-
-        let srtp_profile = dtls_conn.selected_srtpprotection_profile();
-        {
-            let mut srtp_protection_profile = self.srtp_protection_profile.lock().await;
-            *srtp_protection_profile = match srtp_profile {
-                dtls::extension::extension_use_srtp::SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm => {
-                    srtp::protection_profile::ProtectionProfile::AeadAes128Gcm
-                }
-                dtls::extension::extension_use_srtp::SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm => {
-                    srtp::protection_profile::ProtectionProfile::AeadAes256Gcm
-                }
-                dtls::extension::extension_use_srtp::SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80 => {
-                    srtp::protection_profile::ProtectionProfile::Aes128CmHmacSha1_80
-                }
-                dtls::extension::extension_use_srtp::SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32 => {
-                    srtp::protection_profile::ProtectionProfile::Aes128CmHmacSha1_32
-                }
-                _ => {
-                    if let Err(err) = dtls_conn.close().await {
-                        log::error!("{err}");
-                    }
-
-                    self.state_change(RTCDtlsTransportState::Failed).await;
-                    return Err(Error::ErrNoSRTPProtectionProfile);
-                }
-            };
-        }
 
         // Check the fingerprint if a certificate was exchanged
         let remote_certs = &dtls_conn.connection_state().await.peer_certificates;
@@ -466,13 +446,34 @@ impl RTCDtlsTransport {
             }
         }
 
-        {
-            let mut conn = self.conn.lock().await;
-            *conn = Some(Arc::new(dtls_conn));
+        let profile = match dtls_conn.selected_srtpprotection_profile() {
+            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm => Some(ProtectionProfile::AeadAes128Gcm),
+            SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm => Some(ProtectionProfile::AeadAes256Gcm),
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80 => {
+                Some(ProtectionProfile::Aes128CmHmacSha1_80)
+            }
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32 => {
+                Some(ProtectionProfile::Aes128CmHmacSha1_32)
+            }
+            SrtpProtectionProfile::Unsupported => None,
+        };
+        *self.conn.lock().await = Some(Arc::new(dtls_conn));
+        if profile.is_none() {
+            self.srtp_missing.store(true, Ordering::SeqCst);
+            for endpoint in [&self.srtp_endpoint, &self.srtcp_endpoint] {
+                if let Some(endpoint) = endpoint.lock().await.take() {
+                    endpoint.close().await?;
+                }
+            }
+            self.signal_srtp_ready().await;
         }
         self.state_change(RTCDtlsTransportState::Connected).await;
 
-        self.start_srtp().await
+        if let Some(profile) = profile {
+            self.start_srtp(profile).await?;
+            self.signal_srtp_ready().await;
+        }
+        Ok(())
     }
 
     /// stops and closes the DTLSTransport object.
@@ -595,6 +596,7 @@ impl RTCDtlsTransport {
         Arc<srtp::stream::Stream>,
         Arc<dyn RTCPReader + Send + Sync>,
     )> {
+        self.check_srtp_profile()?;
         let srtp_session = self
             .get_srtp_session()
             .await

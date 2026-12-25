@@ -125,22 +125,17 @@ impl SrtpWriterFuture {
             }
 
             if !self.rtp_transport.srtp_ready_signal.load(Ordering::SeqCst) {
-                return Ok(());
+                return self.rtp_transport.check_srtp_profile();
             }
         } else {
-            let mut rx = self.rtp_transport.srtp_ready_rx.lock().await;
-            if let Some(srtp_ready_rx) = &mut *rx {
-                if let Some(rtp_sender) = self.rtp_sender.upgrade() {
-                    tokio::select! {
-                        _ = rtp_sender.stop_called_rx.notified()=> return Err(Error::ErrClosedPipe),
-                        _ = srtp_ready_rx.recv() =>{}
-                    }
-                } else {
-                    return Err(Error::ErrClosedPipe);
-                }
+            let rtp_sender = self.rtp_sender.upgrade().ok_or(Error::ErrClosedPipe)?;
+            tokio::select! {
+                _ = rtp_sender.stop_called_rx.notified() => return Err(Error::ErrClosedPipe),
+                _ = self.rtp_transport.wait_for_srtp() => {}
             }
         }
 
+        self.rtp_transport.check_srtp_profile()?;
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::ErrClosedPipe);
         }

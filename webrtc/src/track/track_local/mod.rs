@@ -132,6 +132,17 @@ pub trait TrackLocal {
     fn as_any(&self) -> &dyn Any;
 }
 
+fn flatten_write_errors(errors: Vec<Error>) -> Result<()> {
+    if !errors.is_empty()
+        && errors
+            .iter()
+            .all(|e| matches!(e, Error::ErrNoSRTPProtectionProfile))
+    {
+        return Err(Error::ErrNoSRTPProtectionProfile);
+    }
+    crate::error::flatten_errs(errors)
+}
+
 /// TrackBinding is a single bind for a Track
 /// Bind can be called multiple times, this stores the
 /// result for a single bind call so that it can be used when writing
@@ -189,7 +200,10 @@ impl TrackLocalWriter for InterceptorToTrackLocalWriter {
 
         let interceptor_rtp_writer = self.interceptor_rtp_writer.lock().await;
         if let Some(writer) = &*interceptor_rtp_writer {
-            Ok(writer.write(pkt, attr).await?)
+            writer
+                .write(pkt, attr)
+                .await
+                .map_err(Error::from_media_error)
         } else {
             Ok(0)
         }

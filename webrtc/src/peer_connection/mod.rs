@@ -1930,7 +1930,10 @@ impl RTCPeerConnection {
         pkts: &[Box<dyn rtcp::packet::Packet + Send + Sync>],
     ) -> Result<usize> {
         let a = Attributes::new();
-        Ok(self.interceptor_rtcp_writer.write(pkts, &a).await?)
+        self.interceptor_rtcp_writer
+            .write(pkts, &a)
+            .await
+            .map_err(Error::from_media_error)
     }
 
     /// close ends the PeerConnection

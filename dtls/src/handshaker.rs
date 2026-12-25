@@ -85,6 +85,7 @@ pub(crate) struct HandshakeConfig {
     pub(crate) local_cipher_suites: Vec<CipherSuiteId>, // Available CipherSuites
     pub(crate) local_signature_schemes: Vec<SignatureHashAlgorithm>, // Available signature schemes
     pub(crate) extended_master_secret: ExtendedMasterSecretType, // Policy for the Extended Master Support extension
+    pub(crate) allow_missing_srtp: bool,
     pub(crate) local_srtp_protection_profiles: Vec<SrtpProtectionProfile>, // Available SRTPProtectionProfiles, if empty no SRTP support
     pub(crate) server_name: String,
     pub(crate) client_auth: ClientAuthType, // If we are a client should we request a client certificate
@@ -139,6 +140,7 @@ impl Default for HandshakeConfig {
             local_cipher_suites: vec![],
             local_signature_schemes: vec![],
             extended_master_secret: ExtendedMasterSecretType::Disable,
+            allow_missing_srtp: false,
             local_srtp_protection_profiles: vec![],
             server_name: String::new(),
             client_auth: ClientAuthType::NoClientCert,

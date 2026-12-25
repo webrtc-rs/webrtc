@@ -184,9 +184,30 @@ impl Conn for DTLSConn {
 impl DTLSConn {
     pub async fn new(
         conn: Arc<dyn Conn + Send + Sync>,
+        config: Config,
+        is_client: bool,
+        initial_state: Option<State>,
+    ) -> Result<Self> {
+        Self::new_inner(conn, config, is_client, initial_state, false).await
+    }
+
+    /// Allow DTLS without SRTP when the server omits use_srtp or no offered profile
+    /// matches on the server (RFC 5764 section 4.1.1). An unoffered selection still fails.
+    pub async fn new_with_optional_srtp(
+        conn: Arc<dyn Conn + Send + Sync>,
+        config: Config,
+        is_client: bool,
+        initial_state: Option<State>,
+    ) -> Result<Self> {
+        Self::new_inner(conn, config, is_client, initial_state, true).await
+    }
+
+    async fn new_inner(
+        conn: Arc<dyn Conn + Send + Sync>,
         mut config: Config,
         is_client: bool,
         initial_state: Option<State>,
+        allow_missing_srtp: bool,
     ) -> Result<Self> {
         validate_config(is_client, &config)?;
 
@@ -246,6 +267,7 @@ impl DTLSConn {
             local_cipher_suites,
             local_signature_schemes,
             extended_master_secret: config.extended_master_secret,
+            allow_missing_srtp,
             local_srtp_protection_profiles: config.srtp_protection_profiles.clone(),
             server_name,
             client_auth: config.client_auth,
