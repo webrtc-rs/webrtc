@@ -612,6 +612,81 @@ async fn test_data_channel_parameters_protocol_exchange() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_data_channel_first_client_stream() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let (mut offer, mut answer) = new_pair(&api).await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    offer.on_data_channel(Box::new(move |dc| {
+        tx.send(dc.id()).unwrap();
+        Box::pin(async {})
+    }));
+    let first = answer.create_data_channel("first", None).await?;
+    let second = answer.create_data_channel("second", None).await?;
+    signal_pair(&mut offer, &mut answer).await?;
+
+    let mut ids = tokio::time::timeout(Duration::from_secs(10), async {
+        [rx.recv().await.unwrap(), rx.recv().await.unwrap()]
+    })
+    .await
+    .expect("both channels should open");
+    ids.sort_unstable();
+    assert_eq!([first.id(), second.id()], [0, 2]);
+    assert_eq!(ids, [0, 2]);
+    close_pair_now(&offer, &answer).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_data_channel_unused_stream() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let (mut offer, mut answer) = new_pair(&api).await?;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    answer.on_data_channel(Box::new(move |dc| {
+        tx.send(dc.label().to_owned()).unwrap();
+        Box::pin(async {})
+    }));
+    signal_pair(&mut offer, &mut answer).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "initial_data_channel"
+    );
+
+    let unused = offer
+        .create_data_channel(
+            "one-sided",
+            Some(RTCDataChannelInit {
+                negotiated: Some(42),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let (closed, mut reset) = mpsc::unbounded_channel();
+    unused.on_close(Box::new(move || {
+        let _ = closed.send(());
+        Box::pin(async {})
+    }));
+    unused.send_text("no matching channel").await?;
+    tokio::time::timeout(Duration::from_secs(5), reset.recv())
+        .await
+        .expect("user data on an unused stream must trigger a reset")
+        .unwrap();
+
+    offer.create_data_channel("next", None).await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("accept loop stopped")
+            .unwrap(),
+        "next"
+    );
+    close_pair_now(&offer, &answer).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_data_channel_parameters_negotiated_exchange() -> Result<()> {
     let mut m = MediaEngine::default();
     m.register_default_codecs()?;

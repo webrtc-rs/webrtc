@@ -4,6 +4,8 @@
 
 * Add `DataChannel::read_message` to distinguish empty messages from EOF. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Remove builder pattern from `data_channel::Config` [#411](https://github.com/webrtc-rs/webrtc/pull/411).
+* Reset the SCTP stream when `DataChannel::server` rejects an incoming channel (RFC 8832 section 6) [#1036](https://github.com/webrtc-rs/webrtc/pull/1036)
+* Accept a DATA_CHANNEL_OPEN message of any length; one over 8192 bytes, such as with a long label, was rejected (RFC 8832 section 7) [#1064](https://github.com/webrtc-rs/webrtc/pull/1064)
 
 ## v0.7.0
 
