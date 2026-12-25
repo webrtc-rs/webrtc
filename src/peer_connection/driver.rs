@@ -546,6 +546,10 @@ pub(crate) enum PeerConnectionDriverEvent {
         candidates: Vec<Candidate>,
         /// The remote's ICE credentials changed, so what it offered before no longer counts.
         remote_restarted: bool,
+        /// They belong to an offer without an answer yet. The answer starts a gathering, from which
+        /// a new transport policy counts, so it already decides whether these are dialed. The
+        /// answer to an offer of ours still belongs to the policy that the offer was made with.
+        to_be_answered: bool,
     },
     /// The outcome of dialing `remote_addr`, with the stream if it connected.
     TcpDialFinished {
@@ -771,6 +775,13 @@ impl PeerConnectionDriver {
     /// interfaces on every restart. Losing that interface must not disable IP-based ICE.
     async fn bind_transports(&mut self) -> Result<()> {
         let runtime = Arc::clone(&self.inner.runtime);
+
+        // The gathering that a rebind precedes is the one a new configuration counts from. The
+        // gatherers are rebuilt from these fields, and nothing may be dialed under the old policy.
+        if let Some((ice_servers, ice_transport_policy)) = self.pending_ice_configuration.take() {
+            self.ice_servers = ice_servers;
+            self.ice_gather_policy = ice_transport_policy;
+        }
 
         // ── UDP: muxed shared socket, or per-connection binds ──
         if let Some(mux) = self.udp_mux.clone() {
@@ -2506,12 +2517,20 @@ impl PeerConnectionDriver {
             PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                 candidates,
                 remote_restarted,
+                to_be_answered,
             } => {
                 if remote_restarted {
                     self.tcp_passive.forget_known();
                 }
+                let relay_only_next = to_be_answered
+                    && matches!(
+                        self.pending_ice_configuration,
+                        Some((_, RTCIceTransportPolicy::Relay))
+                    );
                 for candidate in &candidates {
-                    if let Some(addr) = self.tcp_passive.learn(candidate) {
+                    if let Some(addr) = self.tcp_passive.learn(candidate)
+                        && !relay_only_next
+                    {
                         self.dial_tcp_passive(addr);
                     }
                 }
@@ -2524,6 +2543,10 @@ impl PeerConnectionDriver {
                 if self.tcp_passive.finished(remote_addr, generation)
                     && let Some((four_tuple, stream)) = stream
                 {
+                    if self.ice_gather_policy == RTCIceTransportPolicy::Relay {
+                        trace!("Ignoring active TCP stream to {remote_addr}: relay-only by now");
+                        return false;
+                    }
                     // The OS chose the source of this active open. Without an active
                     // candidate on that IP the filters reject it, or the agent would
                     // discard what arrives.
@@ -3442,6 +3465,41 @@ mod tests {
                     .await;
                 assert_eq!(driver.tcp_transport.has_stream_to(remote_addr), allowed);
             }
+        }));
+    }
+
+    // MockRuntime has no TCP listener or dial support.
+    #[cfg(all(
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"),
+        any(feature = "runtime-tokio", feature = "runtime-smol")
+    ))]
+    #[test]
+    fn a_dial_that_ends_after_a_switch_to_relay_only_is_dropped() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let rt = driver.inner.runtime.clone();
+            driver.bind_tcp_listeners(&rt).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let remote_addr = listener.local_addr().unwrap();
+            let generation = driver.tcp_passive.start(remote_addr).unwrap();
+            let stream = rt.connect_tcp(remote_addr).await.unwrap();
+            let tuple = FourTuple::new(stream.local_addr().unwrap(), remote_addr);
+            for event in [
+                PeerConnectionDriverEvent::UpdateIceConfiguration {
+                    ice_servers: vec![],
+                    ice_transport_policy: RTCIceTransportPolicy::Relay,
+                },
+                PeerConnectionDriverEvent::IceGathering,
+                PeerConnectionDriverEvent::TcpDialFinished {
+                    remote_addr,
+                    generation,
+                    stream: Some((tuple, stream)),
+                },
+            ] {
+                driver.handle_driver_event(event).await;
+            }
+            assert!(!driver.tcp_transport.has_stream_to(remote_addr));
         }));
     }
 

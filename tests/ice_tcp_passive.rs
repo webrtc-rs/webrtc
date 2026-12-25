@@ -15,9 +15,9 @@ use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
-    RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionState,
-    RTCSessionDescription,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
+    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy,
+    RTCPeerConnectionState, RTCSessionDescription,
 };
 use webrtc::runtime::{Receiver, Sender, channel};
 
@@ -65,14 +65,7 @@ enum Transport {
     Tcp,
 }
 
-async fn build(
-    transport: Transport,
-    settings: SettingEngineBuilder,
-    policy: RTCIceTransportPolicy,
-    handler: Arc<dyn PeerConnectionEventHandler>,
-) -> Arc<dyn PeerConnection> {
-    let mut media_engine = MediaEngine::default();
-    media_engine.register_default_codecs().unwrap();
+fn configuration(policy: RTCIceTransportPolicy) -> RTCConfiguration {
     // A relay-only connection must have a TURN server. Nothing answers at this one.
     let ice_servers = match policy {
         RTCIceTransportPolicy::Relay => vec![
@@ -83,15 +76,24 @@ async fn build(
         ],
         _ => vec![],
     };
+    RTCConfigurationBuilder::new()
+        .with_ice_transport_policy(policy)
+        .with_ice_servers(ice_servers)
+        .build()
+}
+
+async fn build(
+    transport: Transport,
+    settings: SettingEngineBuilder,
+    policy: RTCIceTransportPolicy,
+    handler: Arc<dyn PeerConnectionEventHandler>,
+) -> Arc<dyn PeerConnection> {
+    let mut media_engine = MediaEngine::default();
+    media_engine.register_default_codecs().unwrap();
     let builder = PeerConnectionBuilder::new()
         .with_media_engine(media_engine)
         .with_setting_engine(settings.build())
-        .with_configuration(
-            RTCConfigurationBuilder::new()
-                .with_ice_transport_policy(policy)
-                .with_ice_servers(ice_servers)
-                .build(),
-        )
+        .with_configuration(configuration(policy))
         .with_handler(handler)
         .with_runtime(runtime());
     let (udp, tcp): (Vec<&str>, Vec<&str>) = match transport {
@@ -322,6 +324,79 @@ fn a_peer_that_may_not_use_active_tcp_dials_nothing() {
             assert_eq!(dials, 0);
             assert!(!answer.contains("tcptype"));
         }
+    });
+}
+
+/// A switch to relay-only counts from the next gathering, which is before anything is dialed for the
+/// new ICE session, on either side of it.
+#[test]
+fn a_restart_after_a_switch_to_relay_only_dials_nothing() {
+    block_on(async {
+        for remote_restarts in [false, true] {
+            let mut remote = peer(Transport::Udp, true).await;
+            let _ = remote.pc.create_data_channel("x", None).await.unwrap();
+            let mut local = peer(Transport::Udp, true).await;
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            // The streams are closed, so that a permitted address would be dialed again.
+            let accepted = server(listener, false);
+            negotiate(&mut remote, &mut local, &attribute(addr), |a| a).await;
+            assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+            local
+                .pc
+                .set_configuration(configuration(RTCIceTransportPolicy::Relay))
+                .await
+                .unwrap();
+            if remote_restarts {
+                remote.pc.restart_ice().await.unwrap();
+                negotiate(&mut remote, &mut local, &attribute(addr), |a| a).await;
+            } else {
+                local.pc.restart_ice().await.unwrap();
+                negotiate(&mut local, &mut remote, "", |a| a + &attribute(addr)).await;
+            }
+            trickle(&local, addr).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                1,
+                "remote restarts: {remote_restarts}"
+            );
+
+            remote.pc.close().await.unwrap();
+            local.pc.close().await.unwrap();
+        }
+    });
+}
+
+/// The offer went out before the switch, so its answer still belongs to the old policy.
+#[test]
+fn a_switch_to_relay_only_does_not_break_the_offer_before_it() {
+    block_on(async {
+        let mut local = peer(Transport::Udp, false).await;
+        let _ = local.pc.create_data_channel("x", None).await.unwrap();
+        let remote = peer(Transport::Udp, false).await;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = server(listener, true);
+
+        let offer = local.pc.create_offer(None).await.unwrap();
+        local.pc.set_local_description(offer).await.unwrap();
+        let _ = timeout(SETTLE, local.gathered.recv()).await;
+        let offer = local.pc.local_description().await.unwrap();
+        local
+            .pc
+            .set_configuration(configuration(RTCIceTransportPolicy::Relay))
+            .await
+            .unwrap();
+        remote.pc.set_remote_description(offer).await.unwrap();
+        let answer = remote.pc.create_answer(None).await.unwrap();
+        let answer = RTCSessionDescription::answer(answer.sdp + &attribute(addr)).unwrap();
+        local.pc.set_remote_description(answer).await.unwrap();
+        sleep(SETTLE).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        local.pc.close().await.unwrap();
+        remote.pc.close().await.unwrap();
     });
 }
 

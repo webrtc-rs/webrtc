@@ -1464,6 +1464,7 @@ impl PeerConnection for PeerConnectionImpl {
 
     async fn set_remote_description(&self, desc: RTCSessionDescription) -> Result<()> {
         let (tcp_passive, remote_restarted);
+        let to_be_answered = desc.sdp_type == RTCSdpType::Offer;
         {
             let mut core = self.inner.core.lock().await;
             let new = ice_credentials(&desc);
@@ -1490,6 +1491,7 @@ impl PeerConnection for PeerConnectionImpl {
                 .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                     candidates: tcp_passive,
                     remote_restarted,
+                    to_be_answered,
                 })
                 .await
             {
@@ -1525,10 +1527,12 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()> {
-        {
+        let to_be_answered = {
             let mut core = self.inner.core.lock().await;
             core.add_remote_candidate(candidate.clone())?;
-        }
+            core.pending_remote_description()
+                .is_some_and(|desc| desc.sdp_type == RTCSdpType::Offer)
+        };
 
         let candidate_str = match candidate.candidate.strip_prefix("candidate:") {
             Some(s) => s,
@@ -1543,6 +1547,7 @@ impl PeerConnection for PeerConnectionImpl {
                 .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                     candidates: vec![c],
                     remote_restarted: false,
+                    to_be_answered,
                 })
                 .await
                 .map_err(|e| Error::Other(format!("{:?}", e)))
