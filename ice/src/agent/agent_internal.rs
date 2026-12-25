@@ -743,17 +743,29 @@ impl AgentInternal {
 
         self.invalidate_pending_binding_requests(Instant::now())
             .await;
+        let pair = self.find_pair(local, remote).await;
+        let timestamp = Instant::now();
         {
             let mut pending_binding_requests = self.pending_binding_requests.lock().await;
             pending_binding_requests.push(BindingRequest {
-                timestamp: Instant::now(),
+                pair: pair.as_ref().map(Arc::downgrade).unwrap_or_default(),
+                timestamp,
                 transaction_id: m.transaction_id,
                 destination: remote.addr(),
                 is_use_candidate: m.contains(ATTR_USE_CANDIDATE),
             });
         }
 
-        self.send_stun(m, local, remote).await;
+        if self.send_stun(m, local, remote).await {
+            if let Some(pair) = pair {
+                let mut stats = pair.stats.lock();
+                stats.requests_sent += 1;
+                stats.last_request_timestamp = timestamp;
+                if stats.requests_sent == 1 {
+                    stats.first_request_timestamp = timestamp;
+                }
+            }
+        }
     }
 
     pub(crate) async fn send_binding_success(
@@ -789,8 +801,10 @@ impl AgentInternal {
                 remote,
                 err
             );
-        } else {
-            self.send_stun(&out, local, remote).await;
+        } else if self.send_stun(&out, local, remote).await {
+            if let Some(pair) = self.find_pair(local, remote).await {
+                pair.stats.lock().responses_sent += 1;
+            }
         }
     }
 
@@ -989,6 +1003,9 @@ impl AgentInternal {
 
             if let Some(rc) = &remote_candidate {
                 self.handle_binding_request(m, local, rc).await;
+                if let Some(pair) = self.find_pair(local, rc).await {
+                    pair.stats.lock().requests_received += 1;
+                }
             }
         }
 
@@ -1024,8 +1041,32 @@ impl AgentInternal {
         &self,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: SocketAddr,
+        size: usize,
     ) -> bool {
-        self.seen_remote_address(local.network_type(), remote).await
+        if !self.seen_remote_address(local.network_type(), remote).await {
+            return false;
+        }
+
+        let pair = match self.agent_conn.get_selected_pair() {
+            Some(pair) if Arc::ptr_eq(&pair.local, local) && pair.remote.addr() == remote => {
+                Some(pair)
+            }
+            _ => {
+                let checklist = self.agent_conn.checklist.lock().await;
+                checklist
+                    .iter()
+                    .filter(|p| Arc::ptr_eq(&p.local, local) && p.remote.addr() == remote)
+                    .min_by_key(|p| p.remote.candidate_type() == CandidateType::PeerReflexive)
+                    .cloned()
+            }
+        };
+        if let Some(pair) = pair {
+            let mut stats = pair.stats.lock();
+            stats.packets_received = stats.packets_received.saturating_add(1);
+            stats.bytes_received += size as u64;
+            stats.last_packet_received_timestamp = Instant::now();
+        }
+        true
     }
 
     /// Sets the credentials of the remote agent.
@@ -1051,7 +1092,7 @@ impl AgentInternal {
         msg: &Message,
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: &Arc<dyn Candidate + Send + Sync>,
-    ) {
+    ) -> bool {
         let write = local.write_to(&msg.raw, &**remote);
         // A framed TCP write cannot be cancelled halfway, so only UDP writes are bounded.
         let result = if local.network_type().is_tcp() {
@@ -1060,7 +1101,7 @@ impl AgentInternal {
             tokio::time::timeout(STUN_SEND_TIMEOUT, write).await
         };
         match result {
-            Ok(Ok(_)) => {}
+            Ok(Ok(n)) => return n == msg.raw.len(),
             Ok(Err(err)) => {
                 log::trace!(
                     "[{}]: failed to send STUN message: {}",
@@ -1078,6 +1119,7 @@ impl AgentInternal {
                 );
             }
         }
+        false
     }
 
     /// Runs the candidate using the provided connection.
@@ -1233,7 +1275,7 @@ impl AgentInternal {
             } else {
                 self.handle_inbound(&mut m, c, src_addr).await;
             }
-        } else if !self.validate_non_stun_traffic(c, src_addr).await {
+        } else if !self.validate_non_stun_traffic(c, src_addr, buf.len()).await {
             log::warn!(
                 "[{}]: Discarded message, not a valid remote candidate",
                 self.get_name(),

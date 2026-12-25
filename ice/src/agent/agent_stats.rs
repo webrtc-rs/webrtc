@@ -7,6 +7,7 @@ use crate::candidate::{CandidatePairState, CandidateType};
 use crate::network_type::NetworkType;
 
 /// Contains ICE candidate pair statistics.
+#[derive(Clone)]
 pub struct CandidatePairStats {
     /// The timestamp associated with this struct.
     pub timestamp: Instant,
@@ -224,7 +225,7 @@ impl AgentInternal {
                 remote_candidate_id: cp.remote.id(),
                 state: cp.state.load(Ordering::SeqCst).into(),
                 nominated: cp.nominated.load(Ordering::SeqCst),
-                ..CandidatePairStats::default()
+                ..cp.stats.lock().clone()
             };
             res.push(stat);
         }
