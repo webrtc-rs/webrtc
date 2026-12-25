@@ -140,6 +140,8 @@ impl Mux {
                 Err(Error::ErrBufferFull) => {
                     log::info!("mux: endpoint buffer is full, dropping packet")
                 }
+                // The endpoint was closed after it was looked up. The others go on.
+                Err(Error::ErrBufferClosed) => (),
                 Ok(_) => (),
                 Err(e) => return Err(crate::Error::Util(e)),
             }

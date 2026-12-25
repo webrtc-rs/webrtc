@@ -1163,6 +1163,24 @@ pub(crate) fn have_data_channel(
     get_application_media(desc.parsed.as_ref()?)
 }
 
+/// Whether `desc` has an audio or video section, and whether it has a data channel section. A
+/// rejected section does not count.
+pub(crate) fn have_media_and_data(desc: &SessionDescription) -> (bool, bool) {
+    let (mut media, mut data) = (false, false);
+    for m in &desc.media_descriptions {
+        // RFC 9143 section 6: port 0 does not reject a bundle-only section.
+        if m.media_name.port.value == 0 && !m.has_attribute("bundle-only") {
+            continue;
+        }
+        if m.media_name.media == MEDIA_SECTION_APPLICATION {
+            data = true;
+        } else {
+            media = true;
+        }
+    }
+    (media, data)
+}
+
 pub(crate) fn codecs_from_media_description(
     m: &MediaDescription,
 ) -> Result<Vec<RTCRtpCodecParameters>> {

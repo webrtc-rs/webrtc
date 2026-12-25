@@ -136,3 +136,22 @@ async fn test_non_fatal_dispatch() -> Result<()> {
 
     Ok(())
 }
+
+/// A packet that was matched to an endpoint just before the endpoint closed is dropped. It must not
+/// end the read loop, which the other endpoints need.
+#[tokio::test]
+async fn test_dispatch_to_closed_endpoint() -> crate::error::Result<()> {
+    let (ca, _) = pipe();
+    let mut m = Mux::new(Config {
+        conn: Arc::new(ca),
+        buffer_size: TEST_PIPE_BUFFER_SIZE,
+    });
+    let endpoint = m.new_endpoint(Box::new(match_all)).await;
+    // Closed, but not yet removed from the mux.
+    endpoint.buffer.close().await;
+
+    Mux::dispatch(&[0], &m.endpoints).await?;
+    m.close().await;
+
+    Ok(())
+}

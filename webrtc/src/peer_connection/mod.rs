@@ -1596,6 +1596,11 @@ impl RTCPeerConnection {
                 self.start_rtp_senders().await?;
             }
 
+            let (has_media, has_data) = have_media_and_data(parsed);
+            self.internal
+                .dtls_transport
+                .set_negotiated_sections(has_media, has_data);
+
             //log::trace!("start_transports: parsed={:?}", parsed);
 
             let pci = Arc::clone(&self.internal);

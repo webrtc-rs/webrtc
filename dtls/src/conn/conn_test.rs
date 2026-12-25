@@ -899,41 +899,53 @@ async fn test_optional_srtp() -> Result<()> {
 async fn test_optional_srtp_rejects_unoffered_profile() -> Result<()> {
     use crate::flight::flight3::Flight3;
 
-    let config = HandshakeConfig {
-        allow_missing_srtp: true,
-        local_srtp_protection_profiles: vec![SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm],
-        local_psk_callback: Some(Arc::new(psk_callback_client)),
-        ..Default::default()
-    };
-    let hello = HandshakeMessageServerHello {
-        version: PROTOCOL_VERSION1_2,
-        random: HandshakeRandom::default(),
-        cipher_suite: CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
-        compression_method: default_compression_methods().ids[0],
-        extensions: vec![Extension::UseSrtp(ExtensionUseSrtp {
-            protection_profiles: vec![SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm],
-        })],
-    };
-    let mut cache = HandshakeCache::new();
-    let messages = [
-        HandshakeMessage::ServerHello(hello),
-        HandshakeMessage::ServerHelloDone(HandshakeMessageServerHelloDone {}),
-    ];
-    for (seq, message) in messages.into_iter().enumerate() {
-        let typ = message.handshake_type();
-        let mut handshake = Handshake::new(message);
-        handshake.handshake_header.message_sequence = seq as u16;
-        let mut buf = vec![];
-        handshake.marshal(&mut buf)?;
-        cache.push(buf, 0, seq as u16, typ, false).await;
-    }
-    let (mut tx, _) = mpsc::channel(1);
-    assert!(matches!(
-        Flight3
+    // RFC 5246 section 7.4.1.4: the alert differs if use_srtp was not offered at all.
+    for (offered, alert) in [
+        (
+            vec![SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm],
+            AlertDescription::IllegalParameter,
+        ),
+        (vec![], AlertDescription::UnsupportedExtension),
+    ] {
+        let config = HandshakeConfig {
+            allow_missing_srtp: true,
+            local_srtp_protection_profiles: offered,
+            local_psk_callback: Some(Arc::new(psk_callback_client)),
+            ..Default::default()
+        };
+        let hello = HandshakeMessageServerHello {
+            version: PROTOCOL_VERSION1_2,
+            random: HandshakeRandom::default(),
+            cipher_suite: CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Gcm_Sha256,
+            compression_method: default_compression_methods().ids[0],
+            extensions: vec![Extension::UseSrtp(ExtensionUseSrtp {
+                protection_profiles: vec![SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm],
+            })],
+        };
+        let mut cache = HandshakeCache::new();
+        let messages = [
+            HandshakeMessage::ServerHello(hello),
+            HandshakeMessage::ServerHelloDone(HandshakeMessageServerHelloDone {}),
+        ];
+        for (seq, message) in messages.into_iter().enumerate() {
+            let typ = message.handshake_type();
+            let mut handshake = Handshake::new(message);
+            handshake.handshake_header.message_sequence = seq as u16;
+            let mut buf = vec![];
+            handshake.marshal(&mut buf)?;
+            cache.push(buf, 0, seq as u16, typ, false).await;
+        }
+        let (mut tx, _) = mpsc::channel(1);
+        match Flight3
             .parse(&mut tx, &mut State::default(), &cache, &config)
-            .await,
-        Err((_, Some(Error::ErrClientNoMatchingSrtpProfile)))
-    ));
+            .await
+        {
+            Err((Some(sent), Some(Error::ErrClientNoMatchingSrtpProfile))) => {
+                assert_eq!(sent.alert_description, alert)
+            }
+            _ => panic!("the profile was not rejected"),
+        }
+    }
     Ok(())
 }
 
