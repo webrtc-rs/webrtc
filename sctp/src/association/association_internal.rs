@@ -92,10 +92,9 @@ pub struct AssociationInternal {
     stored_cookie_echo: Option<ChunkCookieEcho>,
 
     streams: HashMap<u16, Arc<Stream>>,
-    /// Streams that were reset with data the application had not read, oldest first, and what
-    /// that data counted against the receive window.
-    retired_streams: VecDeque<(Weak<Stream>, usize)>,
-    retired_charge: usize,
+    /// What all streams hold unread, counted by `chunk_charge`. Includes streams that were reset,
+    /// for as long as the application may still read them.
+    receive_buffer_in_use: Arc<AtomicUsize>,
 
     close_loop_ch_tx: Option<broadcast::Sender<()>>,
     accept_ch_tx: mpsc::Sender<Arc<Stream>>,
@@ -209,8 +208,7 @@ impl AssociationInternal {
             stored_init: None,
             stored_cookie_echo: None,
             streams: HashMap::new(),
-            retired_streams: VecDeque::new(),
-            retired_charge: 0,
+            receive_buffer_in_use: Arc::default(),
             close_loop_ch_tx: Some(close_loop_ch_tx),
             accept_ch_tx,
             handshake_completed_ch_tx,
@@ -286,7 +284,7 @@ impl AssociationInternal {
             self.close_loop_ch_tx.take();
 
             for si in self.streams.keys().cloned().collect::<Vec<u16>>() {
-                self.unregister_stream(si);
+                self.unregister_stream(si).await;
             }
 
             // Wait for read_loop to end
@@ -354,57 +352,10 @@ impl AssociationInternal {
 
     /// unregister_stream un-registers a stream from the association
     /// The caller should hold the association write lock.
-    fn unregister_stream(&mut self, stream_identifier: u16) {
+    async fn unregister_stream(&mut self, stream_identifier: u16) {
         let s = self.streams.remove(&stream_identifier);
         if let Some(s) = s {
-            s.on_unregister();
-        }
-    }
-
-    /// Un-registers a stream the peer reset. The application may still read what had arrived,
-    /// but that no longer counts against the receive window, so it gets a budget of the same size:
-    /// past it, the streams reset longest ago lose what is unread. Else a peer could fill and
-    /// reset one stream after the other.
-    async fn retire_stream(&mut self, stream_identifier: u16) {
-        let Some(s) = self.streams.get(&stream_identifier).cloned() else {
-            return;
-        };
-        self.unregister_stream(stream_identifier);
-        let charge = s.receive_window_charge().await;
-        if charge == 0 {
-            return;
-        }
-        self.retired_charge += charge;
-        self.retired_streams.push_back((Arc::downgrade(&s), charge));
-        let budget = self.max_receive_buffer_size as usize;
-        if self.retired_charge <= budget {
-            return;
-        }
-
-        // Count again first: the application may have read or dropped streams since.
-        self.retired_charge = 0;
-        for (s, _) in std::mem::take(&mut self.retired_streams) {
-            let charge = match s.upgrade() {
-                Some(s) => s.receive_window_charge().await,
-                None => 0,
-            };
-            if charge > 0 {
-                self.retired_charge += charge;
-                self.retired_streams.push_back((s, charge));
-            }
-        }
-        while self.retired_charge > budget && self.retired_streams.len() > 1 {
-            if let Some((oldest, charge)) = self.retired_streams.pop_front() {
-                self.retired_charge -= charge;
-                if let Some(oldest) = oldest.upgrade() {
-                    log::warn!(
-                        "[{}] stream {} was reset by the peer, dropping what is still unread",
-                        self.name,
-                        oldest.stream_identifier
-                    );
-                    oldest.discard_unread().await;
-                }
-            }
+            s.on_unregister().await;
         }
     }
 
@@ -1027,9 +978,9 @@ impl AssociationInternal {
         );
         self.stats.inc_datas();
 
-        // As many chunks as the window and its headroom hold when each counts for the minimum.
+        // As many chunks as the window holds when each counts for the minimum.
         let max_tsn_ahead =
-            (self.max_receive_buffer_size / (MIN_CHUNK_CHARGE as u32 / 2)).max(MIN_TSN_AHEAD);
+            (self.max_receive_buffer_size / MIN_CHUNK_CHARGE as u32).max(MIN_TSN_AHEAD);
         let can_push = self.payload_queue.can_push(d, self.peer_last_tsn)
             && d.tsn.wrapping_sub(self.peer_last_tsn) <= max_tsn_ahead;
         // The payload queue only tracks which TSNs arrived. The user data is held, and counted
@@ -1049,7 +1000,7 @@ impl AssociationInternal {
                     // Receive buffer is full. A chunk that fills a gap is still taken, since it
                     // may be what makes the held data readable, but not past the size of the
                     // buffer once more: a peer can leave any number of gaps.
-                    let has_headroom = self.receive_buffer_in_use().await
+                    let has_headroom = self.receive_buffer_in_use()
                         + chunk_charge(d.user_data.len())
                         <= 2 * self.max_receive_buffer_size as usize;
                     if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
@@ -1150,15 +1101,11 @@ impl AssociationInternal {
 
     pub(crate) async fn get_my_receiver_window_credit(&self) -> u32 {
         self.max_receive_buffer_size
-            .saturating_sub(self.receive_buffer_in_use().await as u32)
+            .saturating_sub(self.receive_buffer_in_use() as u32)
     }
 
-    async fn receive_buffer_in_use(&self) -> usize {
-        let mut in_use = 0;
-        for s in self.streams.values() {
-            in_use += s.receive_window_charge().await;
-        }
-        in_use
+    fn receive_buffer_in_use(&self) -> usize {
+        self.receive_buffer_in_use.load(Ordering::SeqCst)
     }
 
     pub(crate) fn open_stream(
@@ -1180,7 +1127,7 @@ impl AssociationInternal {
 
     /// create_stream creates a stream. The caller should hold the lock and check no stream exists for this id.
     fn create_stream(&mut self, stream_identifier: u16, accept: bool) -> Option<Arc<Stream>> {
-        let s = Arc::new(Stream::new(
+        let s = Stream::new(
             format!("{}:{}", stream_identifier, self.name),
             stream_identifier,
             self.max_payload_size,
@@ -1188,7 +1135,9 @@ impl AssociationInternal {
             Arc::clone(&self.state),
             self.awake_write_loop_ch.clone(),
             Arc::clone(&self.pending_queue),
-        ));
+        )
+        .with_total_charge(Arc::clone(&self.receive_buffer_in_use));
+        let s = Arc::new(s);
 
         if accept {
             if self.accept_ch_tx.try_send(Arc::clone(&s)).is_ok() {
@@ -1980,7 +1929,7 @@ impl AssociationInternal {
                     if respond && !s.is_reset_handled() {
                         sis_to_reset.push(*id);
                     }
-                    self.retire_stream(stream_identifier).await;
+                    self.unregister_stream(stream_identifier).await;
                 }
             }
             self.reconfig_requests

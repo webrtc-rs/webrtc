@@ -220,6 +220,27 @@ fn test_certificate_verify() -> Result<()> {
     Ok(())
 }
 
+/// Records with room for the explicit nonce, but not for the whole tag.
+#[test]
+fn test_aead_record_shorter_than_its_tag_is_an_error() {
+    let (key, iv) = ([1u8; 16], [2u8; 4]);
+    let gcm = crypto_gcm::CryptoGcm::new(&key, &iv, &key, &iv);
+    let ccm = CryptoCcm::new(&CryptoCcmTagLen::CryptoCcmTagLength, &key, &iv, &key, &iv);
+    let ccm8 = CryptoCcm::new(&CryptoCcmTagLen::CryptoCcm8TagLength, &key, &iv, &key, &iv);
+    let record = |tag_len: u8| {
+        let mut record = vec![23, 254, 253, 0, 1, 0, 0, 0, 0, 0, 1, 0, 8 + tag_len];
+        record.resize(record.len() + 8 + tag_len as usize, 7);
+        record
+    };
+    for len in 1..16 {
+        assert_eq!(gcm.decrypt(&record(len)), Err(Error::ErrInvalidMac));
+        assert_eq!(ccm.decrypt(&record(len)), Err(Error::ErrInvalidMac));
+    }
+    for len in 1..8 {
+        assert_eq!(ccm8.decrypt(&record(len)), Err(Error::ErrInvalidMac));
+    }
+}
+
 /// A record whose padding is valid, but which is too short to hold a MAC.
 #[test]
 fn test_cbc_record_shorter_than_its_mac_is_an_error() {

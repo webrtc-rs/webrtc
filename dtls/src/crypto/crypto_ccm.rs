@@ -161,6 +161,14 @@ impl CryptoCcm {
 
         let out = &r[RECORD_LAYER_HEADER_SIZE + 8..];
 
+        let tag_len = match &self.remote_ccm {
+            CryptoCcmType::CryptoCcm(_) => CRYPTO_CCM_TAG_LENGTH,
+            CryptoCcmType::CryptoCcm8(_) => CRYPTO_CCM_8_TAG_LENGTH,
+        };
+        if out.len() < tag_len {
+            return Err(Error::ErrInvalidMac);
+        }
+
         let mut buffer: Vec<u8> = Vec::new();
         buffer.extend_from_slice(out);
 

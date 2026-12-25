@@ -667,7 +667,12 @@ async fn test_stream_reset_between_check_and_wait_wakes_reader() -> Result<()> {
             let fired = Arc::clone(&fired);
             *s.read_wait_hook.lock().unwrap() = Some(Box::new(move || {
                 if !fired.swap(true, Ordering::SeqCst) {
-                    a.lock().unwrap().unregister_stream(SI);
+                    let mut a = a.lock().unwrap();
+                    let unregistered =
+                        std::pin::pin!(tokio::task::unconstrained(a.unregister_stream(SI)));
+                    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    // Nothing holds the queue here, so it does not have to wait.
+                    assert!(unregistered.poll(&mut cx).is_ready());
                 }
             }));
         }
@@ -985,49 +990,63 @@ async fn test_repeated_init_is_bounded() {
     assert!(tracked <= 8192, "{tracked} TSNs tracked");
 }
 
-/// What the application has not read of a stream the peer reset is outside the receive window.
-/// A peer that fills and resets one stream after the other must not pile it up.
+/// What the application has not read of a stream the peer reset still counts against the receive
+/// window, so a peer that fills and resets one stream after the other cannot pile it up. What was
+/// acknowledged stays readable.
 #[tokio::test]
 async fn test_unread_data_of_reset_streams_is_bounded() {
     const MESSAGES: u32 = 1000;
     let (mut a, mut channels) = established_association();
+    let window = a.max_receive_buffer_size;
     let mut streams = vec![];
-    let mut tsn = 1000;
     for round in 0..50 {
         for ssn in 0..MESSAGES {
-            tsn += 1;
             let c = ChunkPayloadData {
                 stream_sequence_number: ssn as u16,
-                ..data_chunk(tsn, 1)
+                ..data_chunk(a.peer_last_tsn + 1, 1)
             };
             a.handle_data(&c).await.unwrap();
         }
-        a.handle_reconfig(&reset_request(round, tsn, vec![1]))
+        a.handle_reconfig(&reset_request(round, a.peer_last_tsn, vec![1]))
             .await
             .unwrap();
-        let s = channels.1.try_recv().unwrap();
-        // The application keeps up with every second stream. What it has read must not push out
-        // what it has not.
-        if round % 2 == 1 {
-            for _ in 0..MESSAGES {
-                s.read(&mut [0; 8]).await.unwrap();
-            }
-        }
-        streams.push(s);
-        if round == 5 {
-            assert_eq!(streams[0].receive_window_charge().await, 256_000);
-        }
+        streams.extend(channels.1.try_recv());
     }
-    let mut unread = 0;
-    for s in &streams {
-        unread += s.receive_window_charge().await;
-    }
-    assert!(unread <= a.max_receive_buffer_size as usize, "{unread}");
+    let received = a.peer_last_tsn - 1000;
+    assert_eq!(received, window.div_ceil(MIN_CHUNK_CHARGE as u32));
+    assert_eq!(a.get_my_receiver_window_credit().await, 0);
 
-    // The last unread stream can still be read.
-    let mut buf = [0; 8];
-    for _ in 0..MESSAGES {
-        assert_eq!(streams[48].read(&mut buf).await.unwrap(), 1);
+    // Dropping a stream releases what it held, and so does reading.
+    streams.remove(0);
+    assert!(a.get_my_receiver_window_credit().await > 0);
+    let mut read = 0;
+    for s in &streams {
+        while s.read(&mut [0; 8]).await.unwrap() > 0 {
+            read += 1;
+        }
     }
-    assert_eq!(streams[48].read(&mut buf).await.unwrap(), 0);
+    assert_eq!(read, received - MESSAGES);
+    assert_eq!(a.get_my_receiver_window_credit().await, window);
+}
+
+/// The rest of a message cannot arrive after the reset, so what did must not take up the window.
+#[tokio::test]
+async fn test_reset_releases_incomplete_messages() {
+    for unordered in [false, true] {
+        let (mut a, mut channels) = established_association();
+        let c = ChunkPayloadData {
+            ending_fragment: false,
+            unordered,
+            ..data_chunk(1001, 1)
+        };
+        a.handle_data(&c).await.unwrap();
+        let window = a.max_receive_buffer_size;
+        assert!(a.get_my_receiver_window_credit().await < window);
+        a.handle_reconfig(&reset_request(1, 1001, vec![1]))
+            .await
+            .unwrap();
+        assert_eq!(a.get_my_receiver_window_credit().await, window);
+        let s = channels.1.try_recv().unwrap();
+        assert_eq!(s.read(&mut [0; 8]).await.unwrap(), 0);
+    }
 }

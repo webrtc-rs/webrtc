@@ -131,7 +131,7 @@ impl Stream {
 
             stream_identifier,
             default_payload_type: AtomicU32::new(0), //PayloadProtocolIdentifier::Unknown,
-            reassembly_queue: Mutex::new(ReassemblyQueue::new(stream_identifier)),
+            reassembly_queue: Mutex::new(ReassemblyQueue::new(stream_identifier, Arc::default())),
             sequence_number: AtomicU16::new(0),
             read_notifier: Notify::new(),
             read_shutdown: AtomicBool::new(false),
@@ -147,6 +147,14 @@ impl Stream {
             #[cfg(test)]
             read_wait_hook: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Counts what this stream holds unread in `total_charge` too, until it is read or the stream
+    /// is dropped.
+    pub(crate) fn with_total_charge(mut self, total_charge: Arc<AtomicUsize>) -> Self {
+        self.reassembly_queue =
+            Mutex::new(ReassemblyQueue::new(self.stream_identifier, total_charge));
+        self
     }
 
     /// stream_identifier returns the Stream identifier associated to the stream.
@@ -442,11 +450,16 @@ impl Stream {
         self.reset_handled.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn on_unregister(&self) {
+    pub(crate) async fn on_unregister(&self) {
         // A delayed retry must not reset a new stream reusing this identifier.
         self.reset_handled.store(true, Ordering::SeqCst);
-        if !self.read_shutdown.swap(true, Ordering::SeqCst) {
-            self.read_notifier.notify_waiters();
+        {
+            let mut queue = self.reassembly_queue.lock().await;
+            if !self.read_shutdown.swap(true, Ordering::SeqCst) {
+                // The rest can still be read, and counts against the receive window until then.
+                queue.discard_unreadable();
+                self.read_notifier.notify_waiters();
+            }
         }
         self.write_shutdown.store(true, Ordering::SeqCst);
     }
@@ -523,16 +536,6 @@ impl Stream {
         // No lock is required as it reads the size with atomic load function.
         let reassembly_queue = self.reassembly_queue.lock().await;
         reassembly_queue.get_num_bytes()
-    }
-
-    /// What the chunks held in the reassembly queue count against the receive window.
-    pub(crate) async fn receive_window_charge(&self) -> usize {
-        self.reassembly_queue.lock().await.charge
-    }
-
-    /// Drops what the application has not read. Only for a stream the association retired.
-    pub(crate) async fn discard_unread(&self) {
-        *self.reassembly_queue.lock().await = ReassemblyQueue::new(self.stream_identifier);
     }
 
     /// get_state atomically returns the state of the Association.

@@ -101,6 +101,9 @@ impl CryptoGcm {
 
         let out = &r[RECORD_LAYER_HEADER_SIZE + 8..];
 
+        if out.len() < CRYPTO_GCM_TAG_LENGTH {
+            return Err(Error::ErrInvalidMac);
+        }
         let additional_data = generate_aead_additional_data(&h, out.len() - CRYPTO_GCM_TAG_LENGTH);
 
         let mut buffer: Vec<u8> = Vec::new();

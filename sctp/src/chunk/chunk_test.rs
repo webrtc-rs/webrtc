@@ -513,6 +513,21 @@ fn test_init_chunk() -> Result<()> {
     Ok(())
 }
 
+/// RFC 9260 section 3.2: the padding of the last parameter need not be in the length of the chunk.
+#[test]
+fn test_init_without_final_padding_in_its_length() -> Result<()> {
+    let mut raw = vec![1, 0, 0, 25];
+    raw.extend_from_slice(&[0, 0, 0, 1, 0, 0, 16, 0, 0, 1, 0, 1, 0, 0, 0, 9]);
+    raw.extend_from_slice(&[0x80, 0x02, 0, 5, 7, 0, 0, 0]);
+    for following in [0, 4, 8] {
+        let mut raw = raw.clone();
+        raw.resize(raw.len() + following, 0);
+        let init = ChunkInit::unmarshal(&Bytes::from(raw))?;
+        assert_eq!((init.initial_tsn, init.params.len()), (9, 1));
+    }
+    Ok(())
+}
+
 #[test]
 fn test_init_ack() -> Result<()> {
     let raw_pkt = Bytes::from_static(&[
