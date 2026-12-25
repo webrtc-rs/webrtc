@@ -280,6 +280,7 @@ impl RTCStunGatherer {
                 match RTCStunGatherer::gather_from_stun_server(
                     &*runtime,
                     *local_addr,
+                    &self.local_addrs,
                     &resolved_addrs,
                 ) {
                     Ok(Some(stun_client)) => {
@@ -341,6 +342,7 @@ impl RTCStunGatherer {
     fn gather_from_stun_server(
         runtime: &dyn Runtime,
         local_addr: SocketAddr,
+        bound_addrs: &[SocketAddr],
         resolved_addrs: &[SocketAddr],
     ) -> Result<Option<StunClient>, Error> {
         let Some(stun_server_addr) = resolved_addrs
@@ -350,6 +352,9 @@ impl RTCStunGatherer {
         else {
             return Ok(None);
         };
+        if super::skips_server(local_addr, stun_server_addr, bound_addrs) {
+            return Ok(None);
+        }
 
         debug!(
             "STUN server {} selected for {}",
@@ -539,8 +544,9 @@ mod tests {
             (local_v4, vec![server_v6, server_v4], Some(server_v4)),
             (local_v6, vec![server_v4, server_v6], Some(server_v6)),
         ] {
-            let client = RTCStunGatherer::gather_from_stun_server(&runtime, local, &servers)
-                .expect("an unavailable address family is not an error");
+            let client =
+                RTCStunGatherer::gather_from_stun_server(&runtime, local, &[local], &servers)
+                    .expect("an unavailable address family is not an error");
             assert_eq!(client.as_ref().map(|client| client.peer_addr()), expected);
             if let Some(mut client) = client {
                 assert_eq!(client.local_addr(), local);
@@ -558,9 +564,10 @@ mod tests {
         let server: SocketAddr = "192.0.2.2:3478".parse().unwrap();
 
         let transaction_id = || {
-            let mut client = RTCStunGatherer::gather_from_stun_server(&runtime, local, &[server])
-                .unwrap()
-                .expect("STUN client created");
+            let mut client =
+                RTCStunGatherer::gather_from_stun_server(&runtime, local, &[local], &[server])
+                    .unwrap()
+                    .expect("STUN client created");
             let request = client.poll_write().expect("binding request queued");
             // RFC 8489 section 5: the 96-bit transaction ID follows the 4-byte magic cookie.
             request.message[8..20].to_vec()
@@ -615,6 +622,39 @@ mod tests {
             );
             assert!(gatherer.poll_write().is_none());
         }
+    }
+
+    #[test]
+    fn loopback_is_not_used_for_a_remote_server_if_another_address_is_bound() {
+        let clients = |local_addrs: &[&str], url: &str| {
+            let mut gatherer = RTCStunGatherer::new(
+                local_addrs.iter().map(|a| a.parse().unwrap()).collect(),
+                vec![RTCIceServer::default().with_urls(vec![url.to_owned()])],
+                RTCIceTransportPolicy::All,
+                Arc::new(MockRuntime::new()),
+            );
+            futures::executor::block_on(gatherer.gather()).unwrap();
+            let mut used: Vec<_> = gatherer
+                .stun_clients
+                .keys()
+                .map(|key| key.local_addr.to_string())
+                .collect();
+            used.sort();
+            used
+        };
+        let (loopback, lan) = ("127.0.0.1:5000", "192.0.2.1:5000");
+        let remote = "stun:192.0.2.2:3478";
+        assert_eq!(clients(&[loopback, lan], remote), [lan]);
+        assert_eq!(clients(&[loopback], remote), [loopback]);
+        assert_eq!(
+            clients(&[loopback, "[2001:db8::1]:5000"], remote),
+            [loopback],
+            "an address of the other family cannot take its place"
+        );
+        assert_eq!(
+            clients(&[loopback, lan], "stun:127.0.0.1:3478"),
+            [loopback, lan]
+        );
     }
 
     #[test]
