@@ -797,6 +797,9 @@ impl RTCTurnRelayer {
                     );
                     continue;
                 };
+                if super::skips_server(local_addr, peer_addr, &self.local_addrs) {
+                    continue;
+                }
 
                 let key = FiveTuple::new(local_addr, peer_addr, TransportProtocol::UDP);
                 if self.clients.contains_key(&key) {
@@ -3078,6 +3081,26 @@ pub(crate) mod tests {
 
     fn local_udp_addr() -> SocketAddr {
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50000)
+    }
+
+    /// A loopback socket cannot send to a remote server, which would be reported as an error of
+    /// the server although another address reaches it.
+    #[test]
+    fn loopback_is_not_used_for_a_remote_server_if_another_address_is_bound() {
+        let lan: SocketAddr = "192.0.2.1:50001".parse().unwrap();
+        let remote = || Resolution::Resolved(vec!["192.0.2.2:3478".parse().unwrap()]);
+        let clients = |local_addrs: Vec<SocketAddr>, server: fn() -> Resolution| {
+            let mut relayer = turn_relayer_with(local_addrs, &[&udp_url()]);
+            gather_resolving_to(&mut relayer, server);
+            let mut used: Vec<_> = relayer.clients.keys().map(|key| key.local_addr).collect();
+            used.sort();
+            used
+        };
+        let loopback = local_udp_addr();
+        assert_eq!(clients(vec![loopback, lan], remote), [lan]);
+        assert_eq!(clients(vec![loopback], remote), [loopback]);
+        let local = || Resolution::Resolved(vec![turn_server()]);
+        assert_eq!(clients(vec![loopback, lan], local), [loopback, lan]);
     }
 
     fn turn_relayer_with(local_addrs: Vec<SocketAddr>, urls: &[&str]) -> RTCTurnRelayer {

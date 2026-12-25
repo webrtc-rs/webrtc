@@ -261,6 +261,17 @@ pub(crate) fn is_retryable_socket_recv_error(err: &io::Error) -> bool {
     )
 }
 
+/// Whether gathering from `server` skips `local`: a loopback socket cannot send to a remote
+/// server, and its failure would be reported as the server's. It is still tried if no other
+/// address of the family is bound, as this host may be the server.
+pub(crate) fn skips_server(local: SocketAddr, server: SocketAddr, bound: &[SocketAddr]) -> bool {
+    local.ip().is_loopback()
+        && !server.ip().is_loopback()
+        && bound
+            .iter()
+            .any(|addr| addr.is_ipv4() == local.is_ipv4() && !addr.ip().is_loopback())
+}
+
 #[cfg(test)]
 mod gro_buf_tests {
     use super::{GRO_RECV_SEGMENT_LEN, MAX_GRO_SEGMENTS, UDP_RECV_BUF_LEN, gro_recv_buf_len};

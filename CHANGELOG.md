@@ -250,6 +250,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `SettingEngineBuilder::with_include_loopback_candidate(true)` makes a wildcard address include the
   loopback interface. It did nothing ([webrtc#1040](https://github.com/webrtc-rs/webrtc/issues/1040)).
+- A loopback address is not used to reach a remote STUN or TURN server if another address of its family
+  is bound. It cannot, and `on_ice_candidate_error` reported a TURN server that worked.
 - The H.265 payloader skips a NAL unit that is shorter than its two-byte header. It panicked.
 - `apply_constraints(None)` of a track removes the constraints. It did nothing.
 - In the statistics, `jitter` is in seconds, `packets_received` of `remote-inbound-rtp` is the number of
