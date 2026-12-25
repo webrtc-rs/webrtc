@@ -108,10 +108,13 @@ impl PendingQueue {
 
     /// Appends chunks to the back of the pending queue.
     ///
+    /// Calls `awake_write_loop` before waiting for space in the middle of a large message: nothing
+    /// else makes the write loop drain the chunks that are already in the queue.
+    ///
     /// # Panics
     ///
     /// If it's a mix of unordered and ordered chunks.
-    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>) {
+    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>, awake_write_loop: impl Fn()) {
         if chunks.is_empty() {
             return;
         }
@@ -119,7 +122,7 @@ impl PendingQueue {
         let total_user_data_len = chunks.iter().fold(0, |acc, c| acc + c.user_data.len());
 
         if total_user_data_len >= QUEUE_APPEND_LARGE {
-            self.append_large(chunks).await
+            self.append_large(chunks, awake_write_loop).await
         } else {
             let _sem_lock = self.semaphore_lock.lock().await;
             let permits = self
@@ -133,15 +136,20 @@ impl PendingQueue {
     }
 
     // If this is a very large message we append chunks one by one to allow progress while we are appending
-    async fn append_large(&self, chunks: Vec<ChunkPayloadData>) {
+    async fn append_large(&self, chunks: Vec<ChunkPayloadData>, awake_write_loop: impl Fn()) {
         // lock this for the whole duration
         let _sem_lock = self.semaphore_lock.lock().await;
 
         for chunk in chunks.into_iter() {
             let user_data_len = chunk.user_data.len();
-            let permits = self.semaphore.acquire_many(user_data_len as u32).await;
-            // unwrap ok because we never close the semaphore unless we have dropped self
-            permits.unwrap().forget();
+            if let Ok(permits) = self.semaphore.try_acquire_many(user_data_len as u32) {
+                permits.forget();
+            } else {
+                awake_write_loop();
+                let permits = self.semaphore.acquire_many(user_data_len as u32).await;
+                // unwrap ok because we never close the semaphore unless we have dropped self
+                permits.unwrap().forget();
+            }
 
             if chunk.unordered {
                 let mut unordered_queue = self.unordered_queue.write();
