@@ -65,7 +65,8 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-/// The local candidate ports the restarting peer is currently advertising.
+/// The ports of the sockets that the restarting peer is currently advertising, so without its
+/// active TCP candidates, whose port 9 is a placeholder.
 ///
 /// Read through the transport graph rather than by parsing SDP, so this asserts what ICE will
 /// actually check over.
@@ -80,6 +81,7 @@ async fn local_ports(pc: &impl PeerConnection) -> Result<BTreeSet<u16>> {
         .get_local_candidates()
         .await?
         .iter()
+        .filter(|candidate| candidate.tcp_type != RTCIceTcpCandidateType::Active)
         .map(|candidate| candidate.port)
         .collect())
 }
