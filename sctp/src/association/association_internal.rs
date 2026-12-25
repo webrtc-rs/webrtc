@@ -11,6 +11,20 @@ use super::*;
 use crate::param::param_forward_tsn_supported::ParamForwardTsnSupported;
 use crate::param::param_type::ParamType;
 use crate::param::param_unrecognized::ParamUnrecognized;
+use crate::queue::reassembly_queue::{chunk_charge, MIN_CHUNK_CHARGE};
+
+/// Most Outgoing SSN Reset Requests held because their Sender's Last Assigned TSN has not arrived
+/// yet. RFC 6525 5.1.1 allows a peer one request in flight; pion and webrtc-rs 0.17 send more.
+const MAX_EARLY_RESETS: usize = 16;
+
+/// Most of this side's own reset requests kept for retransmission until the peer answers them.
+/// An application may close many streams at once, and a request dropped here is lost for good if
+/// its packet was.
+const MAX_UNANSWERED_RESETS: usize = 1024;
+
+/// How far ahead of the cumulative TSN a received chunk may at least be. An entry is kept per TSN
+/// until the ones before it arrive, whether or not the receive window counts the chunk.
+const MIN_TSN_AHEAD: u32 = 8192;
 
 pub struct AssociationInternal {
     pub(crate) name: String,
@@ -78,6 +92,9 @@ pub struct AssociationInternal {
     stored_cookie_echo: Option<ChunkCookieEcho>,
 
     streams: HashMap<u16, Arc<Stream>>,
+    /// What all streams hold unread, counted by `chunk_charge`. Includes streams that were reset,
+    /// for as long as the application may still read them.
+    receive_buffer_in_use: Arc<AtomicUsize>,
 
     close_loop_ch_tx: Option<broadcast::Sender<()>>,
     accept_ch_tx: mpsc::Sender<Arc<Stream>>,
@@ -191,6 +208,7 @@ impl AssociationInternal {
             stored_init: None,
             stored_cookie_echo: None,
             streams: HashMap::new(),
+            receive_buffer_in_use: Arc::default(),
             close_loop_ch_tx: Some(close_loop_ch_tx),
             accept_ch_tx,
             handshake_completed_ch_tx,
@@ -266,7 +284,7 @@ impl AssociationInternal {
             self.close_loop_ch_tx.take();
 
             for si in self.streams.keys().cloned().collect::<Vec<u16>>() {
-                self.unregister_stream(si);
+                self.unregister_stream(si).await;
             }
 
             // Wait for read_loop to end
@@ -334,10 +352,10 @@ impl AssociationInternal {
 
     /// unregister_stream un-registers a stream from the association
     /// The caller should hold the association write lock.
-    fn unregister_stream(&mut self, stream_identifier: u16) {
+    async fn unregister_stream(&mut self, stream_identifier: u16) {
         let s = self.streams.remove(&stream_identifier);
         if let Some(s) = s {
-            s.on_unregister();
+            s.on_unregister().await;
         }
     }
 
@@ -434,7 +452,7 @@ impl AssociationInternal {
                     })),
                     ..Default::default()
                 };
-                self.reconfigs.insert(rsn, c.clone()); // store in the map for retransmission
+                self.keep_for_retransmission(rsn, c.clone());
 
                 let p = self.create_packet(vec![Box::new(c)]);
                 raw_packets.push(p);
@@ -689,11 +707,13 @@ impl AssociationInternal {
         // is set initially by taking the peer's initial TSN,
         // received in the INIT or INIT ACK chunk, and
         // subtracting one from it.
-        self.peer_last_tsn = if i.initial_tsn == 0 {
-            u32::MAX
-        } else {
-            i.initial_tsn - 1
-        };
+        let peer_last_tsn = i.initial_tsn.wrapping_sub(1);
+        if peer_last_tsn != self.peer_last_tsn {
+            // TSNs that arrived ahead of another start would stay tracked for good, and every
+            // further INIT would let the peer add as many again.
+            self.payload_queue = PayloadQueue::new(Arc::new(AtomicUsize::new(0)));
+        }
+        self.peer_last_tsn = peer_last_tsn;
         self.peer_last_rsn = self.peer_last_tsn;
 
         for param in &i.params {
@@ -958,20 +978,35 @@ impl AssociationInternal {
         );
         self.stats.inc_datas();
 
-        let can_push = self.payload_queue.can_push(d, self.peer_last_tsn);
+        // As many chunks as the window holds when each counts for the minimum.
+        let max_tsn_ahead =
+            (self.max_receive_buffer_size / MIN_CHUNK_CHARGE as u32).max(MIN_TSN_AHEAD);
+        let can_push = self.payload_queue.can_push(d, self.peer_last_tsn)
+            && d.tsn.wrapping_sub(self.peer_last_tsn) <= max_tsn_ahead;
+        // The payload queue only tracks which TSNs arrived. The user data is held, and counted
+        // against the receive window, by the stream's reassembly queue alone.
+        let received = || ChunkPayloadData {
+            user_data: Bytes::new(),
+            ..d.clone()
+        };
         let mut stream_handle_data = false;
         if can_push {
             if let Some(_s) = self.get_or_create_stream(d.stream_identifier) {
                 if self.get_my_receiver_window_credit().await > 0 {
                     // Pass the new chunk to stream level as soon as it arrives
-                    self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                    self.payload_queue.push(received(), self.peer_last_tsn);
                     stream_handle_data = true;
                 } else {
-                    // Receive buffer is full
+                    // Receive buffer is full. A chunk that fills a gap is still taken, since it
+                    // may be what makes the held data readable, but not past the size of the
+                    // buffer once more: a peer can leave any number of gaps.
+                    let has_headroom = self.receive_buffer_in_use()
+                        + chunk_charge(d.user_data.len())
+                        <= 2 * self.max_receive_buffer_size as usize;
                     if let Some(last_tsn) = self.payload_queue.get_last_tsn_received() {
-                        if sna32lt(d.tsn, *last_tsn) {
+                        if sna32lt(d.tsn, *last_tsn) && has_headroom {
                             log::debug!("[{}] receive buffer full, but accepted as this is a missing chunk with tsn={} ssn={}", self.name, d.tsn, d.stream_sequence_number);
-                            self.payload_queue.push(d.clone(), self.peer_last_tsn);
+                            self.payload_queue.push(received(), self.peer_last_tsn);
                             stream_handle_data = true; //s.handle_data(d.clone());
                         }
                     } else {
@@ -1000,10 +1035,11 @@ impl AssociationInternal {
         }
 
         self.handle_peer_last_tsn_and_acknowledgement(immediate_sack)
+            .await
     }
 
     /// A common routine for handle_data and handle_forward_tsn routines
-    fn handle_peer_last_tsn_and_acknowledgement(
+    async fn handle_peer_last_tsn_and_acknowledgement(
         &mut self,
         sack_immediately: bool,
     ) -> Result<Vec<Packet>> {
@@ -1020,12 +1056,19 @@ impl AssociationInternal {
         while self.payload_queue.pop(self.peer_last_tsn + 1).is_some() {
             self.peer_last_tsn += 1;
             log::debug!("[{}] peer_last_tsn = {}", self.name, self.peer_last_tsn);
+        }
 
-            let rst_reqs: Vec<ParamOutgoingResetRequest> =
-                self.reconfig_requests.values().cloned().collect();
-            for rst_req in rst_reqs {
-                self.reset_streams_if_any(&rst_req, false, &mut reply)?;
-            }
+        // Perform the held reset requests whose data has all arrived. The others were answered
+        // "In progress" when they came in and get no further answer until then.
+        let due: Vec<ParamOutgoingResetRequest> = self
+            .reconfig_requests
+            .values()
+            .filter(|r| sna32lte(r.sender_last_tsn, self.peer_last_tsn))
+            .cloned()
+            .collect();
+        for rst_req in due {
+            self.reset_streams_if_any(&rst_req, false, &mut reply)
+                .await?;
         }
 
         let has_packet_loss = !self.payload_queue.is_empty();
@@ -1057,12 +1100,12 @@ impl AssociationInternal {
     }
 
     pub(crate) async fn get_my_receiver_window_credit(&self) -> u32 {
-        let mut bytes_queued = 0;
-        for s in self.streams.values() {
-            bytes_queued += s.get_num_bytes_in_reassembly_queue().await as u32;
-        }
+        self.max_receive_buffer_size
+            .saturating_sub(self.receive_buffer_in_use() as u32)
+    }
 
-        self.max_receive_buffer_size.saturating_sub(bytes_queued)
+    fn receive_buffer_in_use(&self) -> usize {
+        self.receive_buffer_in_use.load(Ordering::SeqCst)
     }
 
     pub(crate) fn open_stream(
@@ -1084,7 +1127,7 @@ impl AssociationInternal {
 
     /// create_stream creates a stream. The caller should hold the lock and check no stream exists for this id.
     fn create_stream(&mut self, stream_identifier: u16, accept: bool) -> Option<Arc<Stream>> {
-        let s = Arc::new(Stream::new(
+        let s = Stream::new(
             format!("{}:{}", stream_identifier, self.name),
             stream_identifier,
             self.max_payload_size,
@@ -1092,7 +1135,9 @@ impl AssociationInternal {
             Arc::clone(&self.state),
             self.awake_write_loop_ch.clone(),
             Arc::clone(&self.pending_queue),
-        ));
+        )
+        .with_total_charge(Arc::clone(&self.receive_buffer_in_use));
+        let s = Arc::new(s);
 
         if accept {
             if self.accept_ch_tx.try_send(Arc::clone(&s)).is_ok() {
@@ -1728,11 +1773,9 @@ impl AssociationInternal {
         //   its cumulative TSN point to the value carried in the FORWARD TSN
         //   chunk,
 
-        // Advance peer_last_tsn
-        while sna32lt(self.peer_last_tsn, c.new_cumulative_tsn) {
-            self.payload_queue.pop(self.peer_last_tsn + 1); // may not exist
-            self.peer_last_tsn += 1;
-        }
+        // Advance peer_last_tsn. Not one by one: the peer may name a TSN 2^31 - 1 ahead.
+        self.payload_queue.pop_through(c.new_cumulative_tsn);
+        self.peer_last_tsn = c.new_cumulative_tsn;
 
         // Report new peer_last_tsn value and abandoned largest SSN value to
         // corresponding streams so that the abandoned chunks can be removed
@@ -1753,7 +1796,7 @@ impl AssociationInternal {
                 .await;
         }
 
-        self.handle_peer_last_tsn_and_acknowledgement(false)
+        self.handle_peer_last_tsn_and_acknowledgement(false).await
     }
 
     async fn send_reset_request(&mut self, stream_identifier: u16) -> Result<()> {
@@ -1785,12 +1828,28 @@ impl AssociationInternal {
         reply: &mut Vec<Packet>,
     ) -> Result<()> {
         if let Some(p) = raw.as_any().downcast_ref::<ParamOutgoingResetRequest>() {
-            self.reconfig_requests
-                .insert(p.reconfig_request_sequence_number, p.clone());
+            if sna32gt(p.sender_last_tsn, self.peer_last_tsn) {
+                // Held until the data sent before the reset has arrived. Past the limit the
+                // request is dropped like a lost packet, so the peer sends it again: any answer
+                // would make a pion or webrtc-rs 0.17 peer forget it.
+                if self.reconfig_requests.len() >= MAX_EARLY_RESETS
+                    && !self
+                        .reconfig_requests
+                        .contains_key(&p.reconfig_request_sequence_number)
+                {
+                    log::debug!(
+                        "[{}] too many early reset requests, dropping one",
+                        self.name
+                    );
+                    return Ok(());
+                }
+                self.reconfig_requests
+                    .insert(p.reconfig_request_sequence_number, p.clone());
+            }
             if sna32gt(p.reconfig_request_sequence_number, self.peer_last_rsn) {
                 self.peer_last_rsn = p.reconfig_request_sequence_number;
             }
-            for stream_identifier in self.reset_streams_if_any(p, true, reply)? {
+            for stream_identifier in self.reset_streams_if_any(p, true, reply).await? {
                 self.queue_reset(stream_identifier).await;
             }
             Ok(())
@@ -1828,9 +1887,26 @@ impl AssociationInternal {
         }
     }
 
+    /// Keeps one of this side's reset requests until the peer answers it. A peer that never
+    /// answers would make the map, and with it every retransmission, grow with each stream it
+    /// opens and resets, so past the limit the oldest request is no longer retransmitted.
+    fn keep_for_retransmission(&mut self, rsn: u32, c: ChunkReconfig) {
+        if self.reconfigs.len() >= MAX_UNANSWERED_RESETS {
+            let oldest = self
+                .reconfigs
+                .keys()
+                .copied()
+                .max_by_key(|kept| rsn.wrapping_sub(*kept));
+            if let Some(oldest) = oldest {
+                self.reconfigs.remove(&oldest);
+            }
+        }
+        self.reconfigs.insert(rsn, c);
+    }
+
     /// Resets the incoming streams if all their data has arrived. Returns the outgoing streams to
     /// reset in answer (RFC 8831 6.7) if `respond` is set.
-    fn reset_streams_if_any(
+    async fn reset_streams_if_any(
         &mut self,
         p: &ParamOutgoingResetRequest,
         respond: bool,
@@ -1853,7 +1929,7 @@ impl AssociationInternal {
                     if respond && !s.is_reset_handled() {
                         sis_to_reset.push(*id);
                     }
-                    self.unregister_stream(stream_identifier);
+                    self.unregister_stream(stream_identifier).await;
                 }
             }
             self.reconfig_requests

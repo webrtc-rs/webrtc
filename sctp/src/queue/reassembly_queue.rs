@@ -1,8 +1,21 @@
 use std::cmp::Ordering;
+use std::sync::Arc;
+
+use portable_atomic::AtomicUsize;
 
 use crate::chunk::chunk_payload_data::{ChunkPayloadData, PayloadProtocolIdentifier};
 use crate::error::{Error, Result};
 use crate::util::*;
+
+/// The least a held chunk counts against the receive window, since it costs memory besides its user
+/// data, and every new fragment of a message is compared with those held. With 256, a burst of
+/// small messages over a lossy path fills the window and waits for retransmission timeouts.
+pub(crate) const MIN_CHUNK_CHARGE: usize = 128;
+
+/// What a chunk with `len` bytes of user data counts against the receive window.
+pub(crate) fn chunk_charge(len: usize) -> usize {
+    len.max(MIN_CHUNK_CHARGE)
+}
 
 fn sort_chunks_by_tsn(c: &mut [ChunkPayloadData]) {
     c.sort_by(|a, b| {
@@ -113,6 +126,16 @@ pub(crate) struct ReassemblyQueue {
     pub(crate) unordered: Vec<ChunkSet>,
     pub(crate) unordered_chunks: Vec<ChunkPayloadData>,
     pub(crate) n_bytes: usize,
+    /// what the held chunks count against the receive window, see `chunk_charge`
+    pub(crate) charge: usize,
+    /// the sum of `charge` over all queues of the association
+    total_charge: Arc<AtomicUsize>,
+}
+
+impl Drop for ReassemblyQueue {
+    fn drop(&mut self) {
+        self.set_charge(0);
+    }
 }
 
 impl ReassemblyQueue {
@@ -121,7 +144,7 @@ impl ReassemblyQueue {
     ///   the association is Established.  Also, when the Stream Sequence
     ///   Number reaches the value 65535 the next Stream Sequence Number MUST
     ///   be set to 0.
-    pub(crate) fn new(si: u16) -> Self {
+    pub(crate) fn new(si: u16, total_charge: Arc<AtomicUsize>) -> Self {
         ReassemblyQueue {
             si,
             next_ssn: 0, // From RFC 4960 Sec 6.5:
@@ -129,6 +152,8 @@ impl ReassemblyQueue {
             unordered: vec![],
             unordered_chunks: vec![],
             n_bytes: 0,
+            charge: 0,
+            total_charge,
         }
     }
 
@@ -140,7 +165,7 @@ impl ReassemblyQueue {
         if chunk.unordered {
             // First, insert into unordered_chunks array
             //atomic.AddUint64(&r.n_bytes, uint64(len(chunk.userData)))
-            self.n_bytes += chunk.user_data.len();
+            self.hold(&chunk);
             self.unordered_chunks.push(chunk);
             sort_chunks_by_tsn(&mut self.unordered_chunks);
 
@@ -158,7 +183,7 @@ impl ReassemblyQueue {
                 return false;
             }
 
-            self.n_bytes += chunk.user_data.len();
+            self.hold(&chunk);
 
             // Check if a chunkSet with the SSN already exists
             for s in &mut self.ordered {
@@ -250,13 +275,17 @@ impl ReassemblyQueue {
                 next = next.wrapping_add(1);
             }
         }
-        self.n_bytes = self
+        let (n_bytes, charge) = self
             .ordered
             .iter()
             .chain(&self.unordered)
             .flat_map(|set| &set.chunks)
             .map(|chunk| chunk.user_data.len())
-            .sum();
+            .fold((0, 0), |(n, charge), len| {
+                (n + len, charge + chunk_charge(len))
+            });
+        self.n_bytes = n_bytes;
+        self.set_charge(charge);
     }
 
     pub(crate) fn is_readable(&self) -> bool {
@@ -303,7 +332,7 @@ impl ReassemblyQueue {
         let mut err = None;
         for c in &cset.chunks {
             let to_copy = c.user_data.len();
-            self.subtract_num_bytes(to_copy);
+            self.release(to_copy);
             if err.is_none() {
                 let n = std::cmp::min(to_copy, buf.len() - n_written);
                 buf[n_written..n_written + n].copy_from_slice(&c.user_data[..n]);
@@ -324,14 +353,15 @@ impl ReassemblyQueue {
     /// Use last_ssn to locate a chunkSet then remove it if the set has
     /// not been complete
     pub(crate) fn forward_tsn_for_ordered(&mut self, last_ssn: u16) {
-        let num_bytes = self
+        let abandoned: Vec<usize> = self
             .ordered
             .iter()
             .filter(|s| sna16lte(s.ssn, last_ssn) && !s.is_complete())
-            .fold(0, |n, s| {
-                n + s.chunks.iter().fold(0, |acc, c| acc + c.user_data.len())
-            });
-        self.subtract_num_bytes(num_bytes);
+            .flat_map(|s| s.chunks.iter().map(|c| c.user_data.len()))
+            .collect();
+        for len in abandoned {
+            self.release(len);
+        }
 
         self.ordered
             .retain(|s| !sna16lte(s.ssn, last_ssn) || s.is_complete());
@@ -357,18 +387,31 @@ impl ReassemblyQueue {
         }
         if last_idx >= 0 {
             for i in 0..(last_idx + 1) as usize {
-                self.subtract_num_bytes(self.unordered_chunks[i].user_data.len());
+                self.release(self.unordered_chunks[i].user_data.len());
             }
             self.unordered_chunks.drain(..(last_idx + 1) as usize);
         }
     }
 
-    pub(crate) fn subtract_num_bytes(&mut self, n_bytes: usize) {
-        if self.n_bytes >= n_bytes {
-            self.n_bytes -= n_bytes;
+    fn hold(&mut self, chunk: &ChunkPayloadData) {
+        self.n_bytes += chunk.user_data.len();
+        self.set_charge(self.charge + chunk_charge(chunk.user_data.len()));
+    }
+
+    /// Counts a chunk with `len` bytes of user data as no longer held.
+    fn release(&mut self, len: usize) {
+        self.n_bytes = self.n_bytes.saturating_sub(len);
+        self.set_charge(self.charge.saturating_sub(chunk_charge(len)));
+    }
+
+    fn set_charge(&mut self, charge: usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if charge >= self.charge {
+            self.total_charge.fetch_add(charge - self.charge, SeqCst);
         } else {
-            self.n_bytes = 0;
+            self.total_charge.fetch_sub(self.charge - charge, SeqCst);
         }
+        self.charge = charge;
     }
 
     pub(crate) fn get_num_bytes(&self) -> usize {

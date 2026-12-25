@@ -73,6 +73,21 @@ pub static INVALID_KEYING_LABELS: &[&str] = &[
 
 type PacketSendRequest = (Vec<Packet>, Option<mpsc::Sender<Result<()>>>);
 
+/// Most records, and most bytes of them, kept because they arrived before their keys did. Anyone
+/// can send such records without a handshake. A genuine peer sends its Finished and little else
+/// that early, and what is dropped here is lost as if on the wire.
+const MAX_EARLY_RECORDS: usize = 64;
+const MAX_EARLY_BYTES: usize = 128 * 1024;
+
+fn queue_early_packet(queue: &mut Vec<Vec<u8>>, pkt: Vec<u8>) {
+    let queued: usize = queue.iter().map(Vec::len).sum();
+    if queue.len() >= MAX_EARLY_RECORDS || queued + pkt.len() > MAX_EARLY_BYTES {
+        debug!("discarded early packet, {} are queued", queue.len());
+        return;
+    }
+    queue.push(pkt);
+}
+
 struct ConnReaderContext {
     is_client: bool,
     replay_protection_window: usize,
@@ -1096,7 +1111,7 @@ impl DTLSConn {
                     "{}: received packet of next epoch, queuing packet",
                     srv_cli_str(ctx.is_client)
                 );
-                ctx.encrypted_packets.push(pkt);
+                queue_early_packet(&mut ctx.encrypted_packets, pkt);
             }
             return (false, None, None);
         }
@@ -1139,7 +1154,7 @@ impl DTLSConn {
                         "{}: handshake not finished, queuing packet",
                         srv_cli_str(ctx.is_client)
                     );
-                    ctx.encrypted_packets.push(pkt);
+                    queue_early_packet(&mut ctx.encrypted_packets, pkt);
                 }
                 return (false, None, None);
             }
@@ -1268,7 +1283,7 @@ impl DTLSConn {
                             "{}: CipherSuite not initialized, queuing packet",
                             srv_cli_str(ctx.is_client)
                         );
-                        ctx.encrypted_packets.push(pkt);
+                        queue_early_packet(&mut ctx.encrypted_packets, pkt);
                     }
                     return (false, None, None);
                 }

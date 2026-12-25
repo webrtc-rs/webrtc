@@ -392,7 +392,7 @@ async fn test_retry_shutdown_after_unregister() -> Result<()> {
         .store(AssociationState::Established as u8, Ordering::SeqCst);
     let guard = s.pending_queue.lock_for_test().await;
     cancel_pending_shutdown(&s, Shutdown::Both).await;
-    s.on_unregister();
+    s.on_unregister().await;
     drop(guard);
 
     s.shutdown(Shutdown::Both).await?;

@@ -88,6 +88,16 @@ impl PayloadQueue {
         None
     }
 
+    /// Removes every chunk up to and including `tsn`.
+    pub(crate) fn pop_through(&mut self, tsn: u32) {
+        while let Some(&oldest) = self.sorted.front() {
+            if sna32gt(oldest, tsn) {
+                break;
+            }
+            self.pop(oldest);
+        }
+    }
+
     /// get returns reference to chunkPayloadData with the given TSN value.
     pub(crate) fn get(&self, tsn: u32) -> Option<&ChunkPayloadData> {
         self.chunk_map.get(&tsn)
