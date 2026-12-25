@@ -674,3 +674,39 @@ async fn test_poll_data_channel() -> Result<()> {
 
     Ok(())
 }
+
+/// RFC 8832 section 7: a receiver must be prepared for a label and a protocol of 65535 bytes each.
+#[tokio::test]
+async fn test_accept_longest_channel_open() -> Result<()> {
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let (a0, a1) = create_new_association_pair(&br, Arc::new(ca), Arc::new(cb)).await?;
+    a0.set_max_message_size(u32::MAX);
+
+    let cfg = Config {
+        label: "l".repeat(u16::MAX as usize),
+        protocol: "p".repeat(u16::MAX as usize),
+        ..Default::default()
+    };
+    let existing_data_channels: Vec<DataChannel> = Vec::new();
+    let (_dc0, dc1) = tokio::time::timeout(Duration::from_secs(10), async {
+        let open = async {
+            tokio::try_join!(
+                DataChannel::dial(&a0, 100, cfg.clone()),
+                DataChannel::accept(&a1, Config::default(), &existing_data_channels),
+            )
+        };
+        tokio::pin!(open);
+        loop {
+            tokio::select! {
+                result = &mut open => break result,
+                _ = tokio::time::sleep(Duration::from_millis(1)) => { br.tick().await; }
+            }
+        }
+    })
+    .await
+    .expect("the channel was not accepted")?;
+    assert!(dc1.config == cfg, "remote config should match");
+
+    close_association_pair(&br, a0, a1).await;
+    Ok(())
+}

@@ -23,7 +23,9 @@ use crate::message::message_channel_ack::*;
 use crate::message::message_channel_open::*;
 use crate::message::*;
 
-const RECEIVE_MTU: usize = 8192;
+/// The longest DATA_CHANNEL_OPEN message: 12 bytes, and a label and a protocol of up to 65535 bytes
+/// each (RFC 8832 section 5.1). A receiver must be prepared for it (section 7).
+const MAX_CHANNEL_OPEN_LEN: usize = 12 + 2 * u16::MAX as usize;
 
 /// Config is used to configure the data channel.
 #[derive(Eq, PartialEq, Default, Clone, Debug)]
@@ -127,13 +129,19 @@ impl DataChannel {
     pub async fn server(stream: Arc<Stream>, config: Config) -> Result<Self> {
         let result = Self::accept_open(Arc::clone(&stream), config).await;
         if result.is_err() {
-            stream.shutdown(Shutdown::Both).await?;
+            // The caller needs to know why the channel was rejected, not that this failed too.
+            if let Err(err) = stream.shutdown(Shutdown::Both).await {
+                log::warn!(
+                    "failed to reset stream {}: {err}",
+                    stream.stream_identifier()
+                );
+            }
         }
         result
     }
 
     async fn accept_open(stream: Arc<Stream>, mut config: Config) -> Result<Self> {
-        let mut buf = vec![0u8; RECEIVE_MTU];
+        let mut buf = vec![0u8; MAX_CHANNEL_OPEN_LEN];
 
         let (n, ppi) = stream.read_sctp(&mut buf).await?;
 

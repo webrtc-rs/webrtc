@@ -40,5 +40,24 @@ async fn test_generate_data_channel_id() -> Result<()> {
         };
     }
 
+    // An in-band channel has no id until it is opened, so it takes none.
+    let connecting = sctp_transport_with_channels(&[]);
+    connecting
+        .data_channels
+        .lock()
+        .await
+        .push(Arc::new(RTCDataChannel::new(
+            DataChannelParameters::default(),
+            Arc::default(),
+        )));
+    for expected in [0, 2] {
+        assert_eq!(
+            connecting
+                .generate_and_set_data_channel_id(DTLSRole::Client)
+                .await?,
+            expected
+        );
+    }
+
     Ok(())
 }
