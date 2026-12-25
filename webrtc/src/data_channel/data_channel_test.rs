@@ -2149,3 +2149,104 @@ async fn test_data_channel_local_close_delivers_queued_message() {
         "{dropped} of {ITERATIONS} iterations dropped the queued message on close"
     );
 }
+
+/// webrtc-rs/webrtc#821: the remote's first message on a negotiated channel can arrive before this
+/// side has opened the channel. The channel must open and get the message, and the accept loop must
+/// go on. Holding the first channel's transport lock keeps `open` from running for either channel
+/// until the messages are there: the accept loop gets the first one during its `open`, the second
+/// one before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_data_channel_negotiated_message_before_local_open() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let (mut offer_pc, mut answer_pc) = new_pair(&api).await?;
+    let (sent_tx, mut sent_rx) = mpsc::channel::<()>(2);
+    let (message_tx, mut message_rx) = mpsc::channel::<(u16, String)>(2);
+    let mut answer_dcs = vec![];
+    for id in 0..2u16 {
+        let options = Some(RTCDataChannelInit {
+            negotiated: Some(id),
+            ..Default::default()
+        });
+        let offer_dc = offer_pc
+            .create_data_channel(EXPECTED_LABEL, options.clone())
+            .await?;
+        let sender = Arc::clone(&offer_dc);
+        let sent_tx = sent_tx.clone();
+        offer_dc.on_open(Box::new(move || {
+            Box::pin(async move {
+                sender.send_text("first".to_owned()).await.unwrap();
+                let _ = sent_tx.send(()).await;
+            })
+        }));
+        let answer_dc = answer_pc
+            .create_data_channel(EXPECTED_LABEL, options)
+            .await?;
+        let message_tx = message_tx.clone();
+        answer_dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let message_tx = message_tx.clone();
+            Box::pin(async move {
+                let text = String::from_utf8_lossy(&msg.data).into_owned();
+                let _ = message_tx.send((id, text)).await;
+            })
+        }));
+        answer_dcs.push(answer_dc);
+    }
+    let (accepted_tx, mut accepted_rx) = mpsc::channel::<String>(1);
+    answer_pc.on_data_channel(Box::new(move |d: Arc<RTCDataChannel>| {
+        let accepted_tx = accepted_tx.clone();
+        Box::pin(async move {
+            let _ = accepted_tx.send(d.label().to_owned()).await;
+        })
+    }));
+
+    let held = answer_dcs[0].sctp_transport.lock().await;
+    signal_pair(&mut offer_pc, &mut answer_pc).await?;
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), sent_rx.recv())
+            .await
+            .expect("the offerer's channel did not open");
+    }
+    // Time for the messages to arrive.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(held);
+
+    let mut messages = vec![];
+    for _ in 0..2 {
+        let message = tokio::time::timeout(Duration::from_secs(10), message_rx.recv())
+            .await
+            .expect("a message sent before the channel was opened here is lost");
+        messages.extend(message);
+    }
+    messages.sort();
+    assert_eq!(messages, [(0, "first".to_owned()), (1, "first".to_owned())]);
+    // `signal_pair`'s own channel is announced in-band after them: the accept loop still runs.
+    let accepted = tokio::time::timeout(Duration::from_secs(10), accepted_rx.recv())
+        .await
+        .expect("the accept loop stopped");
+    assert_eq!(accepted.as_deref(), Some("initial_data_channel"));
+    for answer_dc in &answer_dcs {
+        assert_eq!(answer_dc.ready_state(), RTCDataChannelState::Open);
+        // `open` records the transport, maybe only after the accept loop has opened the channel.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while answer_dc.transport().await.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the channel has no transport");
+        answer_dc.send_text("reply".to_owned()).await?;
+    }
+
+    // A second channel with an id in use is still an error.
+    let options = Some(RTCDataChannelInit {
+        negotiated: Some(0),
+        ..Default::default()
+    });
+    let duplicate = answer_pc.create_data_channel(EXPECTED_LABEL, options).await;
+    assert!(duplicate.is_err());
+
+    // Not `close_pair_now`: closing a channel that is open fails if the other side is gone already.
+    let _ = offer_pc.close().await;
+    let _ = answer_pc.close().await;
+    Ok(())
+}

@@ -245,16 +245,10 @@ impl RTCSctpTransport {
         loop {
             let dc = tokio::select! {
                 _ = param.notify_rx.notified() => break,
-                result = DataChannel::accept(
-                    &param.sctp_association,
-                    data::data_channel::Config {
-                        max_message_size: param.sctp_association.max_message_size(),
-                        ..data::data_channel::Config::default()
-                    },
-                    &existing_data_channels,
-                ) => {
+                result = Self::accept_data_channel(&param, &existing_data_channels) => {
                     match result {
-                        Ok(dc) => dc,
+                        Ok(Some(dc)) => dc,
+                        Ok(None) => continue,
                         Err(err) => {
                             if data::Error::ErrStreamClosed == err {
                                 log::error!("Failed to accept data channel: {err}");
@@ -334,6 +328,44 @@ impl RTCSctpTransport {
                 param.data_channels_opened.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    /// `DataChannel::accept`, except that a stream of a negotiated channel registered here goes to
+    /// that channel before anything reads it. There is no new channel then (`None`).
+    async fn accept_data_channel(
+        param: &AcceptDataChannelParams,
+        existing_data_channels: &[Arc<DataChannel>],
+    ) -> std::result::Result<Option<DataChannel>, data::Error> {
+        let stream = param
+            .sctp_association
+            .accept_stream()
+            .await
+            .ok_or(data::Error::ErrStreamClosed)?;
+        let max_message_size = param.sctp_association.max_message_size();
+
+        // Read the channels now, not when the loop starts: a negotiated channel is registered
+        // before the association is up, but opened only after it.
+        let data_channels = param.data_channels.lock().await.clone();
+        for dc in data_channels {
+            if dc.attach_remote_stream(&stream, max_message_size).await? {
+                return Ok(None);
+            }
+        }
+
+        stream.set_default_payload_type(
+            sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier::Binary,
+        );
+        if let Some(dc) = existing_data_channels
+            .iter()
+            .find(|dc| dc.stream_identifier() == stream.stream_identifier())
+        {
+            return Ok(Some(dc.as_ref().clone()));
+        }
+        let config = data::data_channel::Config {
+            max_message_size,
+            ..data::data_channel::Config::default()
+        };
+        DataChannel::server(stream, config).await.map(Some)
     }
 
     /// on_error sets an event handler which is invoked when
