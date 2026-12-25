@@ -248,6 +248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SettingEngineBuilder::with_include_loopback_candidate(true)` makes a wildcard address include the
+  loopback interface. It did nothing ([webrtc#1040](https://github.com/webrtc-rs/webrtc/issues/1040)).
 - The H.265 payloader skips a NAL unit that is shorter than its two-byte header. It panicked.
 - `apply_constraints(None)` of a track removes the constraints. It did nothing.
 - In the statistics, `jitter` is in seconds, `packets_received` of `remote-inbound-rtp` is the number of

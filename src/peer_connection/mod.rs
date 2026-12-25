@@ -318,7 +318,8 @@ impl PeerConnectionBuilder {
     ///
     /// A wildcard address (`0.0.0.0:port`, `[::]:port`) is not bound verbatim: it means *every
     /// local interface of that family*, and one socket is bound per interface address that
-    /// exists at bind time, skipping loopback and link-local. This is what produces usable host
+    /// exists at bind time, skipping link-local, and loopback unless the setting engine has
+    /// `with_include_loopback_candidate(true)`. This is what produces usable host
     /// candidates — a wildcard socket's local address is `0.0.0.0`, which no peer can dial — and
     /// what lets an ICE restart after a network handover pick up the interfaces the device has
     /// *now* rather than the ones it had when the connection was built. Pass a concrete address

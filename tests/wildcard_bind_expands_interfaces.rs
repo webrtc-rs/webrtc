@@ -21,7 +21,7 @@ use webrtc::peer_connection::{
 };
 use webrtc::runtime::{Sender, channel};
 
-use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+use rtc::peer_connection::configuration::setting_engine::{SettingEngine, SettingEngineBuilder};
 use rtc::shared::ifaces::ifaces;
 
 mod common;
@@ -95,12 +95,17 @@ fn udp_host_candidates(sdp: &str) -> Vec<(IpAddr, u16)> {
 
 /// Gather on a wildcard and return the UDP host candidate addresses it produced.
 async fn gather_on(udp_addr: &str) -> Result<BTreeSet<IpAddr>> {
+    gather_with(udp_addr, SettingEngineBuilder::new().build()).await
+}
+
+/// [`gather_on`] with the given settings.
+async fn gather_with(udp_addr: &str, settings: SettingEngine) -> Result<BTreeSet<IpAddr>> {
     let (gather_tx, mut gather_rx) = channel::<()>(1);
 
     let pc = PeerConnectionBuilder::new()
         .with_handler(Arc::new(Handler { gather_tx }))
         .with_runtime(runtime())
-        .with_setting_engine(SettingEngineBuilder::new().build())
+        .with_setting_engine(settings)
         .with_udp_addrs(vec![udp_addr.to_string()])
         .build()
         .await?;
@@ -240,6 +245,26 @@ async fn concrete_address_binds_only_itself() -> Result<()> {
     Ok(())
 }
 
+/// `with_include_loopback_candidate(true)` makes a wildcard gather loopback too (webrtc#1040).
+async fn wildcard_gathers_loopback_if_included() -> Result<()> {
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    let included = || SettingEngineBuilder::new().with_include_loopback_candidate(true);
+
+    let gathered = gather_with("0.0.0.0:0", included().build()).await?;
+    assert!(gathered.contains(&loopback), "no loopback in {gathered:?}");
+    assert!(
+        gathered.is_superset(&usable_ipv4_interfaces()),
+        "loopback comes on top of the other interfaces: {gathered:?}"
+    );
+
+    let only_loopback = included().with_ip_filter(move |ip| ip == loopback).build();
+    assert_eq!(
+        gather_with("0.0.0.0:0", only_loopback).await?,
+        BTreeSet::from([loopback])
+    );
+    Ok(())
+}
+
 #[test]
 fn test_wildcard_gathers_interface_host_candidates() {
     block_on(wildcard_gathers_interface_host_candidates()).unwrap();
@@ -248,6 +273,11 @@ fn test_wildcard_gathers_interface_host_candidates() {
 #[test]
 fn test_ice_restart_re_enumerates_interfaces() {
     block_on(ice_restart_re_enumerates_interfaces()).unwrap();
+}
+
+#[test]
+fn test_wildcard_gathers_loopback_if_included() {
+    block_on(wildcard_gathers_loopback_if_included()).unwrap();
 }
 
 #[test]

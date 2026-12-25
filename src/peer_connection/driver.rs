@@ -488,7 +488,7 @@ fn select_bind_addrs(
             // A wildcard means every usable host address of its family.
             // Link-local IPv6 addresses would lose their scope ID in SDP.
             if local.is_ipv4() != addr.is_ipv4()
-                || ip.is_loopback()
+                || (ip.is_loopback() && !filters.includes_loopback())
                 || ip.is_unspecified()
                 || is_link_local(&ip)
                 || !filters.allows_interface(&interface.name)
@@ -3981,6 +3981,43 @@ mod tests {
         assert_eq!(
             select_bind_addrs(&addresses[..2], &[], &IceCandidateFilters::default()).len(),
             2
+        );
+    }
+
+    #[test]
+    fn wildcard_includes_loopback_only_if_asked_to() {
+        use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+        use rtc::shared::ifaces::Kind;
+        let interfaces = [
+            ("lo", Kind::Ipv4, "127.0.0.1:0"),
+            ("lo", Kind::Ipv6, "[::1]:0"),
+            ("eth0", Kind::Ipv4, "192.0.2.1:0"),
+        ]
+        .map(|(name, kind, addr)| {
+            Interface::new(name.into(), kind, Some(addr.parse().unwrap()), None, None)
+        });
+        let wildcards = ["0.0.0.0:4000", "[::]:5000"].map(|a| a.parse().unwrap());
+        let select = |settings: SettingEngineBuilder| {
+            let settings = settings.build();
+            select_bind_addrs(&wildcards, &interfaces, settings.ice_candidate_filters())
+                .iter()
+                .map(|bind| bind.addr.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            select(SettingEngineBuilder::new()),
+            ["192.0.2.1:4000", "[::]:5000"]
+        );
+        let included = || SettingEngineBuilder::new().with_include_loopback_candidate(true);
+        assert_eq!(
+            select(included()),
+            ["127.0.0.1:4000", "192.0.2.1:4000", "[::1]:5000"]
+        );
+        assert_eq!(
+            select(included().with_interface_filter(|name| name != "lo")),
+            ["192.0.2.1:4000"],
+            "the filters still apply to loopback"
         );
     }
 
