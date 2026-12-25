@@ -739,9 +739,9 @@ pub(crate) enum SimulcastDirection {
     Recv,
 }
 
-impl TryFrom<&str> for SimulcastDirection {
-    type Error = SimulcastRidParseError;
-    fn try_from(value: &str) -> std::result::Result<Self, Self::Error> {
+impl std::str::FromStr for SimulcastDirection {
+    type Err = SimulcastRidParseError;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         match value.to_lowercase().as_str() {
             "send" => Ok(SimulcastDirection::Send),
             "recv" => Ok(SimulcastDirection::Recv),
@@ -766,11 +766,10 @@ impl TryFrom<&String> for SimulcastRid {
             .next()
             .ok_or(SimulcastRidParseError::SyntaxIdDirSplit)?
             .to_owned();
-        let direction = SimulcastDirection::try_from(
-            split
-                .next()
-                .ok_or(SimulcastRidParseError::SyntaxIdDirSplit)?,
-        )?;
+        let direction = split
+            .next()
+            .ok_or(SimulcastRidParseError::SyntaxIdDirSplit)?
+            .parse()?;
         let params = split.collect();
 
         Ok(Self {
