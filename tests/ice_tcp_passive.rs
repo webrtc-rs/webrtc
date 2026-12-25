@@ -1,4 +1,5 @@
-//! Which of the remote's passive ICE-TCP candidates are dialed, and when (webrtc#920).
+//! Which of the remote's passive ICE-TCP candidates are dialed, and when (webrtc#920), also by a
+//! peer without a TCP listener (webrtc#1038).
 //!
 //! The candidates under test point at a plain TCP listener that counts what it accepts, spliced
 //! into the SDP of an otherwise ordinary peer.
@@ -8,13 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
+use rtc::ice::network_type::NetworkType;
 use rtc::peer_connection::configuration::media_engine::MediaEngine;
 use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
 use rtc::peer_connection::transport::RTCIceCandidateInit;
 use webrtc::data_channel::{DataChannel, DataChannelEvent};
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
-    RTCPeerConnectionState, RTCSessionDescription,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfigurationBuilder,
+    RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionState,
+    RTCSessionDescription,
 };
 use webrtc::runtime::{Receiver, Sender, channel};
 
@@ -64,16 +67,29 @@ enum Transport {
 
 async fn build(
     transport: Transport,
-    rebind_on_restart: bool,
+    settings: SettingEngineBuilder,
+    policy: RTCIceTransportPolicy,
     handler: Arc<dyn PeerConnectionEventHandler>,
 ) -> Arc<dyn PeerConnection> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs().unwrap();
+    // A relay-only connection must have a TURN server. Nothing answers at this one.
+    let ice_servers = match policy {
+        RTCIceTransportPolicy::Relay => vec![
+            RTCIceServer::default()
+                .with_urls(vec!["turn:127.0.0.1:9?transport=udp".to_owned()])
+                .with_username("user".to_owned())
+                .with_credential("password".to_owned()),
+        ],
+        _ => vec![],
+    };
     let builder = PeerConnectionBuilder::new()
         .with_media_engine(media_engine)
-        .with_setting_engine(
-            SettingEngineBuilder::new()
-                .with_discard_local_candidates_during_ice_restart(rebind_on_restart)
+        .with_setting_engine(settings.build())
+        .with_configuration(
+            RTCConfigurationBuilder::new()
+                .with_ice_transport_policy(policy)
+                .with_ice_servers(ice_servers)
                 .build(),
         )
         .with_handler(handler)
@@ -93,6 +109,16 @@ async fn build(
 }
 
 async fn peer(transport: Transport, rebind_on_restart: bool) -> Peer {
+    let settings = SettingEngineBuilder::new()
+        .with_discard_local_candidates_during_ice_restart(rebind_on_restart);
+    peer_with(transport, settings, RTCIceTransportPolicy::All).await
+}
+
+async fn peer_with(
+    transport: Transport,
+    settings: SettingEngineBuilder,
+    policy: RTCIceTransportPolicy,
+) -> Peer {
     let (gathered_tx, gathered) = channel(8);
     let (connected_tx, connected) = channel(8);
     let (data_channels_tx, data_channels) = channel(8);
@@ -102,7 +128,7 @@ async fn peer(transport: Transport, rebind_on_restart: bool) -> Peer {
         data_channels: data_channels_tx,
     });
     Peer {
-        pc: build(transport, rebind_on_restart, handler).await,
+        pc: build(transport, settings, policy, handler).await,
         gathered,
         connected,
         data_channels,
@@ -244,21 +270,108 @@ fn an_address_is_dialed_again_after_the_dial_failed() {
     });
 }
 
-/// With no TCP listener there is no local TCP candidate, so a stream would never be used.
+/// How often an answerer without a TCP listener dials a passive candidate, and its answer.
+async fn dials_without_a_listener(
+    settings: SettingEngineBuilder,
+    policy: RTCIceTransportPolicy,
+) -> (usize, String) {
+    let mut offerer = peer(Transport::Udp, false).await;
+    let _ = offerer.pc.create_data_channel("x", None).await.unwrap();
+    let mut answerer = peer_with(Transport::Udp, settings, policy).await;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = server(listener, true);
+
+    negotiate(&mut offerer, &mut answerer, &attribute(addr), |a| a).await;
+    trickle(&answerer, addr).await;
+    let answer = answerer.pc.local_description().await.unwrap().sdp;
+
+    offerer.pc.close().await.unwrap();
+    answerer.pc.close().await.unwrap();
+    (accepted.load(Ordering::SeqCst), answer)
+}
+
+/// An active candidate needs no listener: nobody connects to it (RFC 6544 section 4.1).
 #[test]
-fn a_peer_without_a_tcp_listener_dials_nothing() {
+fn a_peer_without_a_tcp_listener_dials_too() {
     block_on(async {
-        let (mut offerer, mut answerer) = pair(Transport::Udp).await;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let accepted = server(listener, true);
+        let (dials, answer) =
+            dials_without_a_listener(SettingEngineBuilder::new(), RTCIceTransportPolicy::All).await;
+        assert_eq!(dials, 1);
+        assert!(answer.contains(" 127.0.0.1 9 typ host tcptype active"));
+        assert!(!answer.contains("tcptype passive"));
+    });
+}
 
-        negotiate(&mut offerer, &mut answerer, &attribute(addr), |a| a).await;
-        trickle(&answerer, addr).await;
-        assert_eq!(accepted.load(Ordering::SeqCst), 0);
+#[test]
+fn a_peer_that_may_not_use_active_tcp_dials_nothing() {
+    block_on(async {
+        for (settings, policy) in [
+            (
+                SettingEngineBuilder::new()
+                    .with_network_types(vec![NetworkType::Udp4, NetworkType::Tcp6]),
+                RTCIceTransportPolicy::All,
+            ),
+            (
+                SettingEngineBuilder::new().with_lite(true),
+                RTCIceTransportPolicy::All,
+            ),
+            (SettingEngineBuilder::new(), RTCIceTransportPolicy::Relay),
+        ] {
+            let (dials, answer) = dials_without_a_listener(settings, policy).await;
+            assert_eq!(dials, 0);
+            assert!(!answer.contains("tcptype"));
+        }
+    });
+}
 
-        offerer.pc.close().await.unwrap();
-        answerer.pc.close().await.unwrap();
+/// Sends a message, and waits for the other side to receive it.
+async fn message_arrives(from: &Arc<dyn DataChannel>, to: &Arc<dyn DataChannel>) {
+    from.send_text("hello").await.unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            match to.poll().await {
+                Some(DataChannelEvent::OnMessage(_)) => break,
+                Some(_) => {}
+                None => panic!("the data channel ended"),
+            }
+        }
+    })
+    .await
+    .expect("the message must arrive");
+}
+
+/// UDP is blocked, and only one side can be connected to, as with a client of a public server
+/// (webrtc#1038). The connection survives an ICE restart that replaces the sockets.
+#[test]
+fn a_peer_without_a_tcp_listener_connects_over_tcp() {
+    block_on(async {
+        let settings = SettingEngineBuilder::new()
+            .with_network_types(vec![NetworkType::Tcp4])
+            .with_discard_local_candidates_during_ice_restart(true);
+        let mut client = peer_with(Transport::Udp, settings, RTCIceTransportPolicy::All).await;
+        let mut server = peer(Transport::Tcp, true).await;
+        let sending = client.pc.create_data_channel("x", None).await.unwrap();
+
+        negotiate(&mut client, &mut server, "", |a| a).await;
+        let offer = client.pc.local_description().await.unwrap().sdp;
+        assert!(offer.contains("tcptype active"));
+        assert!(!offer.contains("tcptype passive") && !offer.contains(" udp "));
+        timeout(Duration::from_secs(10), client.connected.recv())
+            .await
+            .expect("connected");
+        let receiving = timeout(Duration::from_secs(10), server.data_channels.recv())
+            .await
+            .expect("data channel")
+            .unwrap();
+        message_arrives(&sending, &receiving).await;
+
+        client.pc.restart_ice().await.unwrap();
+        negotiate(&mut client, &mut server, "", |a| a).await;
+        message_arrives(&sending, &receiving).await;
+
+        client.pc.close().await.unwrap();
+        server.pc.close().await.unwrap();
     });
 }
 
@@ -291,7 +404,13 @@ fn a_description_with_many_candidates_does_not_hang_a_handler() {
             pc: OnceLock::new(),
             applied: applied_tx,
         });
-        let offerer = build(Transport::Tcp, false, handler.clone()).await;
+        let offerer = build(
+            Transport::Tcp,
+            SettingEngineBuilder::new(),
+            RTCIceTransportPolicy::All,
+            handler.clone(),
+        )
+        .await;
         let _ = offerer.create_data_channel("x", None).await.unwrap();
         let answerer = peer(Transport::Udp, false).await;
 
@@ -343,18 +462,7 @@ fn a_restarted_offer_is_dialed_after_the_answerer_rebinds() {
         offerer.pc.restart_ice().await.unwrap();
         negotiate(&mut offerer, &mut answerer, "", undialable).await;
 
-        data_channel.send_text("after the restart").await.unwrap();
-        timeout(Duration::from_secs(15), async {
-            loop {
-                match received.poll().await {
-                    Some(DataChannelEvent::OnMessage(_)) => break,
-                    Some(_) => {}
-                    None => panic!("the data channel ended"),
-                }
-            }
-        })
-        .await
-        .expect("the connection must come back after the restart");
+        message_arrives(&data_channel, &received).await;
 
         offerer.pc.close().await.unwrap();
         answerer.pc.close().await.unwrap();
