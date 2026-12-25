@@ -8,6 +8,9 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
 use log::{debug, error, trace};
 use rtc::ice::candidate::Candidate;
+use rtc::ice::network_type::NetworkType;
+use rtc::ice::tcp_type::TcpType;
+use rtc::peer_connection::configuration::setting_engine::SettingEngine;
 use rtc::peer_connection::transport::{
     CandidateConfig, CandidateHostConfig, RTCIceCandidate, RTCIceCandidateInit,
     RTCIceCandidatePair, RTCIceProtocol,
@@ -174,12 +177,8 @@ impl RTCTcpTransport {
         self.listeners.is_empty() && self.streams.is_empty()
     }
 
-    pub(crate) fn has_listener_on(&self, ip: IpAddr) -> bool {
-        self.listeners.keys().any(|addr| addr.ip() == ip)
-    }
-
-    pub(crate) fn listener_count(&self) -> usize {
-        self.listeners.len()
+    pub(crate) fn listener_addrs(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.listeners.keys().copied()
     }
 
     pub(crate) fn has_stream_for(&self, four_tuple: &FourTuple) -> bool {
@@ -540,10 +539,6 @@ impl RTCTcpTransport {
         out
     }
 
-    pub(crate) fn gather_candidates(&self) -> Vec<RTCIceCandidateInit> {
-        tcp_host_candidates(self.listeners.keys().copied())
-    }
-
     /// Dials `remote_addr` in a task of its own, which reports the outcome to the driver.
     pub(crate) fn connect(
         remote_addr: SocketAddr,
@@ -646,52 +641,87 @@ impl TcpPassiveDialer {
     }
 }
 
-/// Passive and active host candidates for one set of listen addresses — shared by
-/// [`RTCTcpTransport::gather_candidates`] (per-connection listeners) and the driver's TCP-mux
-/// path (the mux's one listener, expanded per interface).
-pub(crate) fn tcp_host_candidates(
-    addrs: impl IntoIterator<Item = SocketAddr>,
-) -> Vec<RTCIceCandidateInit> {
-    let mut candidates = Vec::new();
-    for local_addr in addrs {
-        // Gather passive TCP candidate
-        let passive_config = CandidateHostConfig::default()
-            .with_base_config(
-                CandidateConfig::default()
-                    .with_network("tcp".to_owned())
-                    .with_address(local_addr.ip().to_string())
-                    .with_port(local_addr.port())
-                    .with_component(1),
-            )
-            .with_tcp_type(rtc::ice::tcp_type::TcpType::Passive);
-        if let Ok(candidate) = passive_config.new_candidate_host()
-            && let Ok(candidate_init) = RTCIceCandidate::from(&candidate).to_json()
-        {
-            candidates.push(candidate_init);
-        }
+/// The address families in which this connection may open ICE-TCP connections itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ActiveTcp {
+    pub(crate) ipv4: bool,
+    pub(crate) ipv6: bool,
+}
 
-        // Gather active TCP candidate
-        let active_config = CandidateHostConfig::default()
-            .with_base_config(
-                CandidateConfig::default()
-                    .with_network("tcp".to_owned())
-                    .with_address(local_addr.ip().to_string())
-                    .with_port(9) // Discard port placeholder for active candidates
-                    .with_component(1),
-            )
-            .with_tcp_type(rtc::ice::tcp_type::TcpType::Active);
-        if let Ok(candidate) = active_config.new_candidate_host()
-            && let Ok(candidate_init) = RTCIceCandidate::from(&candidate).to_json()
-        {
-            candidates.push(candidate_init);
+impl ActiveTcp {
+    /// What `with_network_types` allows. Nothing for a lite agent, which gathers only passive
+    /// TCP candidates (RFC 6544 §4.4) and sends no checks.
+    pub(crate) fn from_settings(settings: &SettingEngine) -> Self {
+        let types = settings.network_types();
+        let allows = |wanted| !settings.lite() && (types.is_empty() || types.contains(&wanted));
+        Self {
+            ipv4: allows(NetworkType::Tcp4),
+            ipv6: allows(NetworkType::Tcp6),
         }
     }
-    candidates
+
+    pub(crate) fn allows(self, ip: IpAddr) -> bool {
+        if ip.is_ipv4() { self.ipv4 } else { self.ipv6 }
+    }
+}
+
+/// The host candidates for ICE-TCP: a passive one for each address that is listened on, and an
+/// active one for each IP address that connections may be opened from.
+///
+/// An active candidate needs no listener, nor a port before it is used, so it has the discard
+/// port 9 (RFC 6544 §4.1 and §4.5).
+pub(crate) fn tcp_host_candidates(
+    listening: impl IntoIterator<Item = SocketAddr>,
+    active: impl IntoIterator<Item = IpAddr>,
+) -> Vec<RTCIceCandidateInit> {
+    let passive = listening.into_iter().map(|addr| (addr, TcpType::Passive));
+    let active = active
+        .into_iter()
+        .map(|ip| (SocketAddr::new(ip, 9), TcpType::Active));
+    passive
+        .chain(active)
+        .filter_map(|(addr, tcp_type)| {
+            let candidate = CandidateHostConfig::default()
+                .with_base_config(
+                    CandidateConfig::default()
+                        .with_network("tcp".to_owned())
+                        .with_address(addr.ip().to_string())
+                        .with_port(addr.port())
+                        .with_component(1),
+                )
+                .with_tcp_type(tcp_type)
+                .new_candidate_host()
+                .ok()?;
+            RTCIceCandidate::from(&candidate).to_json().ok()
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtc::peer_connection::configuration::setting_engine::SettingEngineBuilder;
+
+    #[test]
+    fn active_tcp_follows_the_network_types_and_lite() {
+        let active = |settings: SettingEngineBuilder| {
+            let active = ActiveTcp::from_settings(&settings.build());
+            (active.ipv4, active.ipv6)
+        };
+        let types =
+            |types: &[NetworkType]| SettingEngineBuilder::new().with_network_types(types.to_vec());
+        assert_eq!(active(SettingEngineBuilder::new()), (true, true));
+        assert_eq!(
+            active(types(&[NetworkType::Udp4, NetworkType::Udp6])),
+            (false, false)
+        );
+        assert_eq!(active(types(&[NetworkType::Tcp4])), (true, false));
+        assert_eq!(active(types(&[NetworkType::Tcp6])), (false, true));
+        assert_eq!(
+            active(SettingEngineBuilder::new().with_lite(true)),
+            (false, false)
+        );
+    }
 
     fn tcp_passive(addr: &str, port: u16) -> Candidate {
         rtc::ice::candidate::unmarshal_candidate(&format!(

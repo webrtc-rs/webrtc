@@ -10,7 +10,8 @@ use std::time::Duration;
 use webrtc::peer_connection::transport::udp_mux::{UdpMux, UdpMuxDefault};
 use webrtc::peer_connection::{
     PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidate,
-    RTCIceCandidateType, RTCIceGatheringState, RTCPeerConnectionIceEvent, SettingEngineBuilder,
+    RTCIceCandidateType, RTCIceGatheringState, RTCIceProtocol, RTCIceTcpCandidateType,
+    RTCPeerConnectionIceEvent, SettingEngineBuilder,
 };
 use webrtc::runtime::{Mutex, Receiver, Sender, channel};
 
@@ -80,6 +81,23 @@ impl<P: PeerConnection> Gatherer<P> {
     }
 }
 
+/// The host candidate of the one UDP socket, next to which there is one for active TCP, and nothing
+/// else but `others`.
+fn udp_host(candidates: &[RTCIceCandidate], others: usize) -> &RTCIceCandidate {
+    let hosts = |protocol| {
+        candidates
+            .iter()
+            .filter(move |c| c.typ == RTCIceCandidateType::Host && c.protocol == protocol)
+            .collect::<Vec<_>>()
+    };
+    let (udp, tcp) = (hosts(RTCIceProtocol::Udp), hosts(RTCIceProtocol::Tcp));
+    assert_eq!((udp.len(), tcp.len()), (1, 1), "{candidates:?}");
+    assert_eq!(candidates.len(), 2 + others, "{candidates:?}");
+    assert_eq!(tcp[0].tcp_type, RTCIceTcpCandidateType::Active);
+    assert_eq!(tcp[0].address, udp[0].address);
+    udp[0]
+}
+
 fn mapping(ip: &str, kind: RTCIceCandidateType) -> SettingEngineBuilder {
     SettingEngineBuilder::new().with_nat_1to1_ips(vec![ip.into()], kind)
 }
@@ -126,10 +144,7 @@ fn a_srflx_mapping_adds_a_candidate_related_to_the_host() -> Result<()> {
             mapping(EXTERNAL_IP, RTCIceCandidateType::Srflx),
         )
         .await?;
-        let host = candidates
-            .iter()
-            .find(|c| c.typ == RTCIceCandidateType::Host)
-            .expect("a host candidate");
+        let host = udp_host(&candidates, 1);
         assert_eq!(host.address, "127.0.0.1");
         let srflx = candidates
             .iter()
@@ -243,9 +258,9 @@ fn restart_reapplies_mapping_to_regathered_hosts() -> Result<()> {
         };
         assert_ne!(ufrag(&before), ufrag(&after));
         for (candidates, sdp) in [(first, before), (second, after)] {
-            assert_eq!(candidates.len(), 1);
-            assert_eq!(candidates[0].address, EXTERNAL_IP);
-            assert!(sdp.contains(&format!("{EXTERNAL_IP} {} typ host", candidates[0].port)));
+            let host = udp_host(&candidates, 0);
+            assert_eq!(host.address, EXTERNAL_IP);
+            assert!(sdp.contains(&format!("{EXTERNAL_IP} {} typ host", host.port)));
             assert!(!sdp.contains("127.0.0.1"));
         }
         peer.pc.close().await?;
@@ -269,9 +284,9 @@ fn shared_udp_mux_keeps_mappings_per_connection() -> Result<()> {
         let mut second = build_peer(builder("203.0.113.2")).await?;
         for (peer, ip) in [(&mut first, EXTERNAL_IP), (&mut second, "203.0.113.2")] {
             let (candidates, sdp) = peer.offer().await?;
-            assert_eq!(candidates.len(), 1);
-            assert_eq!(candidates[0].address, ip);
-            assert_eq!(candidates[0].port, port);
+            let host = udp_host(&candidates, 0);
+            assert_eq!(host.address, ip);
+            assert_eq!(host.port, port);
             assert!(sdp.contains(&format!("{ip} {port} typ host")));
             assert!(!sdp.contains("127.0.0.1"));
         }
@@ -289,11 +304,7 @@ fn mdns_and_srflx_do_not_expose_the_local_ip() -> Result<()> {
             .with_multicast_dns_mode(MulticastDnsMode::QueryAndGather)
             .with_multicast_dns_local_ip(Some("127.0.0.1".parse()?));
         let (candidates, sdp) = gather("127.0.0.1:0", settings).await?;
-        assert_eq!(candidates.len(), 2);
-        let host = candidates
-            .iter()
-            .find(|c| c.typ == RTCIceCandidateType::Host)
-            .unwrap();
+        let host = udp_host(&candidates, 1);
         assert!(host.address.ends_with(".local"));
         let mapped = candidates
             .iter()
@@ -305,6 +316,12 @@ fn mdns_and_srflx_do_not_expose_the_local_ip() -> Result<()> {
         assert_eq!(mapped.related_port, 9);
         assert!(!sdp.contains("127.0.0.1"), "{sdp}");
         assert!(sdp.contains("typ srflx raddr 0.0.0.0 rport 9"), "{sdp}");
+        // Chrome rejects a description with a `tcptype` in a candidate that is not for TCP.
+        let active = sdp.lines().find(|l| l.contains("tcptype active")).unwrap();
+        assert!(
+            active.contains(" tcp ") && active.contains(".local 9 "),
+            "{active}"
+        );
         Ok(())
     })
 }

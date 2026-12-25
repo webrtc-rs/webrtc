@@ -248,6 +248,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- ICE-TCP works without a TCP listener ([webrtc#1038](https://github.com/webrtc-rs/webrtc/issues/1038)): a
+  connection without `with_tcp_addrs` dials the remote's passive TCP candidates, so that it reaches a public
+  server when UDP is blocked. **Behavior change:** every connection now gathers an active TCP candidate for
+  each IP address that UDP is bound to. `with_network_types(vec![NetworkType::Udp4, NetworkType::Udp6])`
+  turns that off. A connection that may only use relays, or whose ICE is lite, no longer dials these
+  candidates, also with a listener.
 - `SettingEngineBuilder::with_include_loopback_candidate(true)` makes a wildcard address include the
   loopback interface. It did nothing ([webrtc#1040](https://github.com/webrtc-rs/webrtc/issues/1040)).
 - A loopback address is not used to reach a remote STUN or TURN server if another address of its family

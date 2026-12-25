@@ -343,6 +343,11 @@ impl PeerConnectionBuilder {
     ///
     /// Resolved and expanded exactly like [`with_udp_addrs`](Self::with_udp_addrs). Their type may
     /// be another one.
+    ///
+    /// Only a peer that is to be connected to over TCP needs them, such as a server. Without them,
+    /// the connection still opens TCP connections to the remote's passive candidates, from the IP
+    /// addresses that UDP is bound to (active candidates, RFC 6544). It does so unless the setting
+    /// engine's `with_network_types` leaves out TCP, ICE is lite, or only relays may be used.
     pub fn with_tcp_addrs<A: ToSocketAddrs + Send + 'static>(mut self, tcp_addrs: Vec<A>) -> Self {
         self.tcp_addrs = ConfiguredAddrs::new(tcp_addrs);
         self
@@ -493,6 +498,7 @@ impl PeerConnectionBuilder {
         let tcp_mux = self.tcp_mux;
 
         let filters = self.setting_engine.ice_candidate_filters().clone();
+        let active_tcp = transport::tcp_transport::ActiveTcp::from_settings(&self.setting_engine);
         let mdns = self.setting_engine.multicast_dns().clone();
         let turn_allocation_refresh_interval_cap =
             self.setting_engine.turn_allocation_refresh_interval_cap();
@@ -527,6 +533,7 @@ impl PeerConnectionBuilder {
                 .ok_or_else(|| std::io::Error::other("no event handler found"))?,
             mdns,
             filters,
+            active_tcp,
             discard_local_candidates_during_ice_restart,
             self.udp_addrs,
             self.tcp_addrs,
@@ -1172,6 +1179,7 @@ impl PeerConnectionImpl {
         handler: Arc<dyn PeerConnectionEventHandler>,
         mdns: MulticastDNS,
         filters: IceCandidateFilters,
+        active_tcp: transport::tcp_transport::ActiveTcp,
         discard_local_candidates_during_ice_restart: bool,
         udp_addrs: ConfiguredAddrs,
         tcp_addrs: ConfiguredAddrs,
@@ -1243,6 +1251,7 @@ impl PeerConnectionImpl {
                 mux_pinned_credentials,
                 mdns,
                 filters,
+                active_tcp,
                 ice_servers,
                 ice_gather_policy,
                 crypto_provider,
@@ -1455,6 +1464,7 @@ impl PeerConnection for PeerConnectionImpl {
 
     async fn set_remote_description(&self, desc: RTCSessionDescription) -> Result<()> {
         let (tcp_passive, remote_restarted);
+        let to_be_answered = desc.sdp_type == RTCSdpType::Offer;
         {
             let mut core = self.inner.core.lock().await;
             let new = ice_credentials(&desc);
@@ -1481,6 +1491,7 @@ impl PeerConnection for PeerConnectionImpl {
                 .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                     candidates: tcp_passive,
                     remote_restarted,
+                    to_be_answered,
                 })
                 .await
             {
@@ -1516,10 +1527,12 @@ impl PeerConnection for PeerConnectionImpl {
     }
 
     async fn add_ice_candidate(&self, candidate: RTCIceCandidateInit) -> Result<()> {
-        {
+        let to_be_answered = {
             let mut core = self.inner.core.lock().await;
             core.add_remote_candidate(candidate.clone())?;
-        }
+            core.pending_remote_description()
+                .is_some_and(|desc| desc.sdp_type == RTCSdpType::Offer)
+        };
 
         let candidate_str = match candidate.candidate.strip_prefix("candidate:") {
             Some(s) => s,
@@ -1534,6 +1547,7 @@ impl PeerConnection for PeerConnectionImpl {
                 .send(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates {
                     candidates: vec![c],
                     remote_restarted: false,
+                    to_be_answered,
                 })
                 .await
                 .map_err(|e| Error::Other(format!("{:?}", e)))
