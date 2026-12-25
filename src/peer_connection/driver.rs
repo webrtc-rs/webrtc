@@ -3388,7 +3388,11 @@ mod tests {
         )
     }
 
-    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    // MockRuntime has no TCP listener for the mux.
+    #[cfg(all(
+        any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"),
+        any(feature = "runtime-tokio", feature = "runtime-smol")
+    ))]
     #[test]
     fn active_tcp_source_must_match_an_eligible_mux_address() {
         use crate::peer_connection::transport::tcp_mux::TcpMuxDefault;
