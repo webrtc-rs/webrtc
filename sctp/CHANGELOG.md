@@ -3,7 +3,7 @@
 ## Unreleased
 
 * Bound what a peer can make an association hold: early and unanswered stream reset requests, small chunks, TSNs far ahead, and unread data of streams it has reset, which now counts against the receive window until it is read or the stream is dropped. The cost of a DATA chunk no longer grows with the number of streams. A chunk counts for at least 128 bytes against the receive window, so many small messages that are not read close it sooner than before. A FORWARD TSN chunk no longer takes time proportional to the distance it covers, and one too short for its TSN is an error instead of a panic. An INIT whose length leaves out the padding of its last parameter no longer panics.
-* Wake the write loop when a message larger than the send queue (128 KiB) fills it; on an idle association, writing such a message never finished
+* Wake the write loop when a message larger than the send queue (128 KiB) fills it; on an idle association, writing such a message never finished [#1064](https://github.com/webrtc-rs/webrtc/pull/1064)
 * Reset the outgoing stream in answer to a peer's stream reset only after the data already written to it; that data went out above the Sender's Last Assigned TSN of the reset, where the peer takes it for data of the next stream with the same identifier [#961](https://github.com/webrtc-rs/webrtc/issues/961)
 * Allow cancelled stream shutdown to be retried without leaking receive capacity or losing the stream reset. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
 * Release receive window space for incomplete and unreachable messages on local read shutdown. [#993](https://github.com/webrtc-rs/webrtc/pull/993)
