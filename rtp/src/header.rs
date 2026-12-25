@@ -114,71 +114,79 @@ impl Unmarshal for Header {
                 return Err(Error::ErrHeaderSizeInsufficientForExtension.into());
             }
 
+            // Reading through `block` keeps every element within the extension block.
+            let mut block = (&mut *raw_packet).take(extension_length);
             let mut extensions = vec![];
             match extension_profile {
                 // RFC 8285 RTP One Byte Header Extension
                 EXTENSION_PROFILE_ONE_BYTE => {
-                    let end = curr_offset + extension_length;
-                    while curr_offset < end {
-                        let b = raw_packet.get_u8();
+                    while block.has_remaining() {
+                        let b = block.get_u8();
                         if b == 0x00 {
                             // padding
-                            curr_offset += 1;
                             extensions_padding += 1;
                             continue;
                         }
 
                         let extid = b >> 4;
-                        let len = ((b & (0xFF ^ 0xF0)) + 1) as usize;
-                        curr_offset += 1;
-
-                        if extid == EXTENSION_ID_RESERVED {
+                        // RFC 8285 section 4.2: ID 15, and ID 0 with a length, end the processing
+                        // of the extensions, and their length is ignored.
+                        if extid == EXTENSION_ID_RESERVED || extid == 0 {
+                            extensions_padding += 1;
                             break;
+                        }
+
+                        let len = (b & 0x0F) as usize + 1;
+                        if len > block.remaining() {
+                            return Err(Error::ErrHeaderSizeInsufficientForExtension.into());
                         }
 
                         extensions.push(Extension {
                             id: extid,
-                            payload: raw_packet.copy_to_bytes(len),
+                            payload: block.copy_to_bytes(len),
                         });
-                        curr_offset += len;
                     }
                 }
                 // RFC 8285 RTP Two Byte Header Extension
                 EXTENSION_PROFILE_TWO_BYTE => {
-                    let end = curr_offset + extension_length;
-                    while curr_offset < end {
-                        let b = raw_packet.get_u8();
-                        if b == 0x00 {
+                    while block.has_remaining() {
+                        let extid = block.get_u8();
+                        if extid == 0x00 {
                             // padding
-                            curr_offset += 1;
                             extensions_padding += 1;
                             continue;
                         }
 
-                        let extid = b;
-                        curr_offset += 1;
+                        if !block.has_remaining() {
+                            return Err(Error::ErrHeaderSizeInsufficientForExtension.into());
+                        }
 
-                        let len = raw_packet.get_u8() as usize;
-                        curr_offset += 1;
+                        let len = block.get_u8() as usize;
+                        if len > block.remaining() {
+                            return Err(Error::ErrHeaderSizeInsufficientForExtension.into());
+                        }
 
                         extensions.push(Extension {
                             id: extid,
-                            payload: raw_packet.copy_to_bytes(len),
+                            payload: block.copy_to_bytes(len),
                         });
-                        curr_offset += len;
                     }
                 }
                 // RFC3550 Extension
                 _ => {
-                    if raw_packet_len < curr_offset + extension_length {
-                        return Err(Error::ErrHeaderSizeInsufficientForExtension.into());
-                    }
                     extensions.push(Extension {
                         id: 0,
-                        payload: raw_packet.copy_to_bytes(extension_length),
+                        payload: block.copy_to_bytes(extension_length),
                     });
                 }
             };
+
+            // The payload starts after the block, whatever was left unprocessed of it. Counting
+            // that as padding keeps `marshal_size` at the size on the wire, which is where SRTP
+            // expects the payload.
+            let skipped = block.remaining();
+            block.advance(skipped);
+            extensions_padding += skipped;
 
             (extension_profile, extensions)
         } else {
@@ -207,9 +215,7 @@ impl MarshalSize for Header {
     fn marshal_size(&self) -> usize {
         let mut head_size = 12 + (self.csrc.len() * CSRC_LENGTH);
         if self.extension {
-            let extension_payload_len = self.get_extension_payload_len() + self.extensions_padding;
-            let extension_payload_size = extension_payload_len.div_ceil(4);
-            head_size += 4 + extension_payload_size * 4;
+            head_size += 4 + self.extension_block_len(self.get_extension_payload_len());
         }
         head_size
     }
@@ -275,8 +281,11 @@ impl Marshal for Header {
                 //the payload must be in 32-bit words.
                 return Err(Error::HeaderExtensionPayloadNot32BitWords.into());
             }
-            let extension_payload_size = (extension_payload_len as u16).div_ceil(4);
-            buf.put_u16(extension_payload_size);
+            // Has to agree with marshal_size, so it includes extensions_padding.
+            let extension_block_len = self.extension_block_len(extension_payload_len);
+            let words = u16::try_from(extension_block_len / 4)
+                .map_err(|_| Error::ErrHeaderSizeInsufficientForExtension)?;
+            buf.put_u16(words);
 
             match self.extension_profile {
                 // RFC 8285 RTP One Byte Header Extension
@@ -311,7 +320,7 @@ impl Marshal for Header {
             };
 
             // add padding to reach 4 bytes boundaries
-            for _ in extension_payload_len..extension_payload_size as usize * 4 {
+            for _ in extension_payload_len..extension_block_len {
                 buf.put_u8(0);
             }
         }
@@ -322,6 +331,11 @@ impl Marshal for Header {
 }
 
 impl Header {
+    /// Length of the extension block, padded to whole words.
+    fn extension_block_len(&self, extension_payload_len: usize) -> usize {
+        (extension_payload_len + self.extensions_padding).div_ceil(4) * 4
+    }
+
     pub fn get_extension_payload_len(&self) -> usize {
         let payload_len: usize = self
             .extensions

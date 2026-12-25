@@ -891,7 +891,8 @@ fn test_rfc8285_one_byte_extension_terminate_processing_when_reserved_id_encount
         "Extension should be empty for invalid ID"
     );
 
-    let payload = reserved_id_pkt.slice(17..);
+    // The whole extension block is skipped, not only what precedes the reserved ID.
+    let payload = reserved_id_pkt.slice(20..);
     assert_eq!(p.payload, payload, "p.payload must be same as payload");
 
     Ok(())
@@ -1239,5 +1240,150 @@ fn test_round_trip() -> Result<()> {
         payload, p.payload,
     );
 
+    Ok(())
+}
+
+/// An RTP packet with a header extension block of `block`, which must be whole words.
+fn packet_with_extension_block(profile: u16, block: &[u8], payload: &[u8]) -> Vec<u8> {
+    assert!(block.len().is_multiple_of(4));
+    let mut raw = vec![0x90, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2];
+    raw.extend_from_slice(&profile.to_be_bytes());
+    raw.extend_from_slice(&((block.len() / 4) as u16).to_be_bytes());
+    raw.extend_from_slice(block);
+    raw.extend_from_slice(payload);
+    raw
+}
+
+const MEDIA: &[u8] = b"AUDIO_DATA_AUDIO_DATA";
+
+/// An element that is longer than what is left of the extension block used to take the rest of its
+/// data from the media payload.
+#[test]
+fn test_rfc8285_element_past_the_extension_block() {
+    for (profile, block) in [
+        (EXTENSION_PROFILE_ONE_BYTE, [0x17, 0xAA, 0xBB, 0xCC]),
+        (EXTENSION_PROFILE_ONE_BYTE, [0x10, 0xAA, 0x21, 0xBB]),
+        (EXTENSION_PROFILE_ONE_BYTE, [0x00, 0x00, 0x00, 0x10]),
+        (EXTENSION_PROFILE_TWO_BYTE, [0x01, 0x03, 0xAA, 0xBB]),
+        (EXTENSION_PROFILE_TWO_BYTE, [0x01, 0x00, 0x02, 0x01]),
+        (EXTENSION_PROFILE_TWO_BYTE, [0x01, 0x01, 0xAA, 0x02]),
+    ] {
+        for payload in [MEDIA, &[]] {
+            let raw = packet_with_extension_block(profile, &block, payload);
+            let err = Packet::unmarshal(&mut &raw[..]).unwrap_err();
+            assert_eq!(
+                Error::ErrHeaderSizeInsufficientForExtension,
+                err,
+                "{profile:#x} {block:x?} {payload:x?}"
+            );
+        }
+    }
+}
+
+/// Reserved ID 15, and ID 0 with a length, end the processing of one-byte extensions, but not the
+/// extension block (RFC 8285 section 4.2).
+#[test]
+fn test_rfc8285_one_byte_terminated_by_reserved_id() -> Result<()> {
+    let cases: &[(&[u8], usize)] = &[
+        (&[0xF0, 0xDE, 0xAD, 0xBE], 0),
+        (&[0xFF, 0xDE, 0xAD, 0xBE], 0),
+        (&[0x00, 0x00, 0x00, 0xFF], 0),
+        (&[0x03, 0xDE, 0xAD, 0xBE], 0),
+        (&[0x10, 0xAA, 0xF0, 0x21, 0x20, 0xBB, 0x20, 0xBB], 1),
+        (&[0x10, 0xAA, 0x0F, 0x21, 0x20, 0xBB, 0x20, 0xBB], 1),
+    ];
+    for (block, extensions) in cases {
+        let raw = packet_with_extension_block(EXTENSION_PROFILE_ONE_BYTE, block, MEDIA);
+        let packet = Packet::unmarshal(&mut &raw[..])?;
+        assert_eq!(packet.payload, MEDIA, "{block:x?}");
+        assert_eq!(packet.header.extensions.len(), *extensions, "{block:x?}");
+        assert_eq!(packet.header.marshal_size(), 16 + block.len(), "{block:x?}");
+    }
+    Ok(())
+}
+
+/// ID 15 is an ordinary one in two-byte extensions.
+#[test]
+fn test_rfc8285_two_byte_id_15_is_not_reserved() -> Result<()> {
+    let block = [15, 1, 0xAA, 0, 16, 2, 0xBB, 0xCC];
+    let raw = packet_with_extension_block(EXTENSION_PROFILE_TWO_BYTE, &block, MEDIA);
+    let packet = Packet::unmarshal(&mut &raw[..])?;
+    assert_eq!(packet.header.get_extension_ids(), [15, 16]);
+    assert_eq!(packet.payload, MEDIA);
+    Ok(())
+}
+
+/// Padding of a word or more used to count in `marshal_size`, but not to be written, so that
+/// `marshal` failed.
+#[test]
+fn test_extension_padding_of_whole_words_is_marshaled() -> Result<()> {
+    for (profile, block) in [
+        (EXTENSION_PROFILE_ONE_BYTE, &[0x10, 0xAA, 0, 0, 0, 0, 0, 0]),
+        (EXTENSION_PROFILE_TWO_BYTE, &[1, 1, 0xAA, 0, 0, 0, 0, 0]),
+    ] {
+        let raw = packet_with_extension_block(profile, block, MEDIA);
+        let mut packet = Packet::unmarshal(&mut &raw[..])?;
+        assert_eq!(packet.marshal()?, raw);
+
+        packet
+            .header
+            .set_extension(2, Bytes::from_static(&[1, 2, 3]))?;
+        assert_eq!(packet.marshal()?.len(), packet.marshal_size());
+        packet.header.set_extension(1, Bytes::from_static(&[]))?;
+        packet.header.del_extension(1)?;
+        let again = Packet::unmarshal(&mut packet.marshal()?)?;
+        assert_eq!(again.payload, MEDIA);
+        assert_eq!(again.header.get_extension_ids(), [2]);
+    }
+    Ok(())
+}
+
+/// Whatever the extension block holds, a header that parses ends where its block ends, and its
+/// marshaled size is the size it was parsed from. SRTP finds the payload by that size.
+#[test]
+fn test_header_marshal_size_matches_the_wire() -> Result<()> {
+    let mut seed = 1u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    };
+    let mut parsed = [0; 3];
+    for _ in 0..60_000 {
+        for (i, profile) in [
+            EXTENSION_PROFILE_ONE_BYTE,
+            EXTENSION_PROFILE_TWO_BYTE,
+            0x1234,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let words = random() as usize % 5;
+            // Small values make for short lengths, so that many of the blocks are valid.
+            let block: Vec<u8> = (0..words * 4)
+                .map(|_| match random() % 4 {
+                    0 => 0,
+                    1 => random() & 0xF3,
+                    2 => random() & 0x07,
+                    _ => random(),
+                })
+                .collect();
+            let raw = packet_with_extension_block(profile, &block, MEDIA);
+            let Ok(packet) = Packet::unmarshal(&mut &raw[..]) else {
+                continue;
+            };
+            parsed[i] += 1;
+            assert_eq!(packet.payload, MEDIA, "{profile:#x} {block:x?}");
+            assert_eq!(
+                packet.header.marshal_size(),
+                16 + block.len(),
+                "{profile:#x} {block:x?}"
+            );
+            let mut marshaled = packet.marshal()?;
+            assert_eq!(marshaled.len(), raw.len());
+            let again = Packet::unmarshal(&mut marshaled)?;
+            assert_eq!(again, packet, "{profile:#x} {block:x?}");
+        }
+    }
+    assert!(parsed.iter().all(|&n| n > 10_000), "{parsed:?}");
     Ok(())
 }

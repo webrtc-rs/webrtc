@@ -299,3 +299,81 @@ fn test_decrypt_invalid_srtp() -> Result<()> {
 
     Ok(())
 }
+
+const ALL_PROFILES: [ProtectionProfile; 6] = [
+    ProtectionProfile::Aes128CmHmacSha1_80,
+    ProtectionProfile::Aes128CmHmacSha1_32,
+    ProtectionProfile::Aes256CmHmacSha1_80,
+    ProtectionProfile::Aes256CmHmacSha1_32,
+    ProtectionProfile::AeadAes128Gcm,
+    ProtectionProfile::AeadAes256Gcm,
+];
+
+fn context_for(profile: ProtectionProfile) -> Result<Context> {
+    Context::new(
+        &vec![1; profile.key_len()],
+        &vec![2; profile.salt_len()],
+        profile,
+        None,
+        None,
+    )
+}
+
+/// The payload of an SRTP packet starts where its header extension block ends, however much of the
+/// block is padding or was ignored.
+#[test]
+fn test_rtp_payload_offset_with_extension_block() -> Result<()> {
+    const HEADER: [u8; 12] = [0x90, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2];
+    const MEDIA: &[u8] = b"AUDIO_DATA";
+    let blocks: &[&[u8]] = &[
+        &[0xBE, 0xDE, 0, 0],
+        &[0xBE, 0xDE, 0, 1, 0x10, 0xAA, 0x20, 0xBB],
+        // padded by more than a word
+        &[0xBE, 0xDE, 0, 2, 0x10, 0xAA, 0, 0, 0, 0, 0, 0],
+        &[0x10, 0x00, 0, 2, 1, 1, 0xAA, 0, 0, 0, 0, 0],
+        // terminated by reserved ID 15, and by ID 0 with a length
+        &[0xBE, 0xDE, 0, 2, 0x10, 0xAA, 0xF0, 1, 2, 3, 4, 5],
+        &[0xBE, 0xDE, 0, 2, 0x03, 0xAA, 0xBB, 1, 2, 3, 4, 5],
+        // not RFC 8285
+        &[0x12, 0x34, 0, 1, 0xF0, 0xAA, 0x20, 0xBB],
+    ];
+    for profile in ALL_PROFILES {
+        for block in blocks {
+            let packet = [&HEADER, *block, MEDIA].concat();
+            let payload_offset = HEADER.len() + block.len();
+
+            let encrypted = context_for(profile)?.encrypt_rtp(&packet)?;
+            assert_eq!(encrypted[..payload_offset], packet[..payload_offset]);
+            assert_ne!(
+                encrypted[payload_offset..payload_offset + MEDIA.len()],
+                *MEDIA
+            );
+
+            let decrypted = context_for(profile)?.decrypt_rtp(&encrypted)?;
+            assert_eq!(decrypted, packet, "{profile:?} {block:x?}");
+            let parsed = rtp::packet::Packet::unmarshal(&mut &decrypted[..])?;
+            assert_eq!(parsed.payload, MEDIA, "{profile:?} {block:x?}");
+            // A packet that was received can be sent on.
+            context_for(profile)?.encrypt_rtp(&parsed.marshal()?)?;
+        }
+    }
+    Ok(())
+}
+
+/// An extension element past the end of its block used to move the payload offset into, or past,
+/// the payload: part of the payload was sent in the clear, or the GCM profiles panicked.
+#[test]
+fn test_rtp_extension_past_its_block_is_an_error() -> Result<()> {
+    let header = [
+        0x90, 0x60, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0xBE, 0xDE, 0, 1, 0x17, 0xAA, 0xBB, 0xCC,
+    ];
+    for profile in ALL_PROFILES {
+        for payload_len in [0, 1, 5, 8, 40] {
+            let packet = [&header[..], &vec![7; payload_len]].concat();
+            let mut context = context_for(profile)?;
+            assert!(context.encrypt_rtp(&packet).is_err(), "{profile:?}");
+            assert!(context.decrypt_rtp(&packet).is_err(), "{profile:?}");
+        }
+    }
+    Ok(())
+}
