@@ -23,7 +23,7 @@ resolver = "2"
 opt-level = 0
 
 [workspace.package]
-version = "0.17.4"
+version = "0.17.5"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 edition = "2021"
 license = "MIT/Apache-2.0"
@@ -32,18 +32,18 @@ documentation = "https://docs.rs/webrtc"
 repository = "https://github.com/webrtc-rs/webrtc"
 
 [workspace.dependencies]
-webrtc = { version = "0.17.4", path = "webrtc" }
-data = { version = "0.17.4", path = "data", package = "webrtc-data" }
-dtls = { version = "0.17.4", path = "dtls" }
-ice = { version = "0.17.4", path = "ice", package = "webrtc-ice" }
-interceptor = { version = "0.17.4", path = "interceptor" }
-mdns = { version = "0.17.4", path = "mdns", package = "webrtc-mdns" }
-media = { version = "0.17.4", path = "media", package = "webrtc-media" }
-rtcp = { version = "0.17.4", path = "rtcp" }
-rtp = { version = "0.17.4", path = "rtp" }
-sctp = { version = "0.17.4", path = "sctp", package = "webrtc-sctp" }
-sdp = { version = "0.17.4", path = "sdp" }
-srtp = { version = "0.17.4", path = "srtp", package = "webrtc-srtp" }
-stun = { version = "0.17.4", path = "stun" }
-turn = { version = "0.17.4", path = "turn" }
-util = { version = "0.17.4", path = "util", package = "webrtc-util", default-features = false }
+webrtc = { version = "0.17.5", path = "webrtc" }
+data = { version = "0.17.5", path = "data", package = "webrtc-data" }
+dtls = { version = "0.17.5", path = "dtls" }
+ice = { version = "0.17.5", path = "ice", package = "webrtc-ice" }
+interceptor = { version = "0.17.5", path = "interceptor" }
+mdns = { version = "0.17.5", path = "mdns", package = "webrtc-mdns" }
+media = { version = "0.17.5", path = "media", package = "webrtc-media" }
+rtcp = { version = "0.17.5", path = "rtcp" }
+rtp = { version = "0.17.5", path = "rtp" }
+sctp = { version = "0.17.5", path = "sctp", package = "webrtc-sctp" }
+sdp = { version = "0.17.5", path = "sdp" }
+srtp = { version = "0.17.5", path = "srtp", package = "webrtc-srtp" }
+stun = { version = "0.17.5", path = "stun" }
+turn = { version = "0.17.5", path = "turn" }
+util = { version = "0.17.5", path = "util", package = "webrtc-util", default-features = false }
