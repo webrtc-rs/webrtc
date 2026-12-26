@@ -93,6 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The driver takes up to 64 queued RTP and RTCP packets per pass instead of one, so that they are sent
+  together. This saves CPU time when many tracks are sent at once.
 - TURN over TLS runs on the crypto provider features of this crate, as the rest of the library does, and no longer on a
   backend of rustls. An application that uses rustls itself, with another backend, doesn't panic any more with "Could
   not automatically determine the process-level CryptoProvider". Certificates with a P-521 or an ML-DSA key are no
