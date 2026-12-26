@@ -1340,6 +1340,7 @@ impl PeerConnectionDriver {
         // amortizes the per-iteration cost (poll_writes/events/reads core locks,
         // timeout recompute, select setup).
         const MAX_UDP_RECV_BURST: usize = 64;
+        const MAX_DRIVER_EVENT_BURST: usize = 64;
         // The burst buffer is shared across sockets, so size it for the largest GRO
         // capacity among them (falls back to the plain size when none support GRO).
         let burst_buf_len = udp_socket_list
@@ -1485,7 +1486,16 @@ impl PeerConnectionDriver {
 
                 // Driver events (RTP, RTCP, or ICE candidate)
                 evt = driver_event_rx.recv().fuse() => {
-                    if let Some(evt) = evt {
+                    let mut next = evt;
+                    let mut burst = 0;
+                    while let Some(evt) = next.take() {
+                        let is_media = matches!(
+                            evt,
+                            PeerConnectionDriverEvent::SenderRtp(..)
+                                | PeerConnectionDriverEvent::SenderRtcp(..)
+                                | PeerConnectionDriverEvent::ReceiverRtcp(..)
+                        );
+
                         // Rebind before the gathering it must precede. `IceGathering` is the
                         // message that starts a generation gathering, so an ICE restart that
                         // replaces the sockets has to swap them here — gathering over the old
@@ -1558,6 +1568,13 @@ impl PeerConnectionDriver {
                         if is_closed {
                             trace!("Driver event channel closed, exiting event loop");
                             return Ok(());
+                        }
+
+                        // Take the media queued behind this event too, so one pass sends it
+                        // together. Any other event may need the pass before the next one.
+                        burst += 1;
+                        if is_media && burst < MAX_DRIVER_EVENT_BURST {
+                            next = driver_event_rx.try_recv().ok();
                         }
                     }
                 }
