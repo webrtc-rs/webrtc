@@ -1123,6 +1123,15 @@ impl PeerConnectionRef {
         self.track_local_events_tx.lock().await.clear();
     }
 
+    /// Unbinds the tracks of the transceivers that a description has stopped by rejecting their
+    /// media section, so that their writes fail and their event streams end.
+    pub(crate) async fn unbind_stopped_tracks(&self) {
+        let rtp_transceivers = self.rtp_transceivers.lock().await;
+        for rtp_transceiver in rtp_transceivers.values() {
+            rtp_transceiver.unbind_if_stopped(self).await;
+        }
+    }
+
     /// Marks that the next gathering pass must rebind the UDP sockets.
     ///
     /// A no-op unless the application asked for it through
@@ -1431,6 +1440,8 @@ impl PeerConnection for PeerConnectionImpl {
             }
         }
 
+        self.inner.unbind_stopped_tracks().await;
+
         // Wake the driver with MessageInner::IceGathering. Without this
         // notify the driver would sleep until its previous (possibly 1-day default)
         // timer expired and never send STUN binding requests.
@@ -1482,6 +1493,7 @@ impl PeerConnection for PeerConnectionImpl {
             };
             tcp_passive = remote_tcp_passive_candidates(&desc, &after.or(new));
         }
+        self.inner.unbind_stopped_tracks().await;
         if remote_restarted || !tcp_passive.is_empty() {
             // overflow: awaited — producer is the application in `set_remote_description`. One
             // event per description; see `RemoteIceTcpPassiveCandidates`.

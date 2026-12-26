@@ -66,6 +66,7 @@ pub use rtc::rtp_transceiver::{
 };
 use rtc::shared::error::Result;
 use rtc::statistics::report::RTCStatsReport;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// An RTP Receiver that receives media from a remote peer.
@@ -284,6 +285,9 @@ pub(crate) struct RtpTransceiverImpl {
     /// while waiting for this one.
     sender: Mutex<Option<Arc<RtpSenderImpl>>>,
     receiver: Mutex<Option<Arc<dyn RtpReceiver>>>,
+
+    /// Whether [`unbind_if_stopped`](Self::unbind_if_stopped) has unbound the sender's track.
+    unbound: AtomicBool,
 }
 
 impl RtpTransceiverImpl {
@@ -300,6 +304,7 @@ impl RtpTransceiverImpl {
             inner: Arc::downgrade(&inner),
             sender: Mutex::new(None),
             receiver: Mutex::new(None),
+            unbound: AtomicBool::new(false),
         }
     }
 
@@ -388,6 +393,24 @@ impl RtpTransceiverImpl {
         let track_id = track.track_id().await;
         pc.track_local_events_tx.lock().await.remove(&track_id);
         track.unbind().await;
+    }
+
+    /// Unbinds the sender's track if the transceiver has stopped: nothing it writes can be sent any
+    /// more. Only the first time, as the application may have added the track again since.
+    pub(crate) async fn unbind_if_stopped(&self, pc: &PeerConnectionRef) {
+        let sender = self.sender.lock().await;
+        let Some(sender) = sender.as_ref() else {
+            return;
+        };
+        let stopped = pc
+            .core
+            .lock()
+            .await
+            .rtp_transceiver(self.id)
+            .is_none_or(|transceiver| transceiver.stopped());
+        if stopped && !self.unbound.swap(true, Ordering::AcqRel) {
+            Self::unbind_track(pc, &sender.track().await).await;
+        }
     }
 
     pub(crate) async fn set_receiver(&self, rtp_receiver: Option<Arc<dyn RtpReceiver>>) {
@@ -482,12 +505,14 @@ impl RtpTransceiver for RtpTransceiverImpl {
 
     async fn stop(&self) -> Result<()> {
         let pc = self.peer_connection()?;
-        let mut peer_connection = pc.core.lock().await;
-
-        peer_connection
+        pc.core
+            .lock()
+            .await
             .rtp_transceiver(self.id)
             .ok_or(Error::ErrRTPTransceiverNotExisted)?
-            .stop()
+            .stop()?;
+        self.unbind_if_stopped(&pc).await;
+        Ok(())
     }
 
     async fn set_codec_preferences(&self, codecs: Vec<RTCRtpCodecParameters>) -> Result<()> {
