@@ -257,6 +257,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gathering before it had made the offer.
 - Packets dropped because the application does not poll a track are counted and logged at most every
   10 seconds per track, and when it ends or is unbound. Every one of them was logged as an error, with its payload.
+- A transceiver that stops unbinds the track of its sender, whether the application stopped it or a
+  description rejected its media section. `write_rtp` kept returning `Ok` for packets that were then
+  dropped with an error in the log, and `TrackLocal::poll` never ended.
 - ICE-TCP works without a TCP listener ([webrtc#1038](https://github.com/webrtc-rs/webrtc/issues/1038)): a
   connection without `with_tcp_addrs` dials the remote's passive TCP candidates, so that it reaches a public
   server when UDP is blocked. **Behavior change:** every connection now gathers an active TCP candidate for
