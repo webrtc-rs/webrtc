@@ -168,10 +168,11 @@ pub(crate) const MAX_GRO_SEGMENTS: usize = 64;
 /// `UDP_SEGMENT` at 64 segments per `sendmsg`; a socket may report fewer.
 pub(crate) const MAX_GSO_SEGMENTS: usize = 64;
 
-/// Upper bound on the total bytes of one UDP GSO batch. Kept at the single-datagram
-/// UDP payload limit (65535) so a batch never trips the kernel's aggregate-size
-/// checks and disables GSO — at ~1.25 KB datagrams this still coalesces ~50 per call.
-pub(crate) const MAX_GSO_BATCH_BYTES: usize = 65535;
+/// Upper bound on the total bytes of one UDP GSO batch: the largest UDP payload over IPv4, which is
+/// 65535 less the IPv4 and UDP headers (RFC 8085 section 1). Linux checks a whole batch against it,
+/// and refuses all of a larger one with `EMSGSIZE`. IPv6 allows 20 bytes more. At ~1.25 KB
+/// datagrams this still coalesces ~50 per call.
+pub(crate) const MAX_GSO_BATCH_BYTES: usize = 65_507;
 
 /// Minimum datagrams in a run before it is worth a single GSO `sendmsg` instead of
 /// individual `send_to`s. GSO trades N cheap `sendto` syscalls for one heavier

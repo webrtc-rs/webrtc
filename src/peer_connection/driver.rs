@@ -3452,6 +3452,69 @@ mod tests {
         }));
     }
 
+    /// A socket with UDP GSO and Linux's limit on the size of a send over IPv4. It keeps the sizes
+    /// of the datagrams it has sent.
+    #[derive(Debug, Default)]
+    struct GsoSocket(std::sync::Mutex<Vec<usize>>);
+
+    impl AsyncUdpSocket for GsoSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 5000)))
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            transmit: &Transmit<'_>,
+        ) -> std::task::Poll<io::Result<usize>> {
+            let len = transmit.contents.len();
+            if len > 65_535 - 20 - 8 {
+                return std::task::Poll::Ready(Err(io::Error::other("EMSGSIZE")));
+            }
+            let segments = transmit
+                .contents
+                .chunks(transmit.segment_size.unwrap_or(len));
+            self.0.lock().unwrap().extend(segments.map(<[u8]>::len));
+            std::task::Poll::Ready(Ok(len))
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn max_gso_segments(&self) -> usize {
+            64
+        }
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_gso_batch_fits_in_an_ipv4_packet() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let socket = Arc::new(GsoSocket::default());
+            let local = socket.local_addr().unwrap();
+            driver.udp_sockets.insert(local, socket.clone());
+            let peer = SocketAddr::from(([127, 0, 0, 1], 6000));
+            // 56 datagrams of 1170 bytes are 65520 bytes, and 43 of 1523 are 65489.
+            for (count, size) in [(56, 1169), (56, 1170), (56, 1171), (43, 1523), (64, 1200)] {
+                let transport = TransportContext::new(local, peer, TransportProtocol::UDP);
+                let datagram =
+                    || TaggedBytesMut::new(Instant::now(), transport, BytesMut::zeroed(size));
+                let writes = std::iter::repeat_with(datagram).take(count).collect();
+                driver.flush_writes(writes).await;
+                let sent = std::mem::take(&mut *socket.0.lock().unwrap());
+                assert_eq!(sent, vec![size; count]);
+            }
+        }));
+    }
+
     // MockRuntime has no TCP listener for the mux.
     #[cfg(all(
         any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"),
