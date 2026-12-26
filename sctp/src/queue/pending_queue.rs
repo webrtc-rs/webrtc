@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 
 use portable_atomic::{AtomicBool, AtomicUsize};
 use tokio::sync::{Mutex, Semaphore};
@@ -106,7 +109,19 @@ impl PendingQueue {
         self.queue_len.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Appends chunks to the back of the pending queue.
+    #[cfg(test)]
+    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>, awake_write_loop: impl Fn()) {
+        self.append_unless_closed(chunks, &AtomicBool::new(false), awake_write_loop)
+            .await;
+    }
+
+    /// Appends chunks to the back of the pending queue, unless `closed`, the stream's write
+    /// shutdown, was set before the write had its place in the queue. Returns whether it appended them.
+    ///
+    /// Whoever resets the stream sets `closed` first and takes the reset's place after it. So a
+    /// write that finds `closed` unset once it has its place is in front of the reset. One that
+    /// finds it set may be behind, where the peer takes the data for the next stream with the
+    /// same identifier.
     ///
     /// Calls `awake_write_loop` before waiting for space in the middle of a large message: nothing
     /// else makes the write loop drain the chunks that are already in the queue.
@@ -114,17 +129,32 @@ impl PendingQueue {
     /// # Panics
     ///
     /// If it's a mix of unordered and ordered chunks.
-    pub(crate) async fn append(&self, chunks: Vec<ChunkPayloadData>, awake_write_loop: impl Fn()) {
+    pub(crate) async fn append_unless_closed(
+        &self,
+        chunks: Vec<ChunkPayloadData>,
+        closed: &AtomicBool,
+        awake_write_loop: impl Fn(),
+    ) -> bool {
         if chunks.is_empty() {
-            return;
+            return true;
         }
+
+        // The first poll takes the place, also if the lock is not free yet.
+        let mut lock = pin!(tokio::task::unconstrained(self.semaphore_lock.lock()));
+        let first = poll_fn(|cx| Poll::Ready(lock.as_mut().poll(cx))).await;
+        if closed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let _sem_lock = match first {
+            Poll::Ready(guard) => guard,
+            Poll::Pending => lock.await,
+        };
 
         let total_user_data_len = chunks.iter().fold(0, |acc, c| acc + c.user_data.len());
 
         if total_user_data_len >= QUEUE_APPEND_LARGE {
             self.append_large(chunks, awake_write_loop).await
         } else {
-            let _sem_lock = self.semaphore_lock.lock().await;
             let permits = self
                 .semaphore
                 .acquire_many(total_user_data_len as u32)
@@ -133,13 +163,12 @@ impl PendingQueue {
             permits.unwrap().forget();
             self.append_unlimited(chunks, total_user_data_len);
         }
+        true
     }
 
     // If this is a very large message we append chunks one by one to allow progress while we are appending
+    // Assumes that the semaphore_lock is held, for the whole duration.
     async fn append_large(&self, chunks: Vec<ChunkPayloadData>, awake_write_loop: impl Fn()) {
-        // lock this for the whole duration
-        let _sem_lock = self.semaphore_lock.lock().await;
-
         for chunk in chunks.into_iter() {
             let user_data_len = chunk.user_data.len();
             if let Ok(permits) = self.semaphore.try_acquire_many(user_data_len as u32) {
