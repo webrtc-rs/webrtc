@@ -67,12 +67,21 @@ pub mod static_rtp;
 /// Local track implementation that accepts raw media samples and packetizes them.
 pub mod static_sample;
 
-/// TrackLocalContext is the Context passed when a TrackLocal has been Binded/Unbinded from a PeerConnection, and used
-/// in Interceptors.
+/// What binds a [`TrackLocal`] to a sender of a peer connection: where the track writes to, and where
+/// its events come from. Each binding has its own.
 #[derive(Clone)]
 pub struct TrackLocalContext {
     pub(crate) rtp_sender_id: RTCRtpSenderId,
     pub(crate) driver_event_tx: Sender<PeerConnectionDriverEvent>,
+    /// Delivers RTCP feedback received about the track.
+    pub(crate) evt_rx: Receiver<TrackLocalEvent>,
+}
+
+impl TrackLocalContext {
+    /// Whether both are of the same binding.
+    pub(crate) fn is_same_binding(&self, other: &Self) -> bool {
+        self.evt_rx.same_channel(&other.evt_rx)
+    }
 }
 
 /// A local media track that can be sent to a remote peer.
@@ -88,12 +97,13 @@ pub trait TrackLocal: Track {
     /// Binds the track to the peer connection context.
     ///
     /// This will be called internally after signaling is complete and the list of available
-    /// codecs has been determined. `evt_rx` delivers events for this track (see
-    /// [`TrackLocal::poll`]).
-    async fn bind(&self, ctx: TrackLocalContext, evt_rx: Receiver<TrackLocalEvent>);
+    /// codecs has been determined. It takes the track away from the context that it was bound to
+    /// before, whose events end (see [`TrackLocal::poll`]).
+    async fn bind(&self, ctx: TrackLocalContext);
 
-    /// Unbinds the track from the peer connection context, cleaning up any resources.
-    async fn unbind(&self);
+    /// Unbinds the track from the peer connection context that it was bound to with
+    /// [`bind`](Self::bind). Does nothing if it has been bound to another one since.
+    async fn unbind(&self, ctx: &TrackLocalContext);
 
     /// Writes an RTP packet to the track.
     ///

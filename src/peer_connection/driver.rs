@@ -2330,7 +2330,7 @@ impl PeerConnectionDriver {
                 drop(track_remotes);
 
                 let mut track_locals = self.inner.track_local_events_tx.lock().await;
-                if let Some(events) = track_locals.get_mut(&track_id) {
+                if let Some((_, events)) = track_locals.get_mut(&track_id) {
                     // overflow: DROPS — inherent; counted by E3-01. The only send site on
                     // the track-local channel, and `OnRtcpPacket` is that event type's only
                     // variant, so this queue has no lifecycle traffic to starve.

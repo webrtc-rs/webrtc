@@ -66,7 +66,6 @@
 use crate::error::{Error, Result};
 use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext, TrackLocalEvent};
-use crate::runtime::Receiver;
 use rtc::media::Sample;
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
@@ -321,12 +320,12 @@ impl TrackLocal for TrackLocalStaticSample {
         self.rtp_track.track().await
     }
 
-    async fn bind(&self, ctx: TrackLocalContext, evt_rx: Receiver<TrackLocalEvent>) {
-        self.rtp_track.bind(ctx, evt_rx).await;
+    async fn bind(&self, ctx: TrackLocalContext) {
+        self.rtp_track.bind(ctx).await;
     }
 
-    async fn unbind(&self) {
-        self.rtp_track.unbind().await;
+    async fn unbind(&self, ctx: &TrackLocalContext) {
+        self.rtp_track.unbind(ctx).await;
     }
 
     async fn write_rtp(&self, packet: rtp::Packet) -> Result<()> {

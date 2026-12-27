@@ -284,6 +284,8 @@ pub(crate) struct RtpTransceiverImpl {
     /// Lock order: this one, then the core's or the sender's track. Neither of those is held
     /// while waiting for this one.
     sender: Mutex<Option<Arc<RtpSenderImpl>>>,
+    /// The track that is bound, and what to. Changes only while `sender` is locked.
+    binding: Mutex<Option<(Arc<dyn TrackLocal>, TrackLocalContext)>>,
     receiver: Mutex<Option<Arc<dyn RtpReceiver>>>,
 }
 
@@ -300,6 +302,7 @@ impl RtpTransceiverImpl {
             id,
             inner: Arc::downgrade(&inner),
             sender: Mutex::new(None),
+            binding: Mutex::new(None),
             receiver: Mutex::new(None),
         }
     }
@@ -314,14 +317,14 @@ impl RtpTransceiverImpl {
     ///   keeps the sender it had rather than being left with none.
     pub(crate) async fn set_sender(&self, rtp_sender: Option<Arc<RtpSenderImpl>>) -> Result<()> {
         let pc = self.peer_connection()?;
+        let mut sender = self.sender.lock().await;
+        // Under the lock, for which `stop()` waits before it unbinds the track.
         if let Some(rtp_sender) = &rtp_sender {
             rtp_sender.get_parameters().await?;
         }
 
-        let mut sender = self.sender.lock().await;
-        if let Some(old_sender) = sender.take() {
-            Self::unbind_track(&pc, &old_sender.track().await).await;
-        }
+        self.unbind_track(&pc).await;
+        *sender = None;
 
         if let Some(rtp_sender) = rtp_sender {
             self.bind_track(&pc, &rtp_sender.track().await).await;
@@ -353,7 +356,7 @@ impl RtpTransceiverImpl {
                 .replace_track(media_stream_track)?;
         }
 
-        Self::unbind_track(&pc, &sender.track().await).await;
+        self.unbind_track(&pc).await;
         self.bind_track(&pc, &track).await;
         sender.set_track(track).await;
         Ok(())
@@ -365,31 +368,60 @@ impl RtpTransceiverImpl {
     async fn bind_track(&self, pc: &PeerConnectionRef, track: &Arc<dyn TrackLocal>) {
         let track_id = track.track_id().await;
         let (evt_tx, evt_rx) = channel(DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY);
+        let ctx = TrackLocalContext {
+            rtp_sender_id: self.id.into(),
+            driver_event_tx: pc.driver_event_tx.clone(),
+            evt_rx,
+        };
+        *self.binding.lock().await = Some((Arc::clone(track), ctx.clone()));
         {
             let mut track_locals = pc.track_local_events_tx.lock().await;
             // Checked under the map's lock; see `PeerConnectionRef::end_event_streams`.
             if !pc.is_closing() {
                 let events = TrackEvents::new(track_id.clone(), evt_tx);
-                track_locals.insert(track_id, events);
+                track_locals.insert(track_id, (self.id.into(), events));
             }
         }
-        track
-            .bind(
-                TrackLocalContext {
-                    rtp_sender_id: self.id.into(),
-                    driver_event_tx: pc.driver_event_tx.clone(),
-                },
-                evt_rx,
-            )
-            .await;
+        track.bind(ctx).await;
     }
 
     /// Undoes [`bind_track`](Self::bind_track): the track can no longer write, and its event
-    /// stream ends.
-    async fn unbind_track(pc: &PeerConnectionRef, track: &Arc<dyn TrackLocal>) {
+    /// stream ends. A track that is bound to another sender by now stays so.
+    async fn unbind_track(&self, pc: &PeerConnectionRef) {
+        let mut binding = self.binding.lock().await;
+        let Some((track, ctx)) = binding.as_ref() else {
+            return;
+        };
         let track_id = track.track_id().await;
-        pc.track_local_events_tx.lock().await.remove(&track_id);
-        track.unbind().await;
+        {
+            let mut track_locals = pc.track_local_events_tx.lock().await;
+            if track_locals
+                .get(&track_id)
+                .is_some_and(|(sender_id, _)| *sender_id == self.id.into())
+            {
+                track_locals.remove(&track_id);
+            }
+        }
+        track.unbind(ctx).await;
+        // Last, so that a call that is cancelled can be repeated.
+        *binding = None;
+    }
+
+    /// Unbinds the sender's track if the transceiver has stopped: nothing it writes can be sent any
+    /// more. It can be called again, also to complete a call that was cancelled. Returns whether the
+    /// transceiver has stopped.
+    pub(crate) async fn unbind_if_stopped(&self, pc: &PeerConnectionRef) -> bool {
+        let _sender = self.sender.lock().await;
+        let stopped = pc
+            .core
+            .lock()
+            .await
+            .rtp_transceiver(self.id)
+            .is_none_or(|transceiver| transceiver.stopped());
+        if stopped {
+            self.unbind_track(pc).await;
+        }
+        stopped
     }
 
     pub(crate) async fn set_receiver(&self, rtp_receiver: Option<Arc<dyn RtpReceiver>>) {
@@ -484,12 +516,14 @@ impl RtpTransceiver for RtpTransceiverImpl {
 
     async fn stop(&self) -> Result<()> {
         let pc = self.peer_connection()?;
-        let mut peer_connection = pc.core.lock().await;
-
-        peer_connection
+        pc.core
+            .lock()
+            .await
             .rtp_transceiver(self.id)
             .ok_or(Error::ErrRTPTransceiverNotExisted)?
-            .stop()
+            .stop()?;
+        self.unbind_if_stopped(&pc).await;
+        Ok(())
     }
 
     async fn set_codec_preferences(&self, codecs: Vec<RTCRtpCodecParameters>) -> Result<()> {
@@ -650,7 +684,7 @@ mod tests {
             let new_track = || Arc::new(TrackLocalStaticRTP::new(track.clone()));
             let overflow_by = async |dropped| {
                 let mut track_locals = inner.track_local_events_tx.lock().await;
-                let events = track_locals.get_mut(ID).expect("the track is bound");
+                let (_, events) = track_locals.get_mut(ID).expect("the track is bound");
                 for _ in 0..DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY + dropped {
                     events.send_packet(TrackLocalEvent::OnRtcpPacket(vec![]), Instant::now());
                 }
@@ -672,6 +706,62 @@ mod tests {
             transceiver.set_sender(None).await.unwrap();
             assert_eq!(take_logged(ID), [(2, true)]);
             assert!(inner.track_local_events_tx.lock().await.is_empty());
+        }));
+    }
+
+    /// `stop()` may come while a sender is being added: the track is not left bound.
+    #[test]
+    fn a_sender_added_during_stop_is_not_bound() {
+        use futures::FutureExt;
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            let (inner, _driver_event_rx) = new_test_peer_connection().await;
+            let (id, track) = core_transceiver(&inner).await;
+            let transceiver = RtpTransceiverImpl::new(id, Arc::clone(&inner));
+            let track = Arc::new(TrackLocalStaticRTP::new(track));
+            let sender = RtpSenderImpl::new(id.into(), Arc::clone(&inner), track.clone());
+
+            let locked = transceiver.sender.lock().await;
+            let mut add = Box::pin(transceiver.set_sender(Some(Arc::new(sender))));
+            assert!((&mut add).now_or_never().is_none(), "it waits");
+            drop(locked);
+            transceiver.stop().await.unwrap();
+            assert!(add.await.is_err());
+            assert!(track.ctx.lock().await.is_none());
+        }));
+    }
+
+    /// An application may give up on `stop()` or on removing a sender, for example at a timeout. The
+    /// next call completes it.
+    #[test]
+    fn a_cancelled_unbinding_can_be_completed() {
+        use futures::FutureExt;
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            for stop in [true, false] {
+                let (inner, _driver_event_rx) = new_test_peer_connection().await;
+                let (id, track) = core_transceiver(&inner).await;
+                let transceiver = RtpTransceiverImpl::new(id, Arc::clone(&inner));
+                let track = Arc::new(TrackLocalStaticRTP::new(track));
+                let sender = RtpSenderImpl::new(id.into(), Arc::clone(&inner), track.clone());
+                transceiver
+                    .set_sender(Some(Arc::new(sender)))
+                    .await
+                    .unwrap();
+                let unbind = async || match stop {
+                    true => transceiver.stop().await,
+                    false => transceiver.set_sender(None).await,
+                };
+
+                let track_locals = inner.track_local_events_tx.lock().await;
+                assert!(Box::pin(unbind()).now_or_never().is_none(), "it waits");
+                drop(track_locals);
+                assert!(track.ctx.lock().await.is_some());
+
+                unbind().await.unwrap();
+                assert!(track.ctx.lock().await.is_none());
+                assert!(inner.track_local_events_tx.lock().await.is_empty());
+            }
         }));
     }
 

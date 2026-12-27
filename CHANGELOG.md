@@ -93,6 +93,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Breaking:** `TrackLocal::bind` takes only a `TrackLocalContext`, which includes the receiver of the track's events, and
+  `TrackLocal::unbind` takes the one that the track was bound with. It does nothing if the track has been bound again since.
 - The driver takes up to 64 queued RTP and RTCP packets per pass instead of one, so that they are sent
   together. This saves CPU time when many tracks are sent at once.
 - A UDP GSO batch is at most 65507 bytes, the most that IPv4 allows. Linux refused larger ones, up to 65535 bytes, so
@@ -257,6 +259,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gathering before it had made the offer.
 - Packets dropped because the application does not poll a track are counted and logged at most every
   10 seconds per track, and when it ends or is unbound. Every one of them was logged as an error, with its payload.
+- A transceiver that stops unbinds the track of its sender, whether the application stopped it or a
+  description rejected its media section. `write_rtp` kept returning `Ok` for packets that were then
+  dropped with an error in the log, and `TrackLocal::poll` never ended.
+- A track that has been added again, or to another connection, stays bound when its former transceiver
+  stops or its former sender is removed. `remove_track` with the sender of a stopped transceiver does nothing,
+  as in W3C webrtc-pc.
 - ICE-TCP works without a TCP listener ([webrtc#1038](https://github.com/webrtc-rs/webrtc/issues/1038)): a
   connection without `with_tcp_addrs` dials the remote's passive TCP candidates, so that it reaches a public
   server when UDP is blocked. **Behavior change:** every connection now gathers an active TCP candidate for

@@ -42,7 +42,7 @@ use crate::error::{Error, Result};
 use crate::media_stream::Track;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext, TrackLocalEvent};
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
-use crate::runtime::{Mutex, Receiver};
+use crate::runtime::Mutex;
 use bytes::{Bytes, BytesMut};
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
@@ -61,8 +61,6 @@ use std::borrow::Cow;
 pub struct TrackLocalStaticRTP {
     pub(crate) track: Mutex<MediaStreamTrack>,
     pub(crate) ctx: Mutex<Option<TrackLocalContext>>,
-    /// Delivers RTCP feedback received about this sent track (set on bind).
-    pub(crate) evt_rx: Mutex<Option<Receiver<TrackLocalEvent>>>,
 }
 
 impl TrackLocalStaticRTP {
@@ -71,7 +69,6 @@ impl TrackLocalStaticRTP {
         Self {
             track: Mutex::new(track),
             ctx: Mutex::new(None),
-            evt_rx: Mutex::new(None),
         }
     }
 
@@ -242,14 +239,17 @@ impl TrackLocal for TrackLocalStaticRTP {
         track.clone()
     }
 
-    async fn bind(&self, ctx: TrackLocalContext, evt_rx: Receiver<TrackLocalEvent>) {
-        *self.ctx.lock().await = Some(ctx);
-        *self.evt_rx.lock().await = Some(evt_rx);
+    async fn bind(&self, ctx: TrackLocalContext) {
+        if let Some(old) = self.ctx.lock().await.replace(ctx) {
+            old.evt_rx.close();
+        }
     }
 
-    async fn unbind(&self) {
-        *self.ctx.lock().await = None;
-        *self.evt_rx.lock().await = None;
+    async fn unbind(&self, ctx: &TrackLocalContext) {
+        self.ctx
+            .lock()
+            .await
+            .take_if(|current| current.is_same_binding(ctx));
     }
 
     async fn write_rtp(&self, packet: rtp::Packet) -> Result<()> {
@@ -275,10 +275,8 @@ impl TrackLocal for TrackLocalStaticRTP {
     }
 
     async fn poll(&self) -> Option<TrackLocalEvent> {
-        let mut guard = self.evt_rx.lock().await;
-        match guard.as_mut() {
-            Some(rx) => rx.recv().await,
-            None => None,
-        }
+        // Not under the lock, for which `bind`, `unbind` and the writes would wait.
+        let mut evt_rx = self.ctx.lock().await.as_ref()?.evt_rx.clone();
+        evt_rx.recv().await
     }
 }
