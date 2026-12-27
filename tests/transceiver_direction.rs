@@ -129,6 +129,9 @@ fn vp8_track() -> Arc<TrackLocalStaticRTP> {
 /// The track can no longer write, and a task that waits for its next event ends.
 async fn assert_unbound(track: &TrackLocalStaticRTP) {
     assert!(track.write_rtp(Default::default()).await.is_err());
+    assert!(track.write_rtcp(vec![]).await.is_err());
+    let extended = track.write_rtp_with_extensions(Default::default(), &[]);
+    assert!(extended.await.is_err());
     let event = timeout(Duration::from_secs(5), track.poll())
         .await
         .expect("the event stream of the track ends");
@@ -191,5 +194,66 @@ fn track_is_unbound_when_its_transceiver_stops() {
         a.add_track(track.clone()).await.unwrap();
         negotiate(&a, &b).await;
         assert_unbound(&track).await;
+    });
+}
+
+/// A track belongs to the sender that it was added to last. What happens to the one before does not
+/// unbind it.
+#[test]
+fn track_stays_with_its_new_sender_when_the_old_one_ends() {
+    block_on(async {
+        let bound = async |track: &TrackLocalStaticRTP| {
+            track.write_rtp(Default::default()).await.unwrap();
+            let event = timeout(Duration::from_millis(20), track.poll()).await;
+            assert!(event.is_err(), "the event stream goes on");
+        };
+
+        // The replacement is there before the old transceiver stops.
+        let (a, b) = (peer().await, peer().await);
+        let track = vp8_track();
+        let old = a.add_track(track.clone()).await.unwrap();
+        negotiate(&a, &b).await;
+        a.add_transceiver_from_track(track.clone(), None)
+            .await
+            .unwrap();
+        a.get_transceivers().await[0].stop().await.unwrap();
+        bound(&track).await;
+        // The old sender goes as well, before the negotiation and after it.
+        a.remove_track(&old).await.unwrap();
+        bound(&track).await;
+        negotiate(&a, &b).await;
+        assert_eq!(a.get_transceivers().await.len(), 1);
+        a.remove_track(&old).await.unwrap();
+        bound(&track).await;
+
+        // A sender in another connection takes the track from a task that polls it.
+        let c = peer().await;
+        let old = a.get_senders().await.remove(0);
+        let added = timeout(Duration::from_secs(5), c.add_track(track.clone()));
+        let (event, added) = futures::join!(track.poll(), added);
+        assert!(event.is_none());
+        added.expect("not held up").unwrap();
+        a.remove_track(&old).await.unwrap();
+        bound(&track).await;
+
+        // The senders of two connections may have the same id.
+        let (e, f) = (peer().await, peer().await);
+        let shared = vp8_track();
+        let old = e.add_track(shared.clone()).await.unwrap();
+        let new = f.add_track(shared.clone()).await.unwrap();
+        assert_eq!(old.id(), new.id());
+        e.remove_track(&old).await.unwrap();
+        bound(&shared).await;
+        c.get_transceivers().await[0].stop().await.unwrap();
+        assert_unbound(&track).await;
+
+        // Another track with the same id is not the same track.
+        let d = peer().await;
+        let (first, second) = (vp8_track(), vp8_track());
+        d.add_track(first.clone()).await.unwrap();
+        d.add_track(second.clone()).await.unwrap();
+        d.get_transceivers().await[0].stop().await.unwrap();
+        assert_unbound(&first).await;
+        bound(&second).await;
     });
 }

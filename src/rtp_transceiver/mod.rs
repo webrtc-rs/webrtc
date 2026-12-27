@@ -285,6 +285,8 @@ pub(crate) struct RtpTransceiverImpl {
     /// Lock order: this one, then the core's or the sender's track. Neither of those is held
     /// while waiting for this one.
     sender: Mutex<Option<Arc<RtpSenderImpl>>>,
+    /// The track that is bound, and what to. Changes only while `sender` is locked.
+    binding: Mutex<Option<(Arc<dyn TrackLocal>, TrackLocalContext)>>,
     receiver: Mutex<Option<Arc<dyn RtpReceiver>>>,
 
     /// Whether [`unbind_if_stopped`](Self::unbind_if_stopped) has unbound the sender's track.
@@ -304,6 +306,7 @@ impl RtpTransceiverImpl {
             id,
             inner: Arc::downgrade(&inner),
             sender: Mutex::new(None),
+            binding: Mutex::new(None),
             receiver: Mutex::new(None),
             unbound: AtomicBool::new(false),
         }
@@ -324,9 +327,8 @@ impl RtpTransceiverImpl {
         }
 
         let mut sender = self.sender.lock().await;
-        if let Some(old_sender) = sender.take() {
-            Self::unbind_track(&pc, &old_sender.track().await).await;
-        }
+        self.unbind_track(&pc).await;
+        *sender = None;
 
         if let Some(rtp_sender) = rtp_sender {
             self.bind_track(&pc, &rtp_sender.track().await).await;
@@ -358,7 +360,7 @@ impl RtpTransceiverImpl {
                 .replace_track(media_stream_track)?;
         }
 
-        Self::unbind_track(&pc, &sender.track().await).await;
+        self.unbind_track(&pc).await;
         self.bind_track(&pc, &track).await;
         sender.set_track(track).await;
         Ok(())
@@ -370,40 +372,52 @@ impl RtpTransceiverImpl {
     async fn bind_track(&self, pc: &PeerConnectionRef, track: &Arc<dyn TrackLocal>) {
         let track_id = track.track_id().await;
         let (evt_tx, evt_rx) = channel(DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY);
+        let ctx = TrackLocalContext {
+            rtp_sender_id: self.id.into(),
+            driver_event_tx: pc.driver_event_tx.clone(),
+            evt_rx,
+        };
+        *self.binding.lock().await = Some((Arc::clone(track), ctx.clone()));
         {
             let mut track_locals = pc.track_local_events_tx.lock().await;
             // Checked under the map's lock; see `PeerConnectionRef::end_event_streams`.
             if !pc.is_closing() {
                 let events = TrackEvents::new(track_id.clone(), evt_tx);
-                track_locals.insert(track_id, events);
+                track_locals.insert(track_id, (self.id.into(), events));
             }
         }
-        track
-            .bind(
-                TrackLocalContext {
-                    rtp_sender_id: self.id.into(),
-                    driver_event_tx: pc.driver_event_tx.clone(),
-                },
-                evt_rx,
-            )
-            .await;
+        track.bind(ctx).await;
     }
 
     /// Undoes [`bind_track`](Self::bind_track): the track can no longer write, and its event
-    /// stream ends.
-    async fn unbind_track(pc: &PeerConnectionRef, track: &Arc<dyn TrackLocal>) {
+    /// stream ends. A track that is bound to another sender by now stays so.
+    async fn unbind_track(&self, pc: &PeerConnectionRef) {
+        let mut binding = self.binding.lock().await;
+        let Some((track, ctx)) = binding.as_ref() else {
+            return;
+        };
         let track_id = track.track_id().await;
-        pc.track_local_events_tx.lock().await.remove(&track_id);
-        track.unbind().await;
+        {
+            let mut track_locals = pc.track_local_events_tx.lock().await;
+            if track_locals
+                .get(&track_id)
+                .is_some_and(|(sender_id, _)| *sender_id == self.id.into())
+            {
+                track_locals.remove(&track_id);
+            }
+        }
+        track.unbind(ctx).await;
+        // Last, so that a call that is cancelled can be repeated.
+        *binding = None;
     }
 
     /// Unbinds the sender's track if the transceiver has stopped: nothing it writes can be sent any
     /// more. Only the first time, as the application may have added the track again since.
     pub(crate) async fn unbind_if_stopped(&self, pc: &PeerConnectionRef) {
         let sender = self.sender.lock().await;
-        let Some(sender) = sender.as_ref() else {
+        if sender.is_none() {
             return;
-        };
+        }
         let stopped = pc
             .core
             .lock()
@@ -411,7 +425,7 @@ impl RtpTransceiverImpl {
             .rtp_transceiver(self.id)
             .is_none_or(|transceiver| transceiver.stopped());
         if stopped && !self.unbound.swap(true, Ordering::AcqRel) {
-            Self::unbind_track(pc, &sender.track().await).await;
+            self.unbind_track(pc).await;
         }
     }
 
@@ -675,7 +689,7 @@ mod tests {
             let new_track = || Arc::new(TrackLocalStaticRTP::new(track.clone()));
             let overflow_by = async |dropped| {
                 let mut track_locals = inner.track_local_events_tx.lock().await;
-                let events = track_locals.get_mut(ID).expect("the track is bound");
+                let (_, events) = track_locals.get_mut(ID).expect("the track is bound");
                 for _ in 0..DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY + dropped {
                     events.send_packet(TrackLocalEvent::OnRtcpPacket(vec![]), Instant::now());
                 }

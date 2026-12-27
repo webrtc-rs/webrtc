@@ -284,6 +284,16 @@ impl<T> Receiver<T> {
     pub fn is_closed(&self) -> bool {
         self.0.is_closed()
     }
+
+    /// Closes the channel for all of its senders and receivers.
+    pub(crate) fn close(&self) {
+        self.0.close();
+    }
+
+    /// Whether both receive from the same channel.
+    pub(crate) fn same_channel(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
 }
 
 /// Create a bounded channel with room for `capacity` messages.

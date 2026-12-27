@@ -95,7 +95,7 @@ use rtc::ice::tcp_type::TcpType;
 use rtc::peer_connection::RTCPeerConnectionBuilder;
 use rtc::peer_connection::configuration::setting_engine::{IceCandidateFilters, MulticastDNS};
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;
-use rtc::rtp_transceiver::{RTCRtpTransceiverId, RTCRtpTransceiverInit};
+use rtc::rtp_transceiver::{RTCRtpSenderId, RTCRtpTransceiverId, RTCRtpTransceiverInit};
 use rtc::sansio::Protocol;
 use rtc::sdp::description::media::MediaDescription;
 use rtc::sdp::description::session::SessionDescription;
@@ -949,9 +949,10 @@ pub(crate) struct PeerConnectionRef {
     #[allow(clippy::type_complexity)]
     pub(crate) track_remote_events_tx:
         Mutex<HashMap<MediaStreamTrackId, (TrackEvents<TrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
-    /// Channels for delivering RTCP feedback to local (sent) tracks, keyed by track id.
+    /// Channels for delivering RTCP feedback to local (sent) tracks, keyed by track id, with the
+    /// sender that the track is bound to.
     pub(crate) track_local_events_tx:
-        Mutex<HashMap<MediaStreamTrackId, TrackEvents<TrackLocalEvent>>>,
+        Mutex<HashMap<MediaStreamTrackId, (RTCRtpSenderId, TrackEvents<TrackLocalEvent>)>>,
     /// Set while the driver is holding data-channel events the application's queue had no room
     /// for. Read by [`DataChannel::poll`] to decide whether draining is worth a wake.
     ///
@@ -1752,10 +1753,11 @@ impl PeerConnection for PeerConnectionImpl {
         }
 
         let rtp_transceivers = self.inner.rtp_transceivers.lock().await;
-        let rtp_transceiver = rtp_transceivers
-            .get(&sender.id().into())
-            .ok_or(Error::ErrRTPTransceiverNotExisted)?;
-        rtp_transceiver.set_sender(None).await?;
+        // Without one the transceiver has stopped, which leaves nothing to do (W3C webrtc-pc,
+        // `removeTrack`). The core knows the sender.
+        if let Some(rtp_transceiver) = rtp_transceivers.get(&sender.id().into()) {
+            rtp_transceiver.set_sender(None).await?;
+        }
 
         Ok(())
     }
