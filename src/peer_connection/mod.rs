@@ -65,6 +65,7 @@
 //! connection uses.
 
 pub(crate) mod driver;
+pub(crate) mod track_events;
 pub mod transport;
 
 use crate::peer_connection::transport::{SctpTransport, SctpTransportImpl};
@@ -86,6 +87,7 @@ use driver::{
     DRIVER_TO_DATA_CHANNEL_EVENT_CHANNEL_CAPACITY, DriverTask, PeerConnectionDriver,
     is_polling_driver,
 };
+use track_events::TrackEvents;
 
 use rtc::data_channel::{RTCDataChannelId, RTCDataChannelInit};
 use rtc::ice::candidate::Candidate;
@@ -946,9 +948,10 @@ pub(crate) struct PeerConnectionRef {
     /// Channels for incoming track remote events
     #[allow(clippy::type_complexity)]
     pub(crate) track_remote_events_tx:
-        Mutex<HashMap<MediaStreamTrackId, (Sender<TrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
+        Mutex<HashMap<MediaStreamTrackId, (TrackEvents<TrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
     /// Channels for delivering RTCP feedback to local (sent) tracks, keyed by track id.
-    pub(crate) track_local_events_tx: Mutex<HashMap<MediaStreamTrackId, Sender<TrackLocalEvent>>>,
+    pub(crate) track_local_events_tx:
+        Mutex<HashMap<MediaStreamTrackId, TrackEvents<TrackLocalEvent>>>,
     /// Set while the driver is holding data-channel events the application's queue had no room
     /// for. Read by [`DataChannel::poll`] to decide whether draining is worth a wake.
     ///
@@ -1110,7 +1113,7 @@ impl PeerConnectionRef {
         // Closing the connection ends every remote track (W3C webrtc-pc, "stop sending and
         // receiving", which fires an event); the driver stops before it would relay the core's
         // `OnClose`, so say it here. Best effort, as for the driver's own lifecycle sends.
-        for (evt_tx, _) in self
+        for (events, _) in self
             .track_remote_events_tx
             .lock()
             .await
@@ -1118,7 +1121,7 @@ impl PeerConnectionRef {
             .map(|(_, v)| v)
         {
             // overflow: DROPS — best effort on the way out; the stream ends either way.
-            let _ = evt_tx.try_send(TrackRemoteEvent::OnEnded);
+            let _ = events.tx.try_send(TrackRemoteEvent::OnEnded);
         }
         self.track_local_events_tx.lock().await.clear();
     }

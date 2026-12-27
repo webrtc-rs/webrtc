@@ -45,6 +45,7 @@ use crate::media_stream::track_local::TrackLocalContext;
 use crate::media_stream::{track_local::TrackLocal, track_remote::TrackRemote};
 use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::driver::DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY;
+use crate::peer_connection::track_events::TrackEvents;
 use crate::peer_connection::transport::DtlsTransport;
 use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
 use crate::runtime::Mutex;
@@ -368,7 +369,8 @@ impl RtpTransceiverImpl {
             let mut track_locals = pc.track_local_events_tx.lock().await;
             // Checked under the map's lock; see `PeerConnectionRef::end_event_streams`.
             if !pc.is_closing() {
-                track_locals.insert(track_id, evt_tx);
+                let events = TrackEvents::new(track_id.clone(), evt_tx);
+                track_locals.insert(track_id, events);
             }
         }
         track
@@ -622,6 +624,54 @@ mod tests {
                     .contains_key(&current_track_id),
                 "the current track's RTCP feedback channel must stay wired"
             );
+        }));
+    }
+
+    // The count of a local track's unread feedback belongs to one binding: it goes with it, and the
+    // same track, or another with its id, starts anew.
+    #[test]
+    fn dropped_feedback_is_counted_per_binding() {
+        use crate::media_stream::track_local::TrackLocalEvent;
+        use crate::peer_connection::track_events::tests::{keep_log, take_logged};
+        const ID: &str = "unread-local-track";
+        keep_log();
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            let (inner, _driver_event_rx) = new_test_peer_connection().await;
+            let (id, track) = core_transceiver(&inner).await;
+            let transceiver = RtpTransceiverImpl::new(id, Arc::clone(&inner));
+            let track = MediaStreamTrack::new(
+                "stream".to_owned(),
+                ID.to_owned(),
+                "label".to_owned(),
+                RtpCodecKind::Video,
+                track.codings().to_vec(),
+            );
+            let new_track = || Arc::new(TrackLocalStaticRTP::new(track.clone()));
+            let overflow_by = async |dropped| {
+                let mut track_locals = inner.track_local_events_tx.lock().await;
+                let events = track_locals.get_mut(ID).expect("the track is bound");
+                for _ in 0..DRIVER_TO_TRACK_LOCAL_EVENT_CHANNEL_CAPACITY + dropped {
+                    events.send_packet(TrackLocalEvent::OnRtcpPacket(vec![]), Instant::now());
+                }
+            };
+
+            let sender = RtpSenderImpl::new(id.into(), Arc::clone(&inner), new_track());
+            transceiver
+                .set_sender(Some(Arc::new(sender)))
+                .await
+                .unwrap();
+            overflow_by(3).await;
+            assert_eq!(take_logged(ID), [(1, false)]);
+
+            transceiver.replace_track(new_track()).await.unwrap();
+            assert_eq!(take_logged(ID), [(3, true)]);
+            overflow_by(2).await;
+            assert_eq!(take_logged(ID), [(1, false)]);
+
+            transceiver.set_sender(None).await.unwrap();
+            assert_eq!(take_logged(ID), [(2, true)]);
+            assert!(inner.track_local_events_tx.lock().await.is_empty());
         }));
     }
 

@@ -16,6 +16,7 @@ use crate::media_stream::track_remote::static_rtp::TrackRemoteStaticRTP;
 use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use crate::peer_connection::PeerConnectionRef;
 use crate::peer_connection::ice_credentials;
+use crate::peer_connection::track_events::TrackEvents;
 use crate::peer_connection::transport::tcp_mux::{TcpMux, TcpMuxConnHandle, TcpMuxedConn};
 use crate::peer_connection::transport::tcp_transport::{
     self, ActiveTcp, RTCTcpTransport, TcpPassiveDialer,
@@ -2159,7 +2160,10 @@ impl PeerConnectionDriver {
                                 if !self.inner.is_closing() {
                                     track_remotes.insert(
                                         track_id.clone(),
-                                        (evt_tx, Arc::clone(&track_remote)),
+                                        (
+                                            TrackEvents::new(track_id.clone(), evt_tx),
+                                            Arc::clone(&track_remote),
+                                        ),
                                     );
                                     pending_on_track = Some(track_remote);
                                 }
@@ -2174,7 +2178,7 @@ impl PeerConnectionDriver {
                     .lock()
                     .await
                     .get(track_id)
-                    .map(|(evt_tx, track_remote)| (evt_tx.clone(), Arc::clone(track_remote)));
+                    .map(|(events, track_remote)| (events.tx.clone(), Arc::clone(track_remote)));
 
                 if let Some((evt_tx, track_remote)) = track_remote_entry {
                     // overflow: DROPS — four lifecycle sends. This is the *accepted residual*:
@@ -2280,22 +2284,17 @@ impl PeerConnectionDriver {
                 .await;
             }
             RTCMessage::RtpPacket(track_id, packet) => {
-                let track_remotes = self.inner.track_remote_events_tx.lock().await;
-                if let Some(evt_tx) = track_remotes.get(&track_id) {
+                let mut track_remotes = self.inner.track_remote_events_tx.lock().await;
+                if let Some((events, _)) = track_remotes.get_mut(&track_id) {
                     // overflow: DROPS — inherent, not a bug. UDP has no flow control, so
                     // there is nothing upstream to push back to; refusing to drop would
                     // mean buffering until the process dies. E3-01 makes the loss *counted*
                     // (`RTCInboundRtpStreamStats::packets_discarded`) rather than merely
-                    // logged, and E3-02 rate-limits the log. The eviction *policy* — which
-                    // packet to shed — belongs in the jitter buffer (#846), which knows
-                    // playout deadlines; deciding it here would discard packets NACK had
-                    // just recovered.
-                    if let Err(err) = evt_tx.0.try_send(TrackRemoteEvent::OnRtpPacket(packet)) {
-                        error!(
-                            "Failed to send RtpPacket to track remote {}: {:?}",
-                            track_id, err
-                        );
-                    }
+                    // logged. The eviction *policy* — which packet to shed — belongs in the
+                    // jitter buffer (#846), which knows playout deadlines; deciding it here
+                    // would discard packets NACK had just recovered.
+                    let now = self.inner.runtime.now();
+                    events.send_packet(TrackRemoteEvent::OnRtpPacket(packet), now);
                 } else {
                     error!("Failed to get track_remote: {} for RtpPacket", track_id);
                 }
@@ -2304,41 +2303,21 @@ impl PeerConnectionDriver {
                 // RTCP about a *received* track goes to its TrackRemote; RTCP about a *sent*
                 // track (feedback from the remote — RR/PLI/FIR — tagged with the sender's
                 // track id) goes to its TrackLocal.
-                let remote_tx = self
-                    .inner
-                    .track_remote_events_tx
-                    .lock()
-                    .await
-                    .get(&track_id)
-                    .map(|(evt_tx, _)| evt_tx.clone());
-                if let Some(evt_tx) = remote_tx {
+                let now = self.inner.runtime.now();
+                let mut track_remotes = self.inner.track_remote_events_tx.lock().await;
+                if let Some((events, _)) = track_remotes.get_mut(&track_id) {
                     // overflow: DROPS — inherent, as for RTP above; counted by E3-01.
-                    if let Err(err) = evt_tx.try_send(TrackRemoteEvent::OnRtcpPacket(packets)) {
-                        error!(
-                            "Failed to send RtcpPacket to track remote {}: {:?}",
-                            track_id, err
-                        );
-                    }
+                    events.send_packet(TrackRemoteEvent::OnRtcpPacket(packets), now);
                     return;
                 }
+                drop(track_remotes);
 
-                let local_tx = self
-                    .inner
-                    .track_local_events_tx
-                    .lock()
-                    .await
-                    .get(&track_id)
-                    .cloned();
-                if let Some(evt_tx) = local_tx {
+                let mut track_locals = self.inner.track_local_events_tx.lock().await;
+                if let Some(events) = track_locals.get_mut(&track_id) {
                     // overflow: DROPS — inherent; counted by E3-01. The only send site on
                     // the track-local channel, and `OnRtcpPacket` is that event type's only
                     // variant, so this queue has no lifecycle traffic to starve.
-                    if let Err(err) = evt_tx.try_send(TrackLocalEvent::OnRtcpPacket(packets)) {
-                        error!(
-                            "Failed to send RtcpPacket to track local {}: {:?}",
-                            track_id, err
-                        );
-                    }
+                    events.send_packet(TrackLocalEvent::OnRtcpPacket(packets), now);
                 } else {
                     error!("Failed to route RtcpPacket: no track for {}", track_id);
                 }
@@ -3409,6 +3388,51 @@ mod tests {
             None,
             crate::peer_connection::transport::turn_stream::turn_tls_setting(&Default::default()),
         )
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn packets_of_an_unread_track_are_logged_once_and_when_it_ends() {
+        use crate::peer_connection::track_events::tests::{keep_log, take_logged};
+        const ID: &str = "unread-track";
+        keep_log();
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let track = MediaStreamTrack::new(
+                "stream".to_owned(),
+                ID.to_owned(),
+                "label".to_owned(),
+                rtc::rtp_transceiver::rtp_sender::RtpCodecKind::Video,
+                vec![],
+            );
+            let (evt_tx, evt_rx) = channel(DRIVER_TO_TRACK_REMOTE_EVENT_CHANNEL_CAPACITY);
+            let (msg_tx, _msg_rx) = channel(1);
+            let receiver_id = RTCRtpReceiverId::default();
+            let remote = TrackRemoteStaticRTP::new(track, receiver_id, msg_tx, evt_rx);
+            let events = TrackEvents::new(ID.to_owned(), evt_tx);
+            (driver.inner.track_remote_events_tx.lock().await)
+                .insert(ID.to_owned(), (events, Arc::new(remote)));
+
+            for i in 0..DRIVER_TO_TRACK_REMOTE_EVENT_CHANNEL_CAPACITY + 100 {
+                let mut packet = rtp::Packet::default();
+                packet.payload = Bytes::from_static(&[0; 1200]);
+                let message = if i % 2 == 0 {
+                    RTCMessage::RtpPacket(ID.to_owned(), packet)
+                } else {
+                    RTCMessage::RtcpPacket(ID.to_owned(), vec![])
+                };
+                driver
+                    .handle_rtc_message(TaggedRTCMessage::new(Instant::now(), message))
+                    .await;
+            }
+            assert_eq!(take_logged(ID), [(1, false)]);
+            let ended = RTCTrackEvent::OnEnded(ID.to_owned());
+            driver
+                .handle_rtc_event(RTCPeerConnectionEvent::OnTrack(ended))
+                .await;
+            assert_eq!(take_logged(ID), [(100, true)]);
+        }));
     }
 
     // MockRuntime has no TCP listener for the mux.
