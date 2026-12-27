@@ -164,7 +164,7 @@ async fn ice_restart_rebinds(discard_local_candidates: bool) -> Result<()> {
     let (b_gather_tx, mut b_gather_rx) = channel::<()>(1);
     let (b_conn_tx, mut _b_conn_rx) = channel::<()>(1);
 
-    // Both peers opt in. The offerer arms explicitly at `restart_ice()`; the answerer is never
+    // Both peers opt in. The offerer arms explicitly with its offer; the answerer is never
     // told a restart is coming and has to notice the core restarting while it applies the offer.
     // `:0` is what makes either rebind observable.
     let setting_engine = || {
@@ -317,6 +317,87 @@ async fn ice_restart_rebinds(discard_local_candidates: bool) -> Result<()> {
     Ok(())
 }
 
+/// `restart_ice()` is only about the next offer: until that is applied, nothing is gathered and the
+/// sockets stay, also if an offer of the peer that restarts nothing is answered first.
+async fn restart_ice_waits_for_the_offer() -> Result<()> {
+    let build = async || {
+        let (gather_tx, gather_rx) = channel::<()>(1);
+        let (connected_tx, _) = channel::<()>(1);
+        let settings = SettingEngineBuilder::new()
+            .with_discard_local_candidates_during_ice_restart(true)
+            .build();
+        let pc = PeerConnectionBuilder::new()
+            .with_handler(Arc::new(Handler {
+                gather_tx,
+                connected_tx,
+            }))
+            .with_runtime(runtime())
+            .with_setting_engine(settings)
+            .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+            .build()
+            .await?;
+        anyhow::Ok((pc, gather_rx))
+    };
+    let (pc_a, mut a_gather_rx) = build().await?;
+    let (pc_b, mut b_gather_rx) = build().await?;
+    let _dc = pc_a.create_data_channel("restart", None).await?;
+    let limit = Duration::from_secs(5);
+
+    pc_a.set_local_description(pc_a.create_offer(None).await?)
+        .await?;
+    timeout(limit, a_gather_rx.recv()).await?;
+    pc_b.set_remote_description(pc_a.local_description().await.unwrap())
+        .await?;
+    pc_b.set_local_description(pc_b.create_answer(None).await?)
+        .await?;
+    timeout(limit, b_gather_rx.recv()).await?;
+    pc_a.set_remote_description(pc_b.local_description().await.unwrap())
+        .await?;
+    wait_ice_connected(&pc_a).await?;
+    wait_ice_connected(&pc_b).await?;
+    let before = local_ports(&pc_a).await?;
+
+    pc_a.restart_ice().await?;
+    let early = timeout(Duration::from_millis(200), a_gather_rx.recv()).await;
+    assert!(early.is_err(), "gathered without an offer");
+    assert_eq!(before, local_ports(&pc_a).await?);
+
+    pc_b.set_local_description(pc_b.create_offer(None).await?)
+        .await?;
+    timeout(limit, b_gather_rx.recv()).await?;
+    pc_a.set_remote_description(pc_b.local_description().await.unwrap())
+        .await?;
+    pc_a.set_local_description(pc_a.create_answer(None).await?)
+        .await?;
+    timeout(limit, a_gather_rx.recv()).await?;
+    pc_b.set_remote_description(pc_a.local_description().await.unwrap())
+        .await?;
+    assert_eq!(before, local_ports(&pc_a).await?, "nothing restarted yet");
+
+    pc_a.set_local_description(pc_a.create_offer(None).await?)
+        .await?;
+    timeout(limit, a_gather_rx.recv()).await?;
+    pc_b.set_remote_description(pc_a.local_description().await.unwrap())
+        .await?;
+    pc_b.set_local_description(pc_b.create_answer(None).await?)
+        .await?;
+    timeout(limit, b_gather_rx.recv()).await?;
+    pc_a.set_remote_description(pc_b.local_description().await.unwrap())
+        .await?;
+    assert!(before.is_disjoint(&local_ports(&pc_a).await?));
+    wait_ice_connected(&pc_a).await?;
+    wait_ice_connected(&pc_b).await?;
+
+    pc_a.close().await?;
+    pc_b.close().await?;
+    Ok(())
+}
+
+#[test]
+fn test_restart_ice_waits_for_the_offer() {
+    block_on(restart_ice_waits_for_the_offer()).unwrap();
+}
+
 /// Only the section whose transport is used counts, not a disabled one before it: neither do new
 /// credentials there mean a restart, nor old ones that there is none.
 async fn a_disabled_section_does_not_count(restart: bool) -> Result<()> {
@@ -415,7 +496,7 @@ fn test_ice_restart_beside_a_disabled_section_rebinds() {
 /// stayed, this would silently do nothing: the setting is on, and nothing rebinds.
 ///
 /// The *answerer* is the peer that pins its credentials, because the answerer is the side whose
-/// restart is detected rather than requested: the offerer arms explicitly in `restart_ice()` and
+/// restart is detected rather than requested: the offerer arms explicitly in `create_offer()` and
 /// would pass this test even with a broken detector.
 async fn ice_restart_rebinds_with_static_local_credentials() -> Result<()> {
     let runtime = runtime();

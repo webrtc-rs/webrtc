@@ -252,6 +252,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `restart_ice()` no longer gathers candidates or replaces sockets by itself. This starts when the next offer
+  is applied, as in RFC 9429 section 3.5.1. The application could get the candidates and the end of a
+  gathering before it had made the offer.
 - Packets dropped because the application does not poll a track are counted and logged at most every
   10 seconds per track, and when it ends or is unbound. Every one of them was logged as an error, with its payload.
 - ICE-TCP works without a TCP listener ([webrtc#1038](https://github.com/webrtc-rs/webrtc/issues/1038)): a

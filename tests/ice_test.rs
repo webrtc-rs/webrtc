@@ -735,6 +735,10 @@ fn test_set_configuration_updates_turn_credentials_on_ice_restart() {
             .await
             .expect("Failed to update ICE server configuration");
         pc.restart_ice().await.expect("Failed to restart ICE");
+        let offer = pc.create_offer(None).await.expect("Failed to create offer");
+        pc.set_local_description(offer)
+            .await
+            .expect("Failed to set local description");
 
         timeout(Duration::from_secs(5), gathering_rx.recv())
             .await
