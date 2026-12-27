@@ -317,11 +317,12 @@ impl RtpTransceiverImpl {
     ///   keeps the sender it had rather than being left with none.
     pub(crate) async fn set_sender(&self, rtp_sender: Option<Arc<RtpSenderImpl>>) -> Result<()> {
         let pc = self.peer_connection()?;
+        let mut sender = self.sender.lock().await;
+        // Under the lock, for which `stop()` waits before it unbinds the track.
         if let Some(rtp_sender) = &rtp_sender {
             rtp_sender.get_parameters().await?;
         }
 
-        let mut sender = self.sender.lock().await;
         self.unbind_track(&pc).await;
         *sender = None;
 
@@ -705,6 +706,28 @@ mod tests {
             transceiver.set_sender(None).await.unwrap();
             assert_eq!(take_logged(ID), [(2, true)]);
             assert!(inner.track_local_events_tx.lock().await.is_empty());
+        }));
+    }
+
+    /// `stop()` may come while a sender is being added: the track is not left bound.
+    #[test]
+    fn a_sender_added_during_stop_is_not_bound() {
+        use futures::FutureExt;
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            let (inner, _driver_event_rx) = new_test_peer_connection().await;
+            let (id, track) = core_transceiver(&inner).await;
+            let transceiver = RtpTransceiverImpl::new(id, Arc::clone(&inner));
+            let track = Arc::new(TrackLocalStaticRTP::new(track));
+            let sender = RtpSenderImpl::new(id.into(), Arc::clone(&inner), track.clone());
+
+            let locked = transceiver.sender.lock().await;
+            let mut add = Box::pin(transceiver.set_sender(Some(Arc::new(sender))));
+            assert!((&mut add).now_or_never().is_none(), "it waits");
+            drop(locked);
+            transceiver.stop().await.unwrap();
+            assert!(add.await.is_err());
+            assert!(track.ctx.lock().await.is_none());
         }));
     }
 

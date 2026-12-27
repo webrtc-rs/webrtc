@@ -230,11 +230,14 @@ fn track_stays_with_its_new_sender_when_the_old_one_ends() {
         let c = peer().await;
         let old = a.get_senders().await.remove(0);
         let added = timeout(Duration::from_secs(5), c.add_track(track.clone()));
-        let (event, added) = futures::join!(track.poll(), added);
-        assert!(event.is_none());
+        let polled = timeout(Duration::from_secs(5), track.poll());
+        let (event, added) = futures::join!(polled, added);
+        assert!(event.expect("the event stream ends").is_none());
         added.expect("not held up").unwrap();
         a.remove_track(&old).await.unwrap();
         bound(&track).await;
+        c.get_transceivers().await[0].stop().await.unwrap();
+        assert_unbound(&track).await;
 
         // The senders of two connections may have the same id.
         let (e, f) = (peer().await, peer().await);
@@ -244,8 +247,6 @@ fn track_stays_with_its_new_sender_when_the_old_one_ends() {
         assert_eq!(old.id(), new.id());
         e.remove_track(&old).await.unwrap();
         bound(&shared).await;
-        c.get_transceivers().await[0].stop().await.unwrap();
-        assert_unbound(&track).await;
 
         // Another track with the same id is not the same track.
         let d = peer().await;
