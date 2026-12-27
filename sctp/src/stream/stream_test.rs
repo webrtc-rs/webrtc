@@ -399,3 +399,27 @@ async fn test_retry_shutdown_after_unregister() -> Result<()> {
     assert!(s.pending_queue.is_empty());
     Ok(())
 }
+
+/// The peer resets the stream while a write is on its way to the queue. The write must fail: behind
+/// this side's reset, the peer would take its data for the next stream with the same identifier.
+#[tokio::test]
+async fn test_stream_reset_during_write_refuses_the_data() -> Result<()> {
+    let mut s = create_test_stream();
+    s.max_payload_size = 1200;
+    s.max_message_size.store(65536, Ordering::SeqCst);
+    s.state
+        .store(AssociationState::Established as u8, Ordering::SeqCst);
+
+    let chunks = s.prepare_write(
+        &Bytes::from_static(b"old"),
+        PayloadProtocolIdentifier::Binary,
+    )?;
+    s.on_unregister().await;
+    assert_eq!(
+        s.send_payload_data(chunks).await,
+        Err(Error::ErrStreamClosed)
+    );
+    assert!(s.pending_queue.is_empty());
+    assert_eq!(s.buffered_amount(), 0);
+    Ok(())
+}
