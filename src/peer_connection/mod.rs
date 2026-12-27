@@ -1706,7 +1706,17 @@ impl PeerConnection for PeerConnectionImpl {
         let current_ids: HashSet<_> = ids.iter().copied().collect();
 
         let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
-        rtp_transceivers.retain(|id, _| current_ids.contains(id));
+        // A description may have stopped one just now, without its track being unbound yet. And one
+        // that is not stopped has been added since the ids were read.
+        let mut stopped_ids = vec![];
+        for (id, rtp_transceiver) in rtp_transceivers.iter() {
+            if !current_ids.contains(id) && rtp_transceiver.unbind_if_stopped(&self.inner).await {
+                stopped_ids.push(*id);
+            }
+        }
+        for id in stopped_ids {
+            rtp_transceivers.remove(&id);
+        }
         ids.into_iter()
             .map(|id| {
                 let rtp_transceiver = rtp_transceivers.entry(id).or_insert_with(|| {
@@ -1943,6 +1953,66 @@ mod tests {
         });
 
         (inner, driver_event_rx)
+    }
+
+    /// `get_transceivers` may be the first to find that a description has stopped a transceiver, while
+    /// the task that applies the description has yet to unbind the track.
+    #[test]
+    fn get_transceivers_unbinds_the_track_of_a_stopped_one() {
+        use rtc::media_stream::MediaStreamTrack;
+        use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters};
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            let core = || {
+                let mut media_engine = MediaEngine::default();
+                media_engine.register_default_codecs().unwrap();
+                RTCPeerConnectionBuilder::new()
+                    .with_media_engine(media_engine)
+                    .build(Instant::now())
+                    .unwrap()
+            };
+            let (inner, _driver_event_rx) = new_test_peer_connection().await;
+            *inner.core.lock().await = core();
+            let pc = PeerConnectionImpl {
+                inner,
+                driver_handle: Mutex::new(None),
+                driver_stopped: Mutex::new(None),
+                dedicated_reactor: false,
+                is_muxed: false,
+            };
+            let codec = RTCRtpCodec::default()
+                .with_mime_type("video/VP8".to_owned())
+                .with_clock_rate(90000);
+            let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+                "stream".to_owned(),
+                "track".to_owned(),
+                "label".to_owned(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters::default().with_codec(codec)],
+            )));
+            pc.add_track(track.clone()).await.unwrap();
+            assert_eq!(pc.get_transceivers().await.len(), 1);
+            assert!(track.ctx.lock().await.is_some());
+
+            // Only the core has the answer, which rejects the section.
+            let now = Instant::now();
+            {
+                let mut local = pc.inner.core.lock().await;
+                let mut remote = core();
+                let offer = local.create_offer(None).unwrap();
+                local.set_local_description(now, offer.clone()).unwrap();
+                remote.set_remote_description(now, offer).unwrap();
+                let answer = remote.create_answer(None).unwrap().sdp;
+                assert!(answer.contains("m=video 9 "));
+                let answer = answer.replace("m=video 9 ", "m=video 0 ");
+                let answer = RTCSessionDescription::answer(answer).unwrap();
+                local.set_remote_description(now, answer).unwrap();
+            }
+            assert!(pc.get_transceivers().await.is_empty());
+            assert!(track.ctx.lock().await.is_none());
+            assert!(pc.inner.track_local_events_tx.lock().await.is_empty());
+            assert!(pc.inner.rtp_transceivers.lock().await.is_empty());
+        }));
     }
 
     // The flag is one switch with two halves: the core discards the stale candidates, this layer

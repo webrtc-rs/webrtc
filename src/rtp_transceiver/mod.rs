@@ -407,8 +407,9 @@ impl RtpTransceiverImpl {
     }
 
     /// Unbinds the sender's track if the transceiver has stopped: nothing it writes can be sent any
-    /// more. It can be called again, also to complete a call that was cancelled.
-    pub(crate) async fn unbind_if_stopped(&self, pc: &PeerConnectionRef) {
+    /// more. It can be called again, also to complete a call that was cancelled. Returns whether the
+    /// transceiver has stopped.
+    pub(crate) async fn unbind_if_stopped(&self, pc: &PeerConnectionRef) -> bool {
         let _sender = self.sender.lock().await;
         let stopped = pc
             .core
@@ -419,6 +420,7 @@ impl RtpTransceiverImpl {
         if stopped {
             self.unbind_track(pc).await;
         }
+        stopped
     }
 
     pub(crate) async fn set_receiver(&self, rtp_receiver: Option<Arc<dyn RtpReceiver>>) {
