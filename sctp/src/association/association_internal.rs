@@ -1067,8 +1067,9 @@ impl AssociationInternal {
             .cloned()
             .collect();
         for rst_req in due {
-            self.reset_streams_if_any(&rst_req, false, &mut reply)
-                .await?;
+            for stream_identifier in self.reset_streams_if_any(&rst_req, &mut reply).await? {
+                self.queue_reset(stream_identifier).await;
+            }
         }
 
         let has_packet_loss = !self.payload_queue.is_empty();
@@ -1849,7 +1850,7 @@ impl AssociationInternal {
             if sna32gt(p.reconfig_request_sequence_number, self.peer_last_rsn) {
                 self.peer_last_rsn = p.reconfig_request_sequence_number;
             }
-            for stream_identifier in self.reset_streams_if_any(p, true, reply).await? {
+            for stream_identifier in self.reset_streams_if_any(p, reply).await? {
                 self.queue_reset(stream_identifier).await;
             }
             Ok(())
@@ -1905,11 +1906,10 @@ impl AssociationInternal {
     }
 
     /// Resets the incoming streams if all their data has arrived. Returns the outgoing streams to
-    /// reset in answer (RFC 8831 6.7) if `respond` is set.
+    /// reset in answer (RFC 8831 6.7).
     async fn reset_streams_if_any(
         &mut self,
         p: &ParamOutgoingResetRequest,
-        respond: bool,
         reply: &mut Vec<Packet>,
     ) -> Result<Vec<u16>> {
         let mut result = ReconfigResult::SuccessPerformed;
@@ -1926,7 +1926,7 @@ impl AssociationInternal {
                 if let Some(s) = self.streams.get(id) {
                     let stream_identifier = s.stream_identifier;
                     // Not again if a reset is queued since both halves were shut down here.
-                    if respond && !s.is_reset_handled() {
+                    if !s.is_reset_handled() {
                         sis_to_reset.push(*id);
                     }
                     self.unregister_stream(stream_identifier).await;
