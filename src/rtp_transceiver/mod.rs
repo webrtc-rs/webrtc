@@ -67,7 +67,6 @@ pub use rtc::rtp_transceiver::{
 };
 use rtc::shared::error::Result;
 use rtc::statistics::report::RTCStatsReport;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 /// An RTP Receiver that receives media from a remote peer.
@@ -288,9 +287,6 @@ pub(crate) struct RtpTransceiverImpl {
     /// The track that is bound, and what to. Changes only while `sender` is locked.
     binding: Mutex<Option<(Arc<dyn TrackLocal>, TrackLocalContext)>>,
     receiver: Mutex<Option<Arc<dyn RtpReceiver>>>,
-
-    /// Whether [`unbind_if_stopped`](Self::unbind_if_stopped) has unbound the sender's track.
-    unbound: AtomicBool,
 }
 
 impl RtpTransceiverImpl {
@@ -308,7 +304,6 @@ impl RtpTransceiverImpl {
             sender: Mutex::new(None),
             binding: Mutex::new(None),
             receiver: Mutex::new(None),
-            unbound: AtomicBool::new(false),
         }
     }
 
@@ -412,19 +407,16 @@ impl RtpTransceiverImpl {
     }
 
     /// Unbinds the sender's track if the transceiver has stopped: nothing it writes can be sent any
-    /// more. Only the first time, as the application may have added the track again since.
+    /// more. It can be called again, also to complete a call that was cancelled.
     pub(crate) async fn unbind_if_stopped(&self, pc: &PeerConnectionRef) {
-        let sender = self.sender.lock().await;
-        if sender.is_none() {
-            return;
-        }
+        let _sender = self.sender.lock().await;
         let stopped = pc
             .core
             .lock()
             .await
             .rtp_transceiver(self.id)
             .is_none_or(|transceiver| transceiver.stopped());
-        if stopped && !self.unbound.swap(true, Ordering::AcqRel) {
+        if stopped {
             self.unbind_track(pc).await;
         }
     }
@@ -711,6 +703,40 @@ mod tests {
             transceiver.set_sender(None).await.unwrap();
             assert_eq!(take_logged(ID), [(2, true)]);
             assert!(inner.track_local_events_tx.lock().await.is_empty());
+        }));
+    }
+
+    /// An application may give up on `stop()` or on removing a sender, for example at a timeout. The
+    /// next call completes it.
+    #[test]
+    fn a_cancelled_unbinding_can_be_completed() {
+        use futures::FutureExt;
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            for stop in [true, false] {
+                let (inner, _driver_event_rx) = new_test_peer_connection().await;
+                let (id, track) = core_transceiver(&inner).await;
+                let transceiver = RtpTransceiverImpl::new(id, Arc::clone(&inner));
+                let track = Arc::new(TrackLocalStaticRTP::new(track));
+                let sender = RtpSenderImpl::new(id.into(), Arc::clone(&inner), track.clone());
+                transceiver
+                    .set_sender(Some(Arc::new(sender)))
+                    .await
+                    .unwrap();
+                let unbind = async || match stop {
+                    true => transceiver.stop().await,
+                    false => transceiver.set_sender(None).await,
+                };
+
+                let track_locals = inner.track_local_events_tx.lock().await;
+                assert!(Box::pin(unbind()).now_or_never().is_none(), "it waits");
+                drop(track_locals);
+                assert!(track.ctx.lock().await.is_some());
+
+                unbind().await.unwrap();
+                assert!(track.ctx.lock().await.is_none());
+                assert!(inner.track_local_events_tx.lock().await.is_empty());
+            }
         }));
     }
 
