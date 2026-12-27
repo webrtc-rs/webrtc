@@ -1341,6 +1341,7 @@ impl PeerConnectionDriver {
         // amortizes the per-iteration cost (poll_writes/events/reads core locks,
         // timeout recompute, select setup).
         const MAX_UDP_RECV_BURST: usize = 64;
+        const MAX_DRIVER_EVENT_BURST: usize = 64;
         // The burst buffer is shared across sockets, so size it for the largest GRO
         // capacity among them (falls back to the plain size when none support GRO).
         let burst_buf_len = udp_socket_list
@@ -1486,7 +1487,16 @@ impl PeerConnectionDriver {
 
                 // Driver events (RTP, RTCP, or ICE candidate)
                 evt = driver_event_rx.recv().fuse() => {
-                    if let Some(evt) = evt {
+                    let mut next = evt;
+                    let mut burst = 0;
+                    while let Some(evt) = next.take() {
+                        let is_media = matches!(
+                            evt,
+                            PeerConnectionDriverEvent::SenderRtp(..)
+                                | PeerConnectionDriverEvent::SenderRtcp(..)
+                                | PeerConnectionDriverEvent::ReceiverRtcp(..)
+                        );
+
                         // Rebind before the gathering it must precede. `IceGathering` is the
                         // message that starts a generation gathering, so an ICE restart that
                         // replaces the sockets has to swap them here — gathering over the old
@@ -1559,6 +1569,13 @@ impl PeerConnectionDriver {
                         if is_closed {
                             trace!("Driver event channel closed, exiting event loop");
                             return Ok(());
+                        }
+
+                        // Take the media queued behind this event too, so one pass sends it
+                        // together. Any other event may need the pass before the next one.
+                        burst += 1;
+                        if is_media && burst < MAX_DRIVER_EVENT_BURST {
+                            next = driver_event_rx.try_recv().ok();
                         }
                     }
                 }
@@ -3432,6 +3449,69 @@ mod tests {
                 .handle_rtc_event(RTCPeerConnectionEvent::OnTrack(ended))
                 .await;
             assert_eq!(take_logged(ID), [(100, true)]);
+        }));
+    }
+
+    /// A socket with UDP GSO and Linux's limit on the size of a send over IPv4. It keeps the sizes
+    /// of the datagrams it has sent.
+    #[derive(Debug, Default)]
+    struct GsoSocket(std::sync::Mutex<Vec<usize>>);
+
+    impl AsyncUdpSocket for GsoSocket {
+        fn local_addr(&self) -> io::Result<SocketAddr> {
+            Ok(SocketAddr::from(([127, 0, 0, 1], 5000)))
+        }
+
+        fn poll_send(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            transmit: &Transmit<'_>,
+        ) -> std::task::Poll<io::Result<usize>> {
+            let len = transmit.contents.len();
+            if len > 65_535 - 20 - 8 {
+                return std::task::Poll::Ready(Err(io::Error::other("EMSGSIZE")));
+            }
+            let segments = transmit
+                .contents
+                .chunks(transmit.segment_size.unwrap_or(len));
+            self.0.lock().unwrap().extend(segments.map(<[u8]>::len));
+            std::task::Poll::Ready(Ok(len))
+        }
+
+        fn poll_recv(
+            &self,
+            _cx: &mut std::task::Context<'_>,
+            _bufs: &mut [IoSliceMut<'_>],
+            _meta: &mut [RecvMeta],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn max_gso_segments(&self) -> usize {
+            64
+        }
+    }
+
+    #[cfg(any(feature = "crypto-ring", feature = "crypto-aws-lc-rs"))]
+    #[test]
+    fn a_gso_batch_fits_in_an_ipv4_packet() {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        runtime.block_on(Box::pin(async {
+            let mut driver = filtered_tcp_driver().await;
+            let socket = Arc::new(GsoSocket::default());
+            let local = socket.local_addr().unwrap();
+            driver.udp_sockets.insert(local, socket.clone());
+            let peer = SocketAddr::from(([127, 0, 0, 1], 6000));
+            // 56 datagrams of 1170 bytes are 65520 bytes, and 43 of 1523 are 65489.
+            for (count, size) in [(56, 1169), (56, 1170), (56, 1171), (43, 1523), (64, 1200)] {
+                let transport = TransportContext::new(local, peer, TransportProtocol::UDP);
+                let datagram =
+                    || TaggedBytesMut::new(Instant::now(), transport, BytesMut::zeroed(size));
+                let writes = std::iter::repeat_with(datagram).take(count).collect();
+                driver.flush_writes(writes).await;
+                let sent = std::mem::take(&mut *socket.0.lock().unwrap());
+                assert_eq!(sent, vec![size; count]);
+            }
         }));
     }
 

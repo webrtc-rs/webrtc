@@ -725,7 +725,7 @@ pub trait PeerConnection: crate::sealed::Sealed + Send + Sync + 'static {
     /// Takes effect on the next [`create_offer`](Self::create_offer), which advertises fresh ICE
     /// credentials; the restart itself is applied by
     /// [`set_local_description`](Self::set_local_description). Unlike the Sans-I/O core, local
-    /// candidates are re-gathered automatically by the driver.
+    /// candidates are then re-gathered automatically by the driver, and not before.
     ///
     /// # Errors
     ///
@@ -974,6 +974,8 @@ pub(crate) struct PeerConnectionRef {
     /// must precede: the driver checks it while handling `IceGathering`, which is the message
     /// that starts the restarted generation's gathering.
     pub(crate) ice_restart_rebind_pending: AtomicBool,
+    /// Set by `restart_ice()` until the next offer, which is the one that restarts ICE.
+    ice_restart_requested: AtomicBool,
 }
 
 /// Whether a section is disabled. One with port 0 and `a=bundle-only` is not (RFC 9143 section 6).
@@ -1220,6 +1222,7 @@ impl PeerConnectionImpl {
                 data_channel_consumed: crate::runtime::Notify::new(),
                 discard_local_candidates_during_ice_restart,
                 ice_restart_rebind_pending: AtomicBool::new(false),
+                ice_restart_requested: AtomicBool::new(false),
             }),
             driver_handle: Mutex::new(None),
             driver_stopped: Mutex::new(None),
@@ -1404,7 +1407,12 @@ impl PeerConnection for PeerConnectionImpl {
         let ice_restart = options.as_ref().is_some_and(|options| options.ice_restart);
         let mut core = self.inner.core.lock().await;
         let offer = core.create_offer(options)?;
-        if ice_restart {
+        if self
+            .inner
+            .ice_restart_requested
+            .swap(false, Ordering::AcqRel)
+            || ice_restart
+        {
             self.inner.mark_ice_restart_rebind_pending();
         }
         Ok(offer)
@@ -1424,7 +1432,7 @@ impl PeerConnection for PeerConnectionImpl {
             // A restart that the remote side asks for is one the core makes implicitly, while it
             // applies the offer. The answer shows it: ICE restarted exactly if its credentials
             // differ from the ones before (RFC 8445 section 9). For an offer of ours, the restart
-            // is already marked by `restart_ice()`/`create_offer()`.
+            // is already marked by `create_offer()`.
             let is_answer = matches!(desc.sdp_type, RTCSdpType::Answer | RTCSdpType::Pranswer);
             let before = core.local_description().as_ref().and_then(ice_credentials);
             core.set_local_description(self.inner.runtime.now(), desc)?;
@@ -1563,13 +1571,17 @@ impl PeerConnection for PeerConnectionImpl {
         {
             let mut core = self.inner.core.lock().await;
             core.restart_ice();
+            self.inner
+                .ice_restart_requested
+                .store(true, Ordering::Release);
         }
-        self.inner.mark_ice_restart_rebind_pending();
 
+        // Not `IceGathering`: a gathering starts with the new credentials in the local description
+        // (RFC 9429 section 3.5.1), so with `set_local_description`.
         // overflow: awaited — producer is the application in `restart_ice`.
         self.inner
             .driver_event_tx
-            .send(PeerConnectionDriverEvent::IceGathering)
+            .send(PeerConnectionDriverEvent::WriteNotify)
             .await
             .map_err(|e| Error::Other(format!("{:?}", e)))
     }
@@ -1913,6 +1925,7 @@ mod tests {
             rtp_transceivers: Mutex::new(HashMap::new()),
             discard_local_candidates_during_ice_restart,
             ice_restart_rebind_pending: AtomicBool::new(false),
+            ice_restart_requested: AtomicBool::new(false),
         });
 
         (inner, driver_event_rx)
