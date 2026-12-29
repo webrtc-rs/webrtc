@@ -2225,6 +2225,83 @@ async fn test_data_channel_local_close_delivers_queued_message() {
     );
 }
 
+/// The remote may open a channel on the stream id of a negotiated channel once that one is closed.
+/// It must be accepted as a new channel, not taken for the closed one.
+#[tokio::test]
+async fn test_data_channel_reuses_id_of_closed_negotiated_channel() -> Result<()> {
+    let api = APIBuilder::new().build();
+    let (mut offer_pc, mut answer_pc) = new_pair(&api).await?;
+    let options = Some(RTCDataChannelInit {
+        negotiated: Some(0),
+        ..Default::default()
+    });
+    let offer_dc = offer_pc.create_data_channel("old", options.clone()).await?;
+    let answer_dc = answer_pc.create_data_channel("old", options).await?;
+    let (open_tx, mut open_rx) = mpsc::unbounded_channel();
+    for dc in [&offer_dc, &answer_dc] {
+        let open_tx = open_tx.clone();
+        dc.on_open(Box::new(move || {
+            let _ = open_tx.send(());
+            Box::pin(async {})
+        }));
+    }
+    let (closed_tx, mut closed_rx) = mpsc::unbounded_channel();
+    answer_dc.on_close(Box::new(move || {
+        let _ = closed_tx.send(());
+        Box::pin(async {})
+    }));
+    let (message_tx, mut message_rx) = mpsc::unbounded_channel();
+    answer_pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+        let message_tx = message_tx.clone();
+        let (id, label) = (dc.id(), dc.label().to_owned());
+        dc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let _ = message_tx.send((id, label.clone(), msg.data));
+            Box::pin(async {})
+        }));
+        Box::pin(async {})
+    }));
+
+    signal_pair(&mut offer_pc, &mut answer_pc).await?;
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(10), open_rx.recv())
+            .await
+            .expect("the negotiated channel did not open");
+    }
+    offer_dc.close().await?;
+    tokio::time::timeout(Duration::from_secs(10), closed_rx.recv())
+        .await
+        .expect("the negotiated channel did not close");
+
+    // `create_data_channel` never picks the id of a negotiated channel again, but browsers do.
+    let association = offer_pc.sctp().association().await.unwrap();
+    let config = data::data_channel::Config {
+        label: "new".to_owned(),
+        ..Default::default()
+    };
+    let new_dc = tokio::time::timeout(Duration::from_secs(10), async {
+        // The stream is free here once the reset of the remote has arrived.
+        loop {
+            match data::data_channel::DataChannel::dial(&association, 0, config.clone()).await {
+                Ok(dc) => break dc,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the stream was not reset");
+    new_dc.write(&Bytes::from_static(b"hello")).await?;
+
+    let message = tokio::time::timeout(Duration::from_secs(10), message_rx.recv())
+        .await
+        .expect("the new channel was not accepted");
+    assert_eq!(
+        message,
+        Some((0, "new".to_owned(), Bytes::from_static(b"hello")))
+    );
+    close_pair_now(&offer_pc, &answer_pc).await;
+    Ok(())
+}
+
 /// webrtc-rs/webrtc#821: the remote's first message on a negotiated channel can arrive before this
 /// side has opened the channel. The channel must open and get the message, and the accept loop must
 /// go on. Holding the first channel's transport lock keeps `open` from running for either channel

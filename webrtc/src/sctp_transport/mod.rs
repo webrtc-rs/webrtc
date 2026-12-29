@@ -233,19 +233,10 @@ impl RTCSctpTransport {
     }
 
     async fn accept_data_channels(param: AcceptDataChannelParams) {
-        let dcs = param.data_channels.lock().await;
-        let mut existing_data_channels = Vec::new();
-        for dc in dcs.iter() {
-            if let Some(dc) = dc.data_channel.lock().await.clone() {
-                existing_data_channels.push(dc);
-            }
-        }
-        drop(dcs);
-
         loop {
             let dc = tokio::select! {
                 _ = param.notify_rx.notified() => break,
-                result = Self::accept_data_channel(&param, &existing_data_channels) => {
+                result = Self::accept_data_channel(&param) => {
                     match result {
                         Ok(Some(dc)) => dc,
                         Ok(None) => continue,
@@ -338,7 +329,6 @@ impl RTCSctpTransport {
     /// that channel before anything reads it. There is no new channel then (`None`).
     async fn accept_data_channel(
         param: &AcceptDataChannelParams,
-        existing_data_channels: &[Arc<DataChannel>],
     ) -> std::result::Result<Option<DataChannel>, data::Error> {
         let stream = param
             .sctp_association
@@ -359,12 +349,6 @@ impl RTCSctpTransport {
         stream.set_default_payload_type(
             sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier::Binary,
         );
-        if let Some(dc) = existing_data_channels
-            .iter()
-            .find(|dc| dc.stream_identifier() == stream.stream_identifier())
-        {
-            return Ok(Some(dc.as_ref().clone()));
-        }
         let config = data::data_channel::Config {
             max_message_size,
             ..data::data_channel::Config::default()
