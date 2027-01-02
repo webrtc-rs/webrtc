@@ -254,6 +254,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `add_ice_candidate` wakes the driver, so a candidate that arrives after the remote description is checked at
+  once, and an mDNS name is queried at once. They waited for the next scheduled check, up to 200 ms.
 - `restart_ice()` no longer gathers candidates or replaces sockets by itself. This starts when the next offer
   is applied, as in RFC 9429 section 3.5.1. The application could get the candidates and the end of a
   gathering before it had made the offer.
