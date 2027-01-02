@@ -1576,6 +1576,10 @@ impl PeerConnection for PeerConnectionImpl {
                 .await
                 .map_err(|e| Error::Other(format!("{:?}", e)))
         } else {
+            // Wake the driver so it re-polls its timeout: the agent wants the new pairs checked
+            // now, and an mDNS name queried. Without this they wait for its next timer, up to the
+            // ICE check interval of 200 ms.
+            self.inner.wake_writes().await;
             Ok(())
         }
     }
@@ -2061,6 +2065,89 @@ mod tests {
                 result.is_err(),
                 "build() must surface the driver's bind failure"
             );
+        }));
+    }
+
+    /// A connection that has applied a remote offer and has no driver, with its event queue (which
+    /// holds one event) drained as a driver iteration would leave it.
+    async fn connection_with_remote_offer() -> (
+        PeerConnectionImpl,
+        crate::runtime::Receiver<PeerConnectionDriverEvent>,
+    ) {
+        let connection = |inner| PeerConnectionImpl {
+            inner,
+            driver_handle: Mutex::new(None),
+            driver_stopped: Mutex::new(None),
+            dedicated_reactor: false,
+            is_muxed: false,
+        };
+        let (remote, _remote_events) = new_test_peer_connection().await;
+        let remote = connection(remote);
+        let _dc = remote.create_data_channel("test", None).await.unwrap();
+        let offer = remote.create_offer(None).await.unwrap();
+
+        let (inner, mut driver_event_rx) = new_test_peer_connection().await;
+        let pc = connection(inner);
+        pc.set_remote_description(offer).await.unwrap();
+        assert!(matches!(
+            driver_event_rx.try_recv(),
+            Ok(PeerConnectionDriverEvent::WriteNotify)
+        ));
+        pc.inner.write_pending.store(false, Ordering::Release);
+        (pc, driver_event_rx)
+    }
+
+    fn remote_candidate(candidate: &str) -> RTCIceCandidateInit {
+        RTCIceCandidateInit::default()
+            .with_candidate(candidate.to_owned())
+            .with_sdp_mid("0".to_owned())
+            .with_sdp_mline_index(0)
+    }
+
+    // The agent wants the pairs of a trickled candidate checked at once, and an mDNS name queried.
+    // The driver only sees that if it is woken to poll the core again. Several candidates that
+    // arrive before it runs need one wake.
+    #[test]
+    fn add_ice_candidate_wakes_driver() {
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            for address in ["127.0.0.1", "5b3e4a1c-2f0d-4c57-9a55-0d6c1f2e7a90.local"] {
+                let (pc, mut driver_event_rx) = connection_with_remote_offer().await;
+                for port in 50000..50010 {
+                    let candidate =
+                        format!("candidate:1 1 udp 2130706431 {address} {port} typ host");
+                    pc.add_ice_candidate(remote_candidate(&candidate))
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    matches!(
+                        driver_event_rx.try_recv(),
+                        Ok(PeerConnectionDriverEvent::WriteNotify)
+                    ),
+                    "no wake for a candidate with address {address}"
+                );
+                assert!(driver_event_rx.try_recv().is_err(), "one wake is enough");
+            }
+        }));
+    }
+
+    // The event that has the driver dial a passive TCP candidate wakes it as well.
+    #[test]
+    fn add_ice_candidate_sends_one_event_for_a_tcp_passive_candidate() {
+        let rt = default_runtime().expect("test requires a runtime feature");
+        rt.block_on(Box::pin(async {
+            let (pc, mut driver_event_rx) = connection_with_remote_offer().await;
+            pc.add_ice_candidate(remote_candidate(
+                "candidate:1 1 tcp 2105458943 127.0.0.1 50000 typ host tcptype passive",
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(
+                driver_event_rx.try_recv(),
+                Ok(PeerConnectionDriverEvent::RemoteIceTcpPassiveCandidates { .. })
+            ));
+            assert!(driver_event_rx.try_recv().is_err());
         }));
     }
 
